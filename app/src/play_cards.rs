@@ -213,7 +213,7 @@ impl GameManager {
             ));
             return card(lines);
         }
-        let displays = match &self.play.displays {
+        let displays = match self.play.displays.get() {
             None => {
                 lines.push(working("Reading the displays…"));
                 return card(lines);
@@ -348,7 +348,7 @@ impl GameManager {
                 .on_click(SaveBackupMessage::BackUpNow(id.clone()).into())
         };
         let open = folder_button("Open folder")
-            .enabled(matches!(listed, Some(Ok(backups)) if backups.folder.is_dir()))
+            .enabled(matches!(listed, Some(Ok(backups)) if backups.folder_exists))
             .name(format!("Open the save backups folder of {}", game.name))
             .on_click(SaveBackupMessage::OpenFolder(id.clone()).into());
         let status = match listed {

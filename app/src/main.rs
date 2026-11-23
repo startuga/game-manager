@@ -6,9 +6,11 @@
 //!   Play and tabs, or My PC; the game menu (`game_menu.rs`) and dialogs as layers over them
 //!   (`app_view.rs`).
 //! - **Pages, tabs and views**: `Page` (Library, Game, My PC, Settings), `GameTab` and the ReShade tab's
-//!   `ReshadeView`. Leaving the game page, the ReShade tab, its view or the game leaves Shaders or
-//!   Add-ons (`leave_reshade_view`: Add-ons applies a change, Shaders drops its draft);
-//!   `open_reshade_view` opens the view's panel again, after a Deploy has finished.
+//!   `ReshadeView`. Per-game probes (graphics APIs, saves/config folders, LAA, ReShade) run only
+//!   while `Page::Game` shows, and leaving `Page::Game` drops decoded hero/logo page art. Leaving
+//!   the game page, the ReShade tab, its view or the game leaves Shaders or Add-ons
+//!   (`leave_reshade_view`: Add-ons applies a change, Shaders drops its draft); `open_reshade_view`
+//!   opens the view's panel again, after a Deploy has finished.
 //! - **Logic**: `mods_view.rs` (ReShade, DXVK, LAA), `reshade_panel.rs` (shaders and add-ons),
 //!   `upscalers_view.rs` and `dlss_override_view.rs` (upscaler DLLs, NVIDIA overrides), `my_pc.rs`
 //!   (hardware, displays, Windows' game switches), `edit.rs` and `library.rs` (UI-free, tested).
@@ -25,6 +27,7 @@
 
 mod app_view;
 mod artwork;
+mod async_cache;
 mod covers;
 mod dlss_override_view;
 mod edit;
@@ -50,6 +53,8 @@ mod ui;
 mod upscaler_versions;
 mod upscalers_view;
 
+use app_view::Modal;
+use async_cache::{AsyncMap, AsyncSlot};
 use covers::{CoverMessage, CoverState};
 use edit::{EditChoice, EditDraft, EditField};
 use filter_menu::{FilterMessage, FilterState};
@@ -73,7 +78,7 @@ use settings_page::SettingsMessage;
 use shell::ctx::{Ctx, FilePicker, WindowCommand};
 use shell::{App, WindowInfo};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::ExitCode;
 use ui::el::El;
 use upscalers_view::{UpscalerMessage, UpscalerState};
@@ -155,7 +160,7 @@ enum Message {
     /// The game page's background and logo (`page_art.rs`).
     PageArt(PageArtMessage),
     /// The Artwork dialog and the SteamGridDB key (`artwork.rs`).
-    Artwork(artwork::ArtworkMessage),
+    Artwork(Box<artwork::ArtworkMessage>),
     /// The Settings page, and Windows' colours changing (`settings_page.rs`).
     Settings(SettingsMessage),
     /// The title bar's minimize, maximize and close.
@@ -166,8 +171,8 @@ enum Message {
     Tab(GameTab),
     /// A view of the ReShade tab.
     ReshadeView(ReshadeView),
-    /// The graphics APIs of a game; `None` when none were found.
-    GraphicsDetected(String, Option<GraphicsInfo>),
+    /// The graphics APIs of a game (by probe generation); `None` when none were found.
+    GraphicsDetected(u64, String, Option<GraphicsInfo>),
     /// A game picked in the sidebar. `None` keeps the current game.
     Select(Option<String>),
     /// Launches a game: its default action, or the alternative at `option` in `alt_launches`.
@@ -188,8 +193,9 @@ enum Message {
     OpenNexusMods(String),
     /// The address of the Nexus Mods page asked for, to open.
     NexusModsFound(String),
-    /// A game's saves and config folders, from its PCGamingWiki page (`gm_core::game_data`).
-    GameFoldersLoaded(String, Result<GameFolders, String>),
+    /// A game's saves and config folders, from its PCGamingWiki page (`gm_core::game_data`),
+    /// tagged with its probe generation.
+    GameFoldersLoaded(u64, String, Result<GameFolders, String>),
     /// Opens the game's saves or config folder in File Explorer, looked up first when it isn't yet.
     OpenGameFolder(String, FolderKind),
     /// A Game settings field of the selected game changed.
@@ -239,11 +245,11 @@ enum Message {
     CustomGameRemoved(Result<String, String>),
     /// `mods.json`, read at start.
     ModsLoaded(Result<ModsFile, String>),
-    /// A mod line's latest build, for its update notice (`None`: not known).
-    ModLatest(updates::Line, Option<updates::Latest>),
+    /// A mod line's latest build (by request generation), for its update notice (`None`: not known).
+    ModLatest(u64, updates::Line, Option<updates::Latest>),
     /// Installs DXVK in the selected game, or reinstalls it.
     InstallDxvk,
-    UninstallDxvk,
+    UninstallDxvk(String),
     /// A mod was installed, uninstalled or set up: `mods.json` as saved, or what failed.
     ModJobDone(Result<ModsFile, String>),
     /// Opens the web page a mod was downloaded from.
@@ -251,29 +257,30 @@ enum Message {
     ShowDxvkInfo,
     ShowDxvkSettings,
     DxvkSettingsEdited(DxvkSettingsEdit),
-    /// HDR-mod's own configs in its latest build, or what failed.
-    HdrModConfigsLoaded(Result<Vec<String>, String>),
-    /// A game's NVIDIA driver profile, read for DXVK settings (`None`: no NVIDIA driver).
-    NvidiaLoaded(String, Result<Option<ProfileState>, String>),
-    /// A 32-bit game's Large Address Aware status.
-    LaaLoaded(String, Result<Laa, String>),
+    /// HDR-mod's own configs in its latest build (by request generation), or what failed.
+    HdrModConfigsLoaded(u64, Result<Vec<String>, String>),
+    /// A game's NVIDIA driver profile, read for DXVK settings (by request generation; `None`: no
+    /// NVIDIA driver).
+    NvidiaLoaded(u64, String, Result<Option<ProfileState>, String>),
+    /// A 32-bit game's Large Address Aware status (by probe generation).
+    LaaLoaded(u64, String, Result<Laa, String>),
     /// Marks the selected game's program Large Address Aware.
     EnableLaa,
     /// Puts the selected game's original program back.
     RestoreLaa,
     ShowLaaInfo,
-    /// What a game's ReShade row and graphics line read from the disk: DXVK in its folder, the
-    /// Vulkan layer.
-    ReshadeLoaded(String, ReshadeStatus),
+    /// What a game's ReShade row and graphics line read from the disk (by probe generation):
+    /// DXVK in its folder, the Vulkan layer.
+    ReshadeLoaded(u64, String, ReshadeStatus),
     /// Installs ReShade in the selected game, or reinstalls it.
     InstallReshade,
-    UninstallReshade,
+    UninstallReshade(String),
     ShowReshadeInfo,
     ShowReshadeSettings,
     /// The variant picked in ReShade settings; `None` is ignored.
     ReshadeVariantChosen(Option<usize>),
     /// The shader pack list, the user's choices and the cached packs' effects, or what failed.
-    ShaderLibraryLoaded(Result<ShaderLibrary, String>),
+    ShaderLibraryLoaded(u64, Result<ShaderLibrary, String>),
     /// A pack's box (or the user's own shaders'); `None` is ignored.
     ShaderPackChecked(String, Option<bool>),
     /// One effect of a pack: pack id, file, on.
@@ -312,7 +319,7 @@ enum Message {
     /// Opens the folder for the user's own shaders.
     OpenCustomFolder,
     /// Every add-on, the user's choices and what is cached, or what failed.
-    AddonLibraryLoaded(Result<AddonLibrary, String>),
+    AddonLibraryLoaded(u64, Result<AddonLibrary, String>),
     /// An add-on's switch in Add-ons: id, on.
     AddonSwitched(String, bool),
     /// Opens the folder for the user's own add-ons.
@@ -330,9 +337,9 @@ enum Message {
     /// A removal asks first (`mods_view::Confirm`): its dialog opens.
     AskFirst(mods_view::Confirm),
     /// The Upscalers tab and page (`upscalers_view.rs`).
-    Upscalers(UpscalerMessage),
+    Upscalers(Box<UpscalerMessage>),
     /// The My PC page (`my_pc.rs`).
-    MyPc(MyPcMessage),
+    MyPc(Box<MyPcMessage>),
     Play(play::PlayMessage),
     Installs(installs::InstallsMessage),
     /// The keys of the watched elements near the screen (`App::near_screen`): Library tiles,
@@ -343,6 +350,8 @@ enum Message {
 
 struct GameManager {
     games: Vec<Game>,
+    /// Pre-lowercased search keys parallel to `games` (`rebuild_search_index`).
+    search_index: Vec<library::SearchKey>,
     /// Game icons: their bytes and their pictures at the window's scaling (`icons.rs`).
     icons: icons::IconState,
     query: String,
@@ -375,13 +384,9 @@ struct GameManager {
     /// What Windows' personalization settings say (light or dark apps, accent, Mica).
     windows_look: WindowsLook,
     /// Graphics APIs by game id, once looked up (`None`: none found).
-    graphics: HashMap<String, Option<GraphicsInfo>>,
-    /// Games whose graphics APIs are being looked up.
-    graphics_pending: HashSet<String>,
+    graphics: AsyncMap<String, Option<GraphicsInfo>>,
     /// Games' saves and config folders, once looked up (`Err`: the wiki couldn't be reached).
-    game_folders: HashMap<String, Result<GameFolders, String>>,
-    /// Games whose folders are being looked up.
-    game_folders_pending: HashSet<String>,
+    game_folders: AsyncMap<String, Result<GameFolders, String>>,
     /// A folder the game menu asked to open before it was looked up: opened once it is.
     open_after_lookup: Option<(String, FolderKind)>,
     scanning: bool,
@@ -394,32 +399,30 @@ struct GameManager {
     pending_play: Option<String>,
     /// The file dialog for a custom game's program is open, or a chosen or dropped file is read.
     picking: bool,
-    /// The custom game being set up in the Add a game dialog.
-    draft: Option<NewGame>,
-    /// The custom game whose removal waits for confirmation.
-    removing: Option<String>,
+    /// The open modal dialog (Rename, Uninstall, Add a game, Remove a game, or a mod dialog);
+    /// mutually exclusive by construction (`app_view::Modal`).
+    modal: Option<Modal>,
     /// The Game settings being edited; see `selected_draft`.
     edit: Option<EditDraft>,
     /// Game settings are being saved or reset.
     saving: bool,
     /// `mods.json`: each game's mods, their settings and what is installed.
     mods: ModsFile,
-    /// Each mod line's latest build, once asked for (`mods::updates`), and those being asked.
-    mod_latest: HashMap<updates::Line, Option<updates::Latest>>,
-    mod_latest_pending: HashSet<updates::Line>,
+    /// Each mod line's latest build, once asked for (`mods::updates`).
+    mod_latest: AsyncMap<updates::Line, Option<updates::Latest>>,
     /// The game and mod being installed, uninstalled or set up; one job at a time
     /// (`begin_mod_job`).
     mod_job: Option<(String, ModKind)>,
-    /// A deploy asked for while another job ran (leaving the Add-ons view): run when it ends.
+    /// A deploy asked for while another job ran (leaving the Add-ons view), coalesced into one
+    /// pending run with the latest settings and merged targets.
     queued_deploy: Option<(ReshadeSettings, DeployTo)>,
     /// 32-bit games' Large Address Aware status by id, once read.
-    laa: HashMap<String, Result<Laa, String>>,
-    laa_pending: HashSet<String>,
+    laa: AsyncMap<String, Result<Laa, String>>,
     /// What each game's ReShade row read from the disk, by id.
-    reshade: HashMap<String, ReshadeStatus>,
-    reshade_pending: HashSet<String>,
-    /// The ReShade tab's Shaders or Add-ons view, while it shows.
+    reshade: AsyncMap<String, ReshadeStatus>,
+    /// The ReShade tab's Shaders or Add-ons view, while it shows, and its load generation.
     reshade_panel: Option<ReshadePanel>,
+    reshade_panel_gen: u64,
     /// The upscaler DLLs found in games, their versions and cache (Versions), and the NVIDIA
     /// overrides tab's driver facts and draft.
     upscalers: UpscalerState,
@@ -429,13 +432,13 @@ struct GameManager {
     /// Packs being downloaded to list their effects, and those that failed.
     packs_downloading: HashSet<String>,
     pack_errors: HashMap<String, String>,
-    mod_dialog: Option<ModDialog>,
     /// HDR-mod's own configs, listed once the settings dialog shows HDR-mod (`Err`: what failed,
     /// tried again when the dialog opens again).
-    hdr_mod_configs: Option<Result<Vec<String>, String>>,
-    hdr_mod_configs_pending: bool,
-    /// The selected game's NVIDIA driver profile, read when DXVK settings open.
+    hdr_mod_configs: AsyncSlot<Result<Vec<String>, String>>,
+    /// The selected game's NVIDIA driver profile, read when DXVK settings open, and its request
+    /// generation so slower reads from an earlier dialog open are dropped.
     nvidia_profile: Option<Result<Option<ProfileState>, String>>,
+    nvidia_profile_gen: u64,
     /// The My PC page: the last snapshot and the changes running.
     my_pc: MyPcState,
     /// Play tracking: running games, last played, play time (`play.rs`).
@@ -446,6 +449,10 @@ struct GameManager {
     /// The keys of the sidebar's and the Library's rows near the screen: long lists build only
     /// those (`library::rows_to_build`).
     near_rows: HashSet<String>,
+    /// Last Library row keys and tile game ids reported near the screen, retained across window
+    /// resizes (column changes) and page switches to avoid single-frame blank-viewport flashes.
+    library_near_rows: HashSet<String>,
+    library_near_games: HashSet<String>,
     installs: installs::InstallsState,
     save_backups: save_backups::SaveBackupsState,
 }
@@ -516,11 +523,15 @@ impl App for GameManager {
         self.handle(message, ctx);
         // A game a desktop shortcut asked for, once everything it needs is loaded.
         self.play_when_ready(ctx);
-        // Whatever selected a game (a click, a scan, a game added), its APIs are looked up, and
-        // its saves and config folders.
-        self.request_graphics(ctx);
-        if let Some(id) = self.selected.clone() {
-            self.request_game_folders(&id, ctx);
+        // A game's page probes (graphics APIs, saves/config folders, LAA, ReShade) run only
+        // while the game page is open, avoiding unnecessary startup disk/wiki work on Library.
+        if self.page == Page::Game {
+            self.request_graphics(ctx);
+            if let Some(id) = self.selected.clone() {
+                self.request_game_folders(&id, ctx);
+            }
+            self.request_laa(ctx);
+            self.request_reshade(ctx);
         }
         // The icons kept whole follow the tiles near the screen, the selected game and the
         // Artwork dialog's (the page's band below may blur the selected one).
@@ -529,10 +540,6 @@ impl App for GameManager {
         self.request_page_art(ctx);
         // Whatever showed HDR-mod in DXVK settings, its configs are listed.
         self.request_hdr_mod_configs(ctx);
-        // A 32-bit game's LAA status, whenever it is unknown.
-        self.request_laa(ctx);
-        // What the ReShade row needs from the disk, whenever it is unknown.
-        self.request_reshade(ctx);
         // The Upscalers and NVIDIA overrides tabs' DLLs and the overrides' draft, while open.
         self.request_upscalers(ctx);
         self.request_overrides(ctx);
@@ -551,21 +558,15 @@ impl App for GameManager {
         self.root_view(window)
     }
 
-    /// Escape closes the topmost of the game menu, the Sort and filters flyout, a dialog, then
-    /// leaves My PC, or Shaders and Add-ons for the ReShade view.
+    /// Escape closes the topmost of a dialog, the game menu, the Sort and filters flyout, then
+    /// leaves My PC or Settings, or Shaders and Add-ons for the ReShade view.
     fn escape(&self) -> Option<Message> {
-        if let Some(message) = self.menu.escape().or_else(|| self.filters.escape()) {
+        if let Some(message) = self
+            .dialog_escape()
+            .or_else(|| self.menu.popup_escape())
+            .or_else(|| self.filters.escape())
+        {
             Some(message)
-        } else if self.my_pc.trial.is_some() {
-            Some(MyPcMessage::RevertMode.into())
-        } else if self.artwork.is_open() {
-            Some(artwork::ArtworkMessage::Close.into())
-        } else if self.mod_dialog.is_some() {
-            Some(Message::ModDialogClosed(DialogResult::Cancel))
-        } else if self.removing.is_some() {
-            Some(Message::RemoveClosed(DialogResult::Cancel))
-        } else if self.draft.is_some() {
-            Some(Message::DraftClosed(DialogResult::Cancel))
         } else {
             match self.page {
                 Page::MyPc | Page::Settings => Some(Message::Page(Page::Game)),
@@ -640,14 +641,12 @@ impl App for GameManager {
 }
 
 impl GameManager {
-    fn create(
-        ctx: &Ctx<Message>,
-        appearance: Appearance,
-        windows_look: WindowsLook,
-        play: Option<String>,
-    ) -> Self {
-        let mut this = Self {
+    /// Pure initial state with no startup I/O or background tasks, shared by [`Self::create`] and
+    /// tests ([`Self::for_test`]).
+    fn blank(appearance: Appearance, windows_look: WindowsLook, play: Option<String>) -> Self {
+        Self {
             games: Vec::new(),
+            search_index: Vec::new(),
             icons: icons::IconState::default(),
             query: String::new(),
             view: LibraryView::default(),
@@ -666,10 +665,8 @@ impl GameManager {
             artwork: artwork::ArtworkState::default(),
             appearance,
             windows_look,
-            graphics: HashMap::new(),
-            graphics_pending: HashSet::new(),
-            game_folders: HashMap::new(),
-            game_folders_pending: HashSet::new(),
+            graphics: AsyncMap::default(),
+            game_folders: AsyncMap::default(),
             open_after_lookup: None,
             scanning: false,
             error: None,
@@ -677,36 +674,43 @@ impl GameManager {
             pending_play: play,
             crash: None,
             picking: false,
-            draft: None,
-            removing: None,
+            modal: None,
             edit: None,
             saving: false,
             mods: ModsFile::default(),
-            mod_latest: HashMap::new(),
-            mod_latest_pending: HashSet::new(),
+            mod_latest: AsyncMap::default(),
             mod_job: None,
             queued_deploy: None,
-            laa: HashMap::new(),
-            laa_pending: HashSet::new(),
-            reshade: HashMap::new(),
-            reshade_pending: HashSet::new(),
+            laa: AsyncMap::default(),
+            reshade: AsyncMap::default(),
             reshade_panel: None,
+            reshade_panel_gen: 0,
             upscalers: UpscalerState::default(),
             shader_library: None,
             addon_library: None,
             packs_downloading: HashSet::new(),
             pack_errors: HashMap::new(),
-            mod_dialog: None,
-            hdr_mod_configs: None,
-            hdr_mod_configs_pending: false,
+            hdr_mod_configs: AsyncSlot::default(),
             nvidia_profile: None,
+            nvidia_profile_gen: 0,
             my_pc: MyPcState::default(),
             play: play::PlayTracking::default(),
             sizes: HashMap::new(),
             near_rows: HashSet::new(),
+            library_near_rows: HashSet::new(),
+            library_near_games: HashSet::new(),
             installs: installs::InstallsState::default(),
             save_backups: save_backups::SaveBackupsState::default(),
-        };
+        }
+    }
+
+    fn create(
+        ctx: &Ctx<Message>,
+        appearance: Appearance,
+        windows_look: WindowsLook,
+        play: Option<String>,
+    ) -> Self {
+        let mut this = Self::blank(appearance, windows_look, play);
         // The last scan's games show at once while the fresh scan runs.
         ctx.spawn_background(|| {
             Message::SnapshotLoaded(gm_core::snapshot::load().unwrap_or_default())
@@ -721,7 +725,7 @@ impl GameManager {
         });
         Self::load_view(ctx);
         Self::load_play(ctx);
-        Self::start_installs(ctx);
+        this.start_installs(ctx);
         Self::read_sgdb_key(ctx);
         // The NVIDIA overrides tab shows only with an NVIDIA driver: read it now.
         this.request_driver(ctx);
@@ -746,7 +750,7 @@ impl GameManager {
     /// Add game and dropping a game's file. Not while scanning: a scan that started before the
     /// save would drop the new game.
     fn can_add_game(&self) -> bool {
-        !self.scanning && !self.picking && self.draft.is_none()
+        !self.scanning && !self.picking && !matches!(self.modal, Some(Modal::AddGame(_)))
     }
 
     fn selected_game(&self) -> Option<&Game> {
@@ -785,7 +789,12 @@ impl GameManager {
         let Some(id) = self.pending_play.clone() else {
             return;
         };
-        if !self.play.ready || !self.play.choices_ready || self.games.is_empty() && self.scanning {
+        if !self.play.ready
+            || !self.play.choices_ready
+            || !self.play.startup_restores.is_empty()
+            || !self.play.restoring.is_empty()
+            || self.games.is_empty() && self.scanning
+        {
             return;
         }
         let known = self.games.iter().any(|game| game.id == id);
@@ -824,14 +833,66 @@ impl GameManager {
         true
     }
 
+    /// Rebuilds the pre-lowercased search index parallel to `self.games`.
+    fn rebuild_search_index(&mut self) {
+        self.search_index = library::search_index(&self.games);
+    }
+
+    /// Clears cached Library viewport keys whenever search/filter/sort changes the shown set so
+    /// `grid_rows_to_build` immediately builds the top of the new view instead of stale rows.
+    pub(crate) fn clear_library_viewport(&mut self) {
+        self.library_near_rows.clear();
+        self.library_near_games.clear();
+    }
+
+    /// Drops cached per-game state for games no longer in `self.games`, and closes any modal or
+    /// Artwork dialog targeting a game that vanished.
+    fn prune_missing_games(&mut self) {
+        let ids: HashSet<&str> = self.games.iter().map(|game| game.id.as_str()).collect();
+        self.icons.retain(&ids);
+        self.covers.retain(&ids);
+        self.page_art.retain(&ids);
+        self.graphics.retain(|id| ids.contains(id.as_str()));
+        self.game_folders.retain(|id| ids.contains(id.as_str()));
+        self.laa.retain(|id| ids.contains(id.as_str()));
+        self.reshade.retain(|id| ids.contains(id.as_str()));
+        self.upscalers.found.retain(|id| ids.contains(id.as_str()));
+        self.sizes.retain(|id, _| ids.contains(id.as_str()));
+        self.save_backups.retain(&ids);
+        self.library_near_games
+            .retain(|id| ids.contains(id.as_str()));
+        self.library_near_rows.retain(|key| {
+            key.strip_prefix(library_page::ROW_KEY)
+                .is_some_and(|id| ids.contains(id))
+        });
+        let modal_gone = match &self.modal {
+            Some(Modal::Rename(rename)) => !ids.contains(rename.id.as_str()),
+            Some(Modal::Uninstall(uninstall)) => !ids.contains(uninstall.id.as_str()),
+            Some(Modal::RemoveGame(id)) => !ids.contains(id.as_str()),
+            Some(Modal::Mod(
+                ModDialog::Settings { game_id, .. } | ModDialog::ReshadeSettings { game_id, .. },
+            )) => !ids.contains(game_id.as_str()),
+            _ => false,
+        };
+        if modal_gone {
+            self.modal = None;
+        }
+        let _ = self
+            .menu
+            .open
+            .take_if(|open| !ids.contains(open.id.as_str()));
+        self.artwork.close_if_game_missing(&ids);
+    }
+
     /// Shows another page. Leaving the game page leaves its Shaders or Add-ons view
-    /// (`leave_reshade_view`).
+    /// (`leave_reshade_view`) and drops its decoded page art textures.
     fn go_to(&mut self, page: Page, context: &Ctx<Message>) {
         if page == self.page {
             return;
         }
         if self.page == Page::Game {
             self.leave_reshade_view(context);
+            self.page_art.clear_pictures();
         }
         self.page = page;
         if page == Page::MyPc {
@@ -849,15 +910,13 @@ impl GameManager {
     fn select(&mut self, id: String, context: &Ctx<Message>) {
         if self.selected.as_deref() != Some(id.as_str()) {
             self.leave_reshade_view(context);
+            // Its While playing card's displays (one may have been plugged in).
+            self.play.forget_displays();
         }
-        // Looked up again as the page shows: a game started since may have made its folders.
-        if !self.game_folders_pending.contains(&id) {
-            self.game_folders.remove(&id);
-        }
-        // And its While playing card's displays (one may have been plugged in), and its save
-        // backups.
-        self.play.forget_displays();
-        self.forget_save_backups(&id);
+        // Looked up again as the page shows: a game started since may have made its folders or
+        // saves, without cancelling an in-flight lookup for the same game.
+        self.game_folders.remove_if_idle(&id);
+        self.save_backups.by_game.remove_if_idle(&id);
         self.selected = Some(id);
         self.go_to(Page::Game, context);
     }
@@ -872,7 +931,8 @@ impl GameManager {
         {
             self.leave_reshade_view(context);
         }
-        let deploying = matches!(self.mod_job, Some((_, ModKind::Deploy)));
+        let deploying =
+            matches!(self.mod_job, Some((_, ModKind::Deploy))) || self.queued_deploy.is_some();
         if self.page != Page::Game
             || self.tab != GameTab::Reshade
             || self.reshade_panel.is_some()
@@ -890,17 +950,21 @@ impl GameManager {
 
     /// Looks up the selected game's graphics APIs in the background, once per game.
     fn request_graphics(&mut self, context: &Ctx<Message>) {
-        let Some(game) = self.selected_game() else {
+        let Some(id) = self.selected.as_deref() else {
             return;
         };
-        if self.graphics.contains_key(&game.id) || self.graphics_pending.contains(&game.id) {
+        if !self.graphics.needs_fetch(id) {
             return;
         }
-        let game = game.clone();
-        self.graphics_pending.insert(game.id.clone());
+        let Some(game) = self.selected_game().cloned() else {
+            return;
+        };
+        let Some(generation) = self.graphics.begin(game.id.clone()) else {
+            return;
+        };
         context.spawn_background(move || {
             let info = gm_core::graphics::detect(&game);
-            Message::GraphicsDetected(game.id, info)
+            Message::GraphicsDetected(generation, game.id, info)
         });
     }
 }
@@ -919,16 +983,18 @@ impl GameManager {
     /// Looks up a game's saves and config folders in the background, unless they are known or
     /// being looked up. Reads the wiki (cached for a month) and the disk.
     fn request_game_folders(&mut self, id: &str, context: &Ctx<Message>) {
-        if self.game_folders.contains_key(id) || self.game_folders_pending.contains(id) {
+        if !self.game_folders.needs_fetch(id) {
             return;
         }
         let Some(game) = self.games.iter().find(|game| game.id == id).cloned() else {
             return;
         };
-        self.game_folders_pending.insert(game.id.clone());
+        let Some(generation) = self.game_folders.begin(game.id.clone()) else {
+            return;
+        };
         context.spawn_background(move || {
             let folders = gm_core::game_data::folders(&game).map_err(|e| e.to_string());
-            Message::GameFoldersLoaded(game.id, folders)
+            Message::GameFoldersLoaded(generation, game.id, folders)
         });
     }
 
@@ -980,16 +1046,29 @@ fn api_list(apis: &[GraphicsApi]) -> String {
         .join(", ")
 }
 
+/// True only for an existing directory on a local drive letter (`C:\...` or `\\?\C:\...`),
+/// skipping UNC/network paths so probing never stalls the UI thread.
+fn is_local_disk_dir(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    ) && path.is_dir()
+}
+
 impl GameManager {
     fn handle(&mut self, message: Message, context: &Ctx<Message>) {
         match message {
-            Message::GraphicsDetected(id, info) => {
-                self.graphics_pending.remove(&id);
-                self.graphics.insert(id, info);
+            Message::GraphicsDetected(generation, id, info) => {
+                if !self.graphics.finish(id, generation, info) {
+                    context.quiet();
+                }
             }
-            Message::GameFoldersLoaded(id, folders) => {
-                self.game_folders_pending.remove(&id);
-                self.game_folders.insert(id.clone(), folders);
+            Message::GameFoldersLoaded(generation, id, folders) => {
+                if !self.game_folders.finish(id.clone(), generation, folders) {
+                    context.quiet();
+                    return;
+                }
                 if let Some((_, kind)) = self.open_after_lookup.take_if(|(wanted, _)| *wanted == id)
                 {
                     self.open_game_folder(&id, kind);
@@ -1013,19 +1092,20 @@ impl GameManager {
                     return;
                 }
                 self.games = games;
+                self.rebuild_search_index();
                 // A program may have changed (an update, or another one chosen), and a game may
                 // have made its saves folder since.
                 self.laa.clear();
                 self.reshade.clear();
-                self.upscalers.found.clear();
+                self.upscalers.clear_found();
                 self.game_folders.clear();
                 if !auto || !errors.is_empty() {
                     self.error = (!errors.is_empty()).then(|| errors.join("\n"));
                 }
                 self.selected = library::keep_selection(&self.games, self.selected.as_deref());
                 self.tidy_view();
-                Self::load_icons(self.games.clone(), true, context);
-                self.drop_covers_of_missing_games();
+                self.prune_missing_games();
+                self.load_icons(self.games.clone(), true, context);
                 self.load_covers(true, true, context);
                 self.rewatch(context);
                 self.measure_sizes(context);
@@ -1034,8 +1114,9 @@ impl GameManager {
                 // Only before the first scan has listed anything; the scan then replaces it.
                 if self.scanning && self.games.is_empty() && !games.is_empty() {
                     self.games = games;
+                    self.rebuild_search_index();
                     self.selected = library::keep_selection(&self.games, self.selected.as_deref());
-                    Self::load_icons(self.games.clone(), false, context);
+                    self.load_icons(self.games.clone(), false, context);
                     // What is on this PC already; the scan asks the network for the rest.
                     self.load_covers(false, false, context);
                     self.rewatch(context);
@@ -1043,11 +1124,22 @@ impl GameManager {
             }
             Message::Icon(message) => self.handle_icon(message, context),
             Message::ScaleChanged => self.rescale_icons(context),
-            Message::Search(query) => self.query = query,
-            Message::ClearSearch => self.query.clear(),
+            Message::Search(query) => {
+                self.query = query;
+                self.clear_library_viewport();
+            }
+            Message::ClearSearch => {
+                self.query.clear();
+                self.clear_library_viewport();
+            }
             Message::SearchSubmit => {
-                let first =
-                    library::first_shown(&self.games, &self.query, &self.view, self.facts());
+                let first = library::first_shown_indexed(
+                    &self.games,
+                    &self.search_index,
+                    &self.query,
+                    &self.view,
+                    self.facts(),
+                );
                 if let Some(index) = first {
                     let id = self.games[index].id.clone();
                     self.select(id, context);
@@ -1061,8 +1153,8 @@ impl GameManager {
             }
             Message::Menu(message) => self.handle_menu(message, context),
             Message::Cover(message) => self.handle_cover(message, context),
-            Message::PageArt(message) => self.handle_page_art(message),
-            Message::Artwork(message) => self.handle_artwork(message, context),
+            Message::PageArt(message) => self.handle_page_art(message, context),
+            Message::Artwork(message) => self.handle_artwork(*message, context),
             Message::Settings(message) => self.handle_settings(message, context),
             Message::Window(command) => context.window(command),
             Message::Page(page) => self.go_to(page, context),
@@ -1155,11 +1247,12 @@ impl GameManager {
                 // whether it lists DXVK, the upscalers' on what was swapped.
                 self.laa.clear();
                 self.reshade.clear();
-                self.upscalers.found.clear();
+                self.upscalers.clear_found();
             }
-            Message::ModLatest(line, latest) => {
-                self.mod_latest_pending.remove(&line);
-                self.mod_latest.insert(line, latest);
+            Message::ModLatest(generation, line, latest) => {
+                if !self.mod_latest.finish(line, generation, latest) {
+                    context.quiet();
+                }
             }
             Message::ModsLoaded(Err(e)) => {
                 self.filters.mods_ready = true;
@@ -1180,8 +1273,8 @@ impl GameManager {
                     Message::ModJobDone(dxvk::install(&game, api).map_err(|e| e.to_string()))
                 });
             }
-            Message::UninstallDxvk => {
-                let Some(game) = self.selected_game().cloned() else {
+            Message::UninstallDxvk(id) => {
+                let Some(game) = self.games.iter().find(|game| game.id == id).cloned() else {
                     return;
                 };
                 if !self.begin_mod_job(&game.id, ModKind::Dxvk) {
@@ -1219,11 +1312,12 @@ impl GameManager {
                     .err()
                     .map(|e| e.to_string());
             }
-            Message::ShowDxvkInfo => self.mod_dialog = Some(ModDialog::Info),
-            Message::ShowLaaInfo => self.mod_dialog = Some(ModDialog::LaaInfo),
-            Message::LaaLoaded(id, status) => {
-                self.laa_pending.remove(&id);
-                self.laa.insert(id, status);
+            Message::ShowDxvkInfo => self.modal = Some(Modal::Mod(ModDialog::Info)),
+            Message::ShowLaaInfo => self.modal = Some(Modal::Mod(ModDialog::LaaInfo)),
+            Message::LaaLoaded(generation, id, status) => {
+                if !self.laa.finish(id, generation, status) {
+                    context.quiet();
+                }
             }
             Message::EnableLaa | Message::RestoreLaa => {
                 let Some(game) = self.selected_game().cloned() else {
@@ -1250,38 +1344,47 @@ impl GameManager {
                 let (id, program) = (game.id.clone(), game.program.clone());
                 // The driver profile as it is now, for the NVIDIA section.
                 self.nvidia_profile = None;
+                self.nvidia_profile_gen += 1;
+                let generation = self.nvidia_profile_gen;
                 if let Some(exe) = program.as_deref().and_then(Path::file_name) {
                     let exe = exe.to_string_lossy().into_owned();
+                    let load_id = id.clone();
                     context.spawn_background(move || {
                         let read = gm_core::nvidia::read(&exe).map_err(|e| e.to_string());
-                        Message::NvidiaLoaded(id, read)
+                        Message::NvidiaLoaded(generation, load_id, read)
                     });
                 }
-                self.mod_dialog = Some(ModDialog::Settings(DxvkSettings {
-                    variant: state.variant,
-                    config: state.config,
-                    nvidia: state.nvidia,
+                self.modal = Some(Modal::Mod(ModDialog::Settings {
+                    game_id: id,
+                    settings: DxvkSettings::new(state.variant, state.config, state.nvidia),
                 }));
                 // A list that failed (offline) is asked for again.
-                if matches!(self.hdr_mod_configs, Some(Err(_))) {
-                    self.hdr_mod_configs = None;
+                if matches!(self.hdr_mod_configs.get(), Some(Err(_))) {
+                    self.hdr_mod_configs.clear();
                 }
             }
-            Message::NvidiaLoaded(id, read) => {
-                if self.selected.as_deref() == Some(id.as_str()) {
+            Message::NvidiaLoaded(generation, id, read) => {
+                let matches_dialog = matches!(
+                    self.mod_dialog(),
+                    Some(ModDialog::Settings { game_id, .. }) if *game_id == id
+                );
+                if generation == self.nvidia_profile_gen && matches_dialog {
                     self.nvidia_profile = Some(read);
+                } else {
+                    context.quiet();
                 }
             }
             Message::DxvkSettingsEdited(edit) => {
-                if let Some(ModDialog::Settings(settings)) = &mut self.mod_dialog {
+                if let Some(ModDialog::Settings { settings, .. }) = self.mod_dialog_mut() {
                     settings.edit(edit);
                 }
             }
-            Message::HdrModConfigsLoaded(configs) => {
-                self.hdr_mod_configs_pending = false;
-                self.hdr_mod_configs = Some(configs);
+            Message::HdrModConfigsLoaded(generation, configs) => {
+                if !self.hdr_mod_configs.finish(generation, configs) {
+                    context.quiet();
+                }
             }
-            message @ (Message::ShaderLibraryLoaded(_)
+            message @ (Message::ShaderLibraryLoaded(..)
             | Message::ShaderPackChecked(..)
             | Message::ShaderEffectChecked(..)
             | Message::ShaderPackExpanded(_)
@@ -1305,22 +1408,33 @@ impl GameManager {
             | Message::ImportPicked(_)
             | Message::ShadersImported(_)
             | Message::OpenCustomFolder) => self.handle_shaders(message, context),
-            message @ (Message::AddonLibraryLoaded(_)
+            message @ (Message::AddonLibraryLoaded(..)
             | Message::AddonSwitched(..)
             | Message::OpenAddonFolder
             | Message::CloseAddons) => self.handle_addons(message, context),
             message @ (Message::ReshadeTargetChosen(_) | Message::UseSharedChoice) => {
                 self.handle_target(message, context);
             }
-            Message::Upscalers(message) => self.handle_upscalers(message, context),
-            Message::MyPc(message) => self.handle_my_pc(message, context),
+            Message::Upscalers(message) => self.handle_upscalers(*message, context),
+            Message::MyPc(message) => self.handle_my_pc(*message, context),
             Message::Play(message) => self.handle_play(message, context),
             Message::Installs(message) => self.handle_installs(message, context),
             Message::NearScreen(keys) => {
-                self.handle_cover(
-                    covers::CoverMessage::Near(covers::near_tiles(&keys)),
-                    context,
-                );
+                let near_tiles = covers::near_tiles(&keys);
+                let lib_rows: HashSet<String> = keys
+                    .iter()
+                    .filter(|key| key.starts_with(library_page::ROW_KEY))
+                    .cloned()
+                    .collect();
+                if self.page == Page::Library {
+                    if !lib_rows.is_empty() {
+                        self.library_near_rows = lib_rows;
+                    }
+                    if !near_tiles.is_empty() {
+                        self.library_near_games = near_tiles.clone();
+                    }
+                }
+                self.handle_cover(covers::CoverMessage::Near(near_tiles), context);
                 let rows: HashSet<String> = keys
                     .into_iter()
                     .filter(|key| {
@@ -1335,9 +1449,10 @@ impl GameManager {
                 self.near_rows = rows;
             }
             Message::SaveBackup(message) => self.handle_save_backups(message, context),
-            Message::ReshadeLoaded(id, status) => {
-                self.reshade_pending.remove(&id);
-                self.reshade.insert(id, status);
+            Message::ReshadeLoaded(generation, id, status) => {
+                if !self.reshade.finish(id, generation, status) {
+                    context.quiet();
+                }
             }
             Message::InstallReshade => {
                 let Some(game) = self.selected_game() else {
@@ -1354,8 +1469,8 @@ impl GameManager {
                     Message::ModJobDone(reshade::install(&game, api).map_err(|e| e.to_string()))
                 });
             }
-            Message::UninstallReshade => {
-                let Some(game) = self.selected_game().cloned() else {
+            Message::UninstallReshade(id) => {
+                let Some(game) = self.games.iter().find(|game| game.id == id).cloned() else {
                     return;
                 };
                 if !self.begin_mod_job(&game.id, ModKind::Reshade) {
@@ -1365,7 +1480,7 @@ impl GameManager {
                     Message::ModJobDone(reshade::uninstall(&game).map_err(|e| e.to_string()))
                 });
             }
-            Message::ShowReshadeInfo => self.mod_dialog = Some(ModDialog::ReshadeInfo),
+            Message::ShowReshadeInfo => self.modal = Some(Modal::Mod(ModDialog::ReshadeInfo)),
             Message::ShowReshadeSettings => {
                 let Some(game) = self.selected_game() else {
                     return;
@@ -1374,33 +1489,38 @@ impl GameManager {
                     .mods
                     .reshade(&game.id)
                     .map_or(ReshadeVariant::default(), |state| state.variant);
-                self.mod_dialog = Some(ModDialog::ReshadeSettings(variant));
+                self.modal = Some(Modal::Mod(ModDialog::ReshadeSettings {
+                    game_id: game.id.clone(),
+                    variant,
+                }));
             }
             Message::ReshadeVariantChosen(index) => {
-                if let Some(ModDialog::ReshadeSettings(variant)) = &mut self.mod_dialog
+                if let Some(ModDialog::ReshadeSettings { variant, .. }) = self.mod_dialog_mut()
                     && let Some(&chosen) = index.and_then(|index| ReshadeVariant::ALL.get(index))
                 {
                     *variant = chosen;
                 }
             }
-            Message::AskFirst(confirm) => self.mod_dialog = Some(ModDialog::Confirm(confirm)),
+            Message::AskFirst(confirm) => {
+                self.modal = Some(Modal::Mod(ModDialog::Confirm(confirm)));
+            }
             Message::ModDialogClosed(result) => {
-                let dialog = self.mod_dialog.take();
+                let Some(Modal::Mod(dialog)) =
+                    self.modal.take_if(|modal| matches!(modal, Modal::Mod(_)))
+                else {
+                    return;
+                };
                 if result != DialogResult::Primary {
                     return;
                 }
-                // A removal said yes to: what it asked about now runs.
-                let dialog = match dialog {
-                    Some(ModDialog::Confirm(confirm)) => {
-                        return self.handle(*confirm.then, context);
-                    }
-                    other => other,
-                };
-                let Some(game) = self.selected_game().cloned() else {
-                    return;
-                };
                 match dialog {
-                    Some(ModDialog::Settings(settings)) => {
+                    // A removal said yes to: what it asked about now runs.
+                    ModDialog::Confirm(confirm) => self.handle(*confirm.then, context),
+                    ModDialog::Settings { game_id, settings } => {
+                        let Some(game) = self.games.iter().find(|game| game.id == game_id).cloned()
+                        else {
+                            return;
+                        };
                         let api = self.mod_api(&game);
                         if !self.begin_mod_job(&game.id, ModKind::Dxvk) {
                             return;
@@ -1416,7 +1536,11 @@ impl GameManager {
                             Message::ModJobDone(saved.map_err(|e| e.to_string()))
                         });
                     }
-                    Some(ModDialog::ReshadeSettings(variant)) => {
+                    ModDialog::ReshadeSettings { game_id, variant } => {
+                        let Some(game) = self.games.iter().find(|game| game.id == game_id).cloned()
+                        else {
+                            return;
+                        };
                         if !self.begin_mod_job(&game.id, ModKind::Reshade) {
                             return;
                         }
@@ -1446,11 +1570,12 @@ impl GameManager {
                 else {
                     return;
                 };
-                // Opens where the field's program is, else in the install folder.
+                // Opens where the field's program is (probing only local disk folders so an
+                // unreachable UNC path never stalls the UI thread), else in the install folder.
                 let current = PathBuf::from(draft.fields.get(field).trim());
                 let folder = current
                     .parent()
-                    .filter(|dir| !dir.as_os_str().is_empty() && dir.is_dir())
+                    .filter(|dir| is_local_disk_dir(dir))
                     .map(Path::to_path_buf)
                     .or_else(|| game.install_dir.clone());
                 let mut picker = match field {
@@ -1492,9 +1617,9 @@ impl GameManager {
                 self.saving = true;
                 // Checking the paths and writing the file are disk work.
                 context.spawn_background(move || {
-                    let saved = edit::check_paths(&edits).and_then(|()| {
-                        gm_core::config::save_edits(&id, &edits).map_err(|e| e.to_string())
-                    });
+                    let saved = gm_core::config::check_edit_paths(&edits)
+                        .and_then(|()| gm_core::config::save_edits(&id, &edits))
+                        .map_err(|e| e.to_string());
                     Message::EditsSaved(saved)
                 });
             }
@@ -1589,22 +1714,28 @@ impl GameManager {
             Message::DraftReady(ready) => {
                 self.picking = false;
                 match ready {
-                    Ok(game) => self.draft = Some(game),
+                    Ok(game) => {
+                        if self.modal.is_none() {
+                            self.modal = Some(Modal::AddGame(game));
+                        }
+                    }
                     Err(e) => self.error = Some(e),
                 }
             }
             Message::DraftName(name) => {
-                if let Some(draft) = &mut self.draft {
+                if let Some(Modal::AddGame(draft)) = &mut self.modal {
                     draft.name = name;
                 }
             }
             Message::DraftArgs(args) => {
-                if let Some(draft) = &mut self.draft {
+                if let Some(Modal::AddGame(draft)) = &mut self.modal {
                     draft.args = args;
                 }
             }
             Message::DraftClosed(result) => {
-                if let Some(draft) = self.draft.take()
+                if let Some(Modal::AddGame(draft)) = self
+                    .modal
+                    .take_if(|modal| matches!(modal, Modal::AddGame(_)))
                     && result == DialogResult::Primary
                 {
                     context.spawn_background(move || {
@@ -1626,17 +1757,21 @@ impl GameManager {
                 if library::shown(one, &self.query, &self.view, self.facts()).is_empty() {
                     self.query.clear();
                     library::clear(&mut self.view);
+                    self.clear_library_viewport();
                 }
                 self.selected = Some(game.id.clone());
-                Self::load_icons(vec![game.clone()], false, context);
+                self.load_icons(vec![game.clone()], false, context);
                 self.games.push(game);
                 gm_core::sort_games(&mut self.games);
+                self.rebuild_search_index();
                 self.load_covers(true, false, context);
                 self.rewatch(context);
             }
-            Message::RemoveGame(id) => self.removing = Some(id),
+            Message::RemoveGame(id) => self.modal = Some(Modal::RemoveGame(id)),
             Message::RemoveClosed(result) => {
-                if let Some(id) = self.removing.take()
+                if let Some(Modal::RemoveGame(id)) = self
+                    .modal
+                    .take_if(|modal| matches!(modal, Modal::RemoveGame(_)))
                     && result == DialogResult::Primary
                 {
                     // A pinned one leaves quick access too, and its cover and page art go.
@@ -1662,8 +1797,8 @@ impl GameManager {
             }
             Message::CustomGameRemoved(Ok(id)) => {
                 self.games.retain(|game| game.id != id);
-                self.icons.forget(&id);
-                self.drop_covers_of_missing_games();
+                self.rebuild_search_index();
+                self.prune_missing_games();
                 self.selected = library::keep_selection(&self.games, self.selected.as_deref());
                 self.tidy_view();
                 self.rewatch(context);
@@ -1672,5 +1807,440 @@ impl GameManager {
                 self.error = Some(e);
             }
         }
+    }
+}
+
+#[cfg(test)]
+impl GameManager {
+    /// Constructs a blank `GameManager` without running startup background scans or disk I/O,
+    /// for deterministic state-machine tests driven with `Ctx::headless()`.
+    pub(crate) fn for_test() -> Self {
+        Self::blank(Appearance::default(), WindowsLook::default(), None)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_game(id: &str, name: &str, store: Store) -> Game {
+    Game {
+        id: id.into(),
+        name: name.into(),
+        store,
+        install_dir: Some(PathBuf::from(format!(r"C:\Games\{name}"))),
+        launch: Launch::Uri(format!("steam://run/{id}")),
+        alt_launches: Vec::new(),
+        icon: None,
+        program: Some(PathBuf::from(format!(r"C:\Games\{name}\game.exe"))),
+        arch: Some(gm_core::Arch::X64),
+        pinned: None,
+        hidden: false,
+        installed: None,
+        edits: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mod_dialog_targets_its_own_game_even_when_scan_changes_selection() {
+        let ctx = Ctx::headless();
+        let mut app = GameManager::for_test();
+        let alpha = test_game("steam:10", "Alpha", Store::Steam);
+        let beta = test_game("steam:20", "Beta", Store::Steam);
+        app.update(
+            Message::Scanned(vec![alpha.clone(), beta.clone()], Vec::new()),
+            &ctx,
+        );
+        app.update(Message::Select(Some(beta.id.clone())), &ctx);
+        assert_eq!(app.selected.as_deref(), Some("steam:20"));
+
+        // Open DXVK settings for Beta, then an auto-scan removes Beta so selection moves to Alpha
+        // and the ghost modal closes automatically.
+        app.update(Message::ShowDxvkSettings, &ctx);
+        assert!(matches!(
+            app.mod_dialog(),
+            Some(ModDialog::Settings { game_id, .. }) if game_id == "steam:20"
+        ));
+        app.update(Message::Scanned(vec![alpha.clone()], Vec::new()), &ctx);
+        assert_eq!(app.selected.as_deref(), Some("steam:10"));
+        assert!(
+            app.modal.is_none(),
+            "modal targeting uninstalled game must close on scan"
+        );
+
+        // Confirming the closed dialog is a safe no-op and must NOT modify Alpha.
+        let _ = ctx.take_spawn_counts();
+        app.update(Message::ModDialogClosed(DialogResult::Primary), &ctx);
+        assert!(app.mod_job.is_none());
+
+        // When Beta is still present but selection changed to Alpha, confirming still targets Beta.
+        app.update(
+            Message::Scanned(vec![alpha.clone(), beta.clone()], Vec::new()),
+            &ctx,
+        );
+        app.update(Message::Select(Some(beta.id.clone())), &ctx);
+        app.update(Message::ShowReshadeSettings, &ctx);
+        app.selected = Some(alpha.id.clone());
+        app.update(Message::ModDialogClosed(DialogResult::Primary), &ctx);
+        assert_eq!(app.mod_job, Some(("steam:20".to_owned(), ModKind::Reshade)));
+    }
+
+    #[test]
+    fn page_game_probes_defer_on_library_and_leaving_evicts_page_art() {
+        let ctx = Ctx::headless();
+        let mut app = GameManager::for_test();
+        let mut retro = test_game("steam:220", "Half-Life 2", Store::Steam);
+        retro.arch = Some(gm_core::Arch::X86);
+
+        // Staying on Page::Library after a scan must NOT fire per-game Page::Game probes.
+        assert_eq!(app.page, Page::Library);
+        app.update(Message::Scanned(vec![retro.clone()], Vec::new()), &ctx);
+        assert_eq!(app.selected.as_deref(), Some("steam:220"));
+        assert!(!app.graphics.has_pending());
+        assert!(!app.game_folders.has_pending());
+        assert!(!app.laa.has_pending());
+        assert!(!app.reshade.has_pending());
+
+        // Navigating to Page::Game immediately triggers all 4 probes for the 32-bit game.
+        app.update(Message::Page(Page::Game), &ctx);
+        assert!(app.graphics.is_pending("steam:220"));
+        assert!(app.game_folders.is_pending("steam:220"));
+        assert!(app.laa.is_pending("steam:220"));
+        assert!(app.reshade.is_pending("steam:220"));
+
+        // Load a decoded hero texture into page_art, then leave Page::Game -> evicted.
+        let pic = std::sync::Arc::new(ui::image::Picture {
+            width: 4,
+            height: 4,
+            pixels: vec![0xFF; 64],
+        });
+        app.page_art.seed_background_for_test("steam:220", pic);
+        assert!(app.page_art.shown("steam:220").background.is_some());
+        app.update(Message::Page(Page::Library), &ctx);
+        assert!(app.page_art.shown("steam:220").background.is_none());
+    }
+
+    #[test]
+    fn scanned_prunes_uninstalled_games_and_updates_search_index() {
+        let ctx = Ctx::headless();
+        let mut app = GameManager::for_test();
+        let gone = test_game("steam:10", "Counter-Strike", Store::Steam);
+        let kept = test_game("steam:400", "Portal", Store::Steam);
+
+        app.update(
+            Message::Scanned(vec![gone.clone(), kept.clone()], Vec::new()),
+            &ctx,
+        );
+        app.graphics.insert_ready("steam:10".into(), None);
+        app.graphics.insert_ready("steam:400".into(), None);
+        app.sizes.insert("steam:10".into(), 500);
+        app.sizes.insert("steam:400".into(), 900);
+
+        // Next scan drops steam:10 -> cached maps are pruned and search_index stays in sync.
+        app.update(Message::Scanned(vec![kept], Vec::new()), &ctx);
+        assert!(!app.graphics.contains_key("steam:10"));
+        assert!(app.graphics.contains_key("steam:400"));
+        assert!(!app.sizes.contains_key("steam:10"));
+        assert_eq!(app.sizes.get("steam:400"), Some(&900));
+        assert_eq!(app.search_index.len(), 1);
+
+        // SearchSubmit uses the rebuilt index to select Portal and switch to Page::Game.
+        app.update(Message::Search("portal".into()), &ctx);
+        app.update(Message::SearchSubmit, &ctx);
+        assert_eq!(app.selected.as_deref(), Some("steam:400"));
+        assert_eq!(app.page, Page::Game);
+    }
+
+    #[test]
+    fn all_pages_and_tabs_build_and_lay_out_cleanly() {
+        struct FixedMeasure;
+        impl ui::layout::Measure for FixedMeasure {
+            fn text(&self, spec: &ui::el::TextSpec, max_width: f32) -> (f32, f32) {
+                let width = spec.text.chars().count() as f32 * 7.0;
+                if !spec.wrap || width <= max_width {
+                    (width, 16.0)
+                } else {
+                    let lines = (width / max_width.max(7.0)).ceil();
+                    (max_width, lines * 16.0)
+                }
+            }
+        }
+
+        let ctx = Ctx::headless();
+        let mut app = GameManager::for_test();
+        let g1 = test_game("steam:220", "Half-Life 2", Store::Steam);
+        let g2 = test_game("epic:aw2", "Alan Wake II", Store::Epic);
+        app.update(Message::Scanned(vec![g1, g2], Vec::new()), &ctx);
+        app.selected = Some("steam:220".into());
+
+        let window = WindowInfo {
+            size: (1180.0, 760.0),
+            maximized: false,
+        };
+        let scrolls = HashMap::new();
+        let layout_page = |app: &GameManager| {
+            let root = app.view(&window);
+            let placed = ui::layout::Layout::new(&FixedMeasure, &scrolls)
+                .place(&root, ui::el::Rect::new(0.0, 0.0, 1180.0, 760.0));
+            assert_eq!(placed.rect.w, 1180.0);
+            assert_eq!(placed.rect.h, 760.0);
+            assert!(!placed.children.is_empty());
+        };
+
+        for page in [Page::Library, Page::MyPc, Page::Settings] {
+            app.page = page;
+            layout_page(&app);
+        }
+        app.page = Page::Game;
+        for tab in [
+            GameTab::Overview,
+            GameTab::Reshade,
+            GameTab::Mods,
+            GameTab::Upscalers,
+            GameTab::Nvidia,
+        ] {
+            app.tab = tab;
+            layout_page(&app);
+        }
+    }
+
+    #[test]
+    fn modal_priority_escape_and_dialog_open_stay_aligned() {
+        use game_menu::MenuAction;
+
+        let ctx = Ctx::headless();
+        let mut app = GameManager::for_test();
+        let g1 = test_game("custom:1", "Demo", Store::Custom);
+        app.update(Message::Scanned(vec![g1], Vec::new()), &ctx);
+        assert!(app.dialog_escape().is_none());
+        assert!(!app.dialog_open());
+
+        // Each mutually exclusive `Modal` variant sets `dialog_open()`, has a matching Escape
+        // action, and closes cleanly on Escape.
+        type Opener = fn(&mut GameManager, &Ctx<Message>);
+        let openers: [(&str, Opener); 5] = [
+            ("Rename", |app, ctx| {
+                app.update(
+                    MenuMessage::Open("custom:1".into(), (10.0, 10.0)).into(),
+                    ctx,
+                );
+                app.update(MenuMessage::Pick(MenuAction::Rename).into(), ctx);
+            }),
+            ("Uninstall", |app, ctx| {
+                app.update(
+                    MenuMessage::UninstallRoute(
+                        "custom:1".into(),
+                        Some(gm_core::uninstall::Route::Steam("220".into())),
+                    )
+                    .into(),
+                    ctx,
+                );
+            }),
+            ("AddGame", |app, _| {
+                app.modal = Some(Modal::AddGame(NewGame {
+                    name: "New".into(),
+                    program: PathBuf::from(r"C:\Games\New\new.exe"),
+                    args: String::new(),
+                    icon: None,
+                }));
+            }),
+            ("RemoveGame", |app, ctx| {
+                app.update(Message::RemoveGame("custom:1".into()), ctx);
+            }),
+            ("Mod", |app, ctx| {
+                app.update(Message::ShowDxvkInfo, ctx);
+            }),
+        ];
+
+        for (label, open) in openers {
+            open(&mut app, &ctx);
+            assert!(app.modal.is_some(), "{label} must populate self.modal");
+            assert!(app.dialog_open(), "{label} must report dialog_open()");
+            let esc = app.escape().expect("Escape dismisses active modal");
+            app.update(esc, &ctx);
+            assert!(app.modal.is_none(), "{label} must close on Escape");
+            assert!(!app.dialog_open());
+        }
+
+        // Priority stack: Modal beats Artwork, and both beat light-dismiss popups (menu, filters).
+        app.filters.open = true;
+        app.update(
+            MenuMessage::Open("custom:1".into(), (20.0, 20.0)).into(),
+            &ctx,
+        );
+        app.update(
+            artwork::ArtworkMessage::Open("custom:1".into(), gm_core::steamgriddb::Kind::Cover)
+                .into(),
+            &ctx,
+        );
+        app.update(Message::ShowDxvkInfo, &ctx);
+
+        assert!(matches!(app.modal, Some(Modal::Mod(_))));
+        let esc = app.escape().expect("Escape closes Modal first");
+        app.update(esc, &ctx);
+        assert!(app.modal.is_none());
+
+        assert!(app.artwork.is_open());
+        let esc = app.escape().expect("Escape closes Artwork next");
+        app.update(esc, &ctx);
+        assert!(!app.artwork.is_open());
+
+        assert!(!app.dialog_open());
+        assert!(app.menu.open.is_some());
+        let esc = app.escape().expect("Escape closes context menu");
+        app.update(esc, &ctx);
+        assert!(app.menu.open.is_none());
+        assert!(app.filters.open);
+        let esc = app.escape().expect("Escape closes filters flyout");
+        app.update(esc, &ctx);
+        assert!(!app.filters.open);
+        assert!(app.escape().is_none());
+    }
+
+    #[test]
+    fn library_near_viewport_is_preserved_across_page_switches_and_pruned_on_rescan() {
+        let ctx = Ctx::headless();
+        let mut app = GameManager::for_test();
+        let g1 = test_game("steam:1", "One", Store::Steam);
+        let g2 = test_game("steam:2", "Two", Store::Steam);
+        app.update(Message::Scanned(vec![g1.clone(), g2], Vec::new()), &ctx);
+        assert_eq!(app.page, Page::Library);
+
+        // Library reports visible rows and tiles.
+        let lib_keys: HashSet<String> = [
+            "tiles:steam:1",
+            "tile:steam:1",
+            "tile:steam:2",
+            "game:steam:1",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        app.update(Message::NearScreen(lib_keys), &ctx);
+        assert!(app.library_near_rows.contains("tiles:steam:1"));
+        assert!(app.library_near_games.contains("steam:1"));
+        assert!(app.library_near_games.contains("steam:2"));
+
+        // Switching to Page::Game causes NearScreen to report only sidebar keys; Library cache stays.
+        app.update(Message::Page(Page::Game), &ctx);
+        let game_keys: HashSet<String> = ["game:steam:1"].into_iter().map(str::to_owned).collect();
+        app.update(Message::NearScreen(game_keys), &ctx);
+        assert!(app.library_near_rows.contains("tiles:steam:1"));
+        assert!(app.library_near_games.contains("steam:2"));
+
+        // Rescanning after steam:2 is uninstalled prunes steam:2 from the cached viewport set.
+        app.update(Message::Scanned(vec![g1], Vec::new()), &ctx);
+        assert!(app.library_near_games.contains("steam:1"));
+        assert!(!app.library_near_games.contains("steam:2"));
+
+        // Changing search or filter clears cached Library viewport keys so the new top builds.
+        app.update(Message::Search("one".into()), &ctx);
+        assert!(app.library_near_rows.is_empty());
+        assert!(app.library_near_games.is_empty());
+    }
+
+    #[test]
+    fn message_size_stays_compact() {
+        let bytes = std::mem::size_of::<Message>();
+        assert!(
+            bytes <= 320,
+            "Message grew unexpectedly to {bytes} bytes (check large unboxed variants)"
+        );
+    }
+
+    #[test]
+    fn nvidia_profile_replies_are_guarded_by_generation_and_open_dialog() {
+        let ctx = Ctx::headless();
+        let mut app = GameManager::for_test();
+        let hl2 = test_game("steam:220", "Half-Life 2", Store::Steam);
+        app.update(Message::Scanned(vec![hl2], Vec::new()), &ctx);
+        app.update(Message::Select(Some("steam:220".into())), &ctx);
+
+        // Open DXVK settings once (gen 1), close it, then reopen (gen 2).
+        app.update(Message::ShowDxvkSettings, &ctx);
+        let gen1 = app.nvidia_profile_gen;
+        app.update(Message::ModDialogClosed(DialogResult::Cancel), &ctx);
+        app.update(Message::ShowDxvkSettings, &ctx);
+        let gen2 = app.nvidia_profile_gen;
+        assert!(gen2 > gen1);
+
+        // Stale gen 1 reply is dropped quietly.
+        let _ = ctx.take_quiet();
+        app.update(
+            Message::NvidiaLoaded(gen1, "steam:220".into(), Err("stale".into())),
+            &ctx,
+        );
+        assert!(app.nvidia_profile.is_none());
+        assert!(ctx.take_quiet());
+
+        // Matching gen 2 reply is accepted.
+        app.update(
+            Message::NvidiaLoaded(gen2, "steam:220".into(), Ok(None)),
+            &ctx,
+        );
+        assert!(matches!(app.nvidia_profile, Some(Ok(None))));
+
+        // Closing the dialog drops late replies even for the latest generation.
+        app.nvidia_profile = None;
+        app.update(Message::ModDialogClosed(DialogResult::Cancel), &ctx);
+        let _ = ctx.take_quiet();
+        app.update(
+            Message::NvidiaLoaded(gen2, "steam:220".into(), Ok(None)),
+            &ctx,
+        );
+        assert!(app.nvidia_profile.is_none());
+        assert!(ctx.take_quiet());
+    }
+
+    #[test]
+    fn async_modals_never_clobber_active_modal_and_close_when_game_vanishes() {
+        let ctx = Ctx::headless();
+        let mut app = GameManager::for_test();
+        let g1 = test_game("custom:1", "Demo", Store::Custom);
+        app.update(Message::Scanned(vec![g1], Vec::new()), &ctx);
+
+        // Open Rename modal, then late UninstallRoute and DraftReady arrive -> must NOT overwrite!
+        app.update(
+            MenuMessage::Open("custom:1".into(), (10.0, 10.0)).into(),
+            &ctx,
+        );
+        app.update(
+            MenuMessage::Pick(game_menu::MenuAction::Rename).into(),
+            &ctx,
+        );
+        assert!(matches!(app.modal, Some(Modal::Rename(_))));
+
+        app.update(
+            MenuMessage::UninstallRoute(
+                "custom:1".into(),
+                Some(gm_core::uninstall::Route::Steam("220".into())),
+            )
+            .into(),
+            &ctx,
+        );
+        assert!(matches!(app.modal, Some(Modal::Rename(_))));
+
+        app.update(
+            Message::DraftReady(Ok(NewGame {
+                name: "Late".into(),
+                program: PathBuf::from(r"C:\Games\Late\late.exe"),
+                args: String::new(),
+                icon: None,
+            })),
+            &ctx,
+        );
+        assert!(matches!(app.modal, Some(Modal::Rename(_))));
+
+        // Artwork dialog opened for custom:1 also closes when custom:1 disappears on rescan.
+        app.update(
+            artwork::ArtworkMessage::Open("custom:1".into(), gm_core::steamgriddb::Kind::Cover)
+                .into(),
+            &ctx,
+        );
+        assert!(app.artwork.is_open());
+        app.update(Message::Scanned(Vec::new(), Vec::new()), &ctx);
+        assert!(app.modal.is_none());
+        assert!(!app.artwork.is_open());
     }
 }

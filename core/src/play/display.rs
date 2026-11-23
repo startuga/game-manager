@@ -4,13 +4,14 @@
 //! - **Finding the display** (`find_display`): by its id (`pc::Display::id`, the monitor on its
 //!   connector), else by its name when one connected display has it (the monitor moved to another
 //!   port); else it isn't connected (`Error::DisplayNotConnected`), and the game starts as it is.
-//! - **Applying** (`apply`): only what differs from what the display shows (`plan_apply`). HDR
-//!   first, then the mode, tried unsaved (`pc::try_mode`), so the mode Windows keeps stays the
-//!   user's own and a restart brings it back whatever happens. A mode that fails puts HDR back.
-//!   What changed comes back as a `DisplayRestore`, which the app keeps in the play history
-//!   (`History::displays`) until it is put back: a Game Manager that ended meanwhile puts it back
-//!   at its next start. HDR is saved by Windows as soon as it is set, so only that start puts it
-//!   back.
+//! - **Applying** (`apply`, serialized with `restore` under `DISPLAY_LOCK`): only what differs
+//!   from what the display shows (`plan_apply`). HDR first, then the mode, tried unsaved
+//!   (`pc::try_mode`), so the mode Windows keeps stays the user's own and a restart brings it back
+//!   whatever happens. A mode that fails puts HDR back, and `ApplyOutcome` still returns a partial
+//!   `DisplayRestore` if putting HDR back also failed so the app can recover it. What changed comes
+//!   back as a `DisplayRestore`, which the app keeps in the play history (`History::displays`)
+//!   until it is put back: a Game Manager that ended meanwhile puts it back at its next start. HDR
+//!   is saved by Windows as soon as it is set, so only that start puts it back.
 //! - **Putting back** (`restore`): the mode, then HDR, each only while the display still shows
 //!   what was set (`plan_restore`), so a change the user made meanwhile stays.
 
@@ -18,7 +19,12 @@ use crate::config::DisplayChoice;
 use crate::pc::{self, Display, DisplayMode};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
+
+/// Serializes display mutations (`apply` and `restore`) so concurrent game launches and exits
+/// never overwrite each other's monitor settings.
+static DISPLAY_LOCK: Mutex<()> = Mutex::new(());
 
 /// How long a display takes to switch HDR before its mode is changed.
 const HDR_SETTLE: Duration = Duration::from_millis(1500);
@@ -129,16 +135,42 @@ pub fn pick<'a>(
     named.next().is_none().then_some(index)
 }
 
-/// Applies a game's display choice: `None` when the display already shows it. Blocking (seconds,
-/// with HDR).
-pub fn apply(choice: &DisplayChoice) -> Result<Option<DisplayRestore>> {
-    let displays = pc::displays()?;
-    let display = find_display(&displays, &choice.display, &choice.name)
-        .ok_or_else(|| Error::DisplayNotConnected(choice.name.clone()))?;
+/// The outcome of `apply`: what changed on the display (which must later be restored), plus any
+/// error that stopped part of the switch. Both can be `Some` when changing the mode failed after
+/// toggling HDR and rolling back HDR also failed, so callers still retain the HDR restore record.
+#[derive(Debug)]
+pub struct ApplyOutcome {
+    pub restore: Option<DisplayRestore>,
+    pub error: Option<Error>,
+}
+
+/// Applies a game's display choice: `restore: None, error: None` when the display already shows
+/// it. Blocking (seconds, with HDR). Persists the HDR restore record before switching HDR so a
+/// crash during the settle pause still restores HDR on the next start.
+pub fn apply(game_id: &str, choice: &DisplayChoice) -> ApplyOutcome {
+    let _lock = DISPLAY_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let displays = match pc::displays() {
+        Ok(displays) => displays,
+        Err(error) => {
+            return ApplyOutcome {
+                restore: None,
+                error: Some(error),
+            };
+        }
+    };
+    let Some(display) = find_display(&displays, &choice.display, &choice.name) else {
+        return ApplyOutcome {
+            restore: None,
+            error: Some(Error::DisplayNotConnected(choice.name.clone())),
+        };
+    };
     let shown = Shown::of(display);
     let changes = plan_apply(choice, &shown);
     if changes == Changes::default() {
-        return Ok(None);
+        return ApplyOutcome {
+            restore: None,
+            error: None,
+        };
     }
     let mut restore = DisplayRestore {
         display: choice.display.clone(),
@@ -146,28 +178,59 @@ pub fn apply(choice: &DisplayChoice) -> Result<Option<DisplayRestore>> {
         hdr_before: None,
         mode: None,
     };
+    let mut persisted_hdr = false;
     if let Some(on) = changes.hdr {
-        pc::set_hdr(display, on)?;
         restore.hdr_before = Some(shown.hdr_on);
+        // Record before toggling persistent Windows HDR so a crash during HDR_SETTLE still recovers.
+        if super::record_display(game_id, Some(&restore)).is_ok() {
+            persisted_hdr = true;
+        }
+        if let Err(error) = pc::set_hdr(display, on) {
+            if persisted_hdr {
+                let _ = super::record_display(game_id, None);
+            }
+            return ApplyOutcome {
+                restore: None,
+                error: Some(error),
+            };
+        }
     }
     if let (Some(mode), Some(before)) = (changes.mode, shown.mode) {
         if changes.hdr.is_some() {
             std::thread::sleep(HDR_SETTLE);
         }
         if let Err(error) = pc::try_mode(display, mode) {
-            if changes.hdr.is_some() {
-                let _ = pc::set_hdr(display, shown.hdr_on);
-            }
-            return Err(error);
+            let leftover = if changes.hdr.is_some() {
+                if pc::set_hdr(display, shown.hdr_on).is_ok() {
+                    if persisted_hdr {
+                        let _ = super::record_display(game_id, None);
+                    }
+                    None
+                } else {
+                    // HDR is still toggled and could not be reverted immediately: hand back the
+                    // HDR restore so the app keeps it in `restores` and `play-history.json`.
+                    Some(restore)
+                }
+            } else {
+                None
+            };
+            return ApplyOutcome {
+                restore: leftover,
+                error: Some(error),
+            };
         }
         restore.mode = Some(ModeChange { before, set: mode });
     }
-    Ok(Some(restore))
+    ApplyOutcome {
+        restore: Some(restore),
+        error: None,
+    }
 }
 
 /// Puts back what `apply` changed, where the display still shows it. Both parts are tried; the
 /// first failure is returned. Blocking.
 pub fn restore(restore: &DisplayRestore) -> Result<()> {
+    let _lock = DISPLAY_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let displays = pc::displays()?;
     let display = find_display(&displays, &restore.display, &restore.name)
         .ok_or_else(|| Error::DisplayNotConnected(restore.name.clone()))?;

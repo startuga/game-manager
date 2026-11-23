@@ -2,10 +2,16 @@
 //! many tiles a row of the grid holds. No UI code.
 //!
 //! **Search**: names and queries are compared `normalize`d: lower case, Latin accents taken off,
-//! apostrophes dropped, ™ ® © and other punctuation as spaces. A game matches (`matches`) when
-//! every word of the query is in its name (in any order), when the query is in its name with the
-//! spaces taken out ("halflife"), when a one-word query starts its name's initials ("gta",
-//! "tw3"; a word of digits counts whole), or when a word is in its program's file name ("ffxv").
+//! apostrophes dropped, ™ ® © and other punctuation as spaces. A pre-normalized index
+//! (`SearchKey`, `search_index`, `shown_indexed`) avoids re-normalizing the library on every
+//! keystroke. A game matches (`matches`) when every word of the query is in its name (in any
+//! order), when the query is in its name with the spaces taken out ("halflife"), when a one-word
+//! query starts its name's initials ("gta", "tw3"; a word of digits counts whole), or when a word
+//! is in its program's file name ("ffxv").
+//!
+//! **Virtualization**: long lists (over `VIRTUAL_FROM` games) build only rows near the screen
+//! (`rows_to_build` for the sidebar, `grid_rows_to_build` for the Library grid, retaining viewport
+//! keys across column resizes and page switches).
 //!
 //! **The view** (`LibraryView`, the sidebar's Sort and filters; saved by `gm_core::config`):
 //! - **Smart filters**: the stores ticked (none ticked is every store) and Hidden games.
@@ -155,6 +161,35 @@ pub fn rows_to_build(
             }
         })
         .collect()
+}
+
+/// Like `rows_to_build` for a multi-column tile grid: also builds any row containing a game that
+/// was recently near the screen (`near_games`), preventing single-frame blank flashes when
+/// resizing changes the column count (shifting every row's leading key) or when returning to the
+/// Library page.
+pub fn grid_rows_to_build(
+    lines: &[Vec<&Game>],
+    keys: &[String],
+    near_rows: &HashSet<String>,
+    near_games: &HashSet<String>,
+    long: bool,
+    first: usize,
+) -> Vec<bool> {
+    if !long {
+        return vec![true; keys.len()];
+    }
+    let matched: Vec<bool> = keys
+        .iter()
+        .zip(lines)
+        .map(|(key, line)| {
+            near_rows.contains(key) || line.iter().any(|game| near_games.contains(&game.id))
+        })
+        .collect();
+    if matched.iter().any(|&on| on) {
+        matched
+    } else {
+        (0..keys.len()).map(|index| index < first).collect()
+    }
 }
 
 /// Every sort, in the flyout's order.
@@ -356,21 +391,138 @@ pub fn set_pin(games: &mut [Game], id: &str, pin: bool) {
     }
 }
 
+/// Precomputed normalized search keys for one `Game`, rebuilt only when the game list changes so
+/// filtering per keystroke performs zero per-game heap allocations.
+#[derive(Clone, Debug)]
+pub struct SearchKey {
+    name: String,
+    joined: String,
+    initials: String,
+    program: String,
+}
+
+impl SearchKey {
+    pub fn of(game: &Game) -> Self {
+        let name = normalize(&game.name);
+        let joined = name.replace(' ', "");
+        let initials = initials(&name);
+        let program = game
+            .program
+            .as_deref()
+            .and_then(|program| program.file_stem())
+            .map_or_default(|stem| normalize(&stem.to_string_lossy()));
+        Self {
+            name,
+            joined,
+            initials,
+            program,
+        }
+    }
+
+    fn matches(&self, query: &PreparedQuery<'_>) -> bool {
+        if query.raw.is_empty() {
+            return true;
+        }
+        if query
+            .words
+            .iter()
+            .all(|word| self.name.contains(word) || self.program.contains(word))
+        {
+            return true;
+        }
+        if self.joined.contains(&query.joined) {
+            return true;
+        }
+        query.single_word_initials && self.initials.starts_with(query.raw)
+    }
+}
+
+/// A normalized query split once before matching across all games.
+struct PreparedQuery<'a> {
+    raw: &'a str,
+    words: Vec<&'a str>,
+    joined: String,
+    single_word_initials: bool,
+}
+
+impl<'a> PreparedQuery<'a> {
+    fn new(normalized: &'a str) -> Self {
+        if normalized.is_empty() {
+            return Self {
+                raw: normalized,
+                words: Vec::new(),
+                joined: String::new(),
+                single_word_initials: false,
+            };
+        }
+        let words: Vec<&str> = normalized.split(' ').collect();
+        let joined: String = words.iter().copied().collect();
+        let single_word_initials = words.len() == 1 && normalized.chars().count() >= 2;
+        Self {
+            raw: normalized,
+            words,
+            joined,
+            single_word_initials,
+        }
+    }
+}
+
+/// Builds the precomputed search index for `games`.
+pub fn search_index(games: &[Game]) -> Vec<SearchKey> {
+    games.iter().map(SearchKey::of).collect()
+}
+
+/// Indices of the games the view and the search text show, using precomputed `index` when aligned
+/// with `games`, in the library's order.
+pub fn shown_indexed(
+    games: &[Game],
+    index: &[SearchKey],
+    query: &str,
+    view: &LibraryView,
+    facts: Facts,
+) -> Vec<usize> {
+    let query = normalize(query);
+    let prepared = PreparedQuery::new(&query);
+    if index.len() == games.len() {
+        games
+            .iter()
+            .zip(index)
+            .enumerate()
+            .filter(|(_, (game, _))| in_view(game, view, facts))
+            .filter(|(_, (_, key))| key.matches(&prepared))
+            .map(|(i, _)| i)
+            .collect()
+    } else {
+        games
+            .iter()
+            .enumerate()
+            .filter(|(_, game)| in_view(game, view, facts))
+            .filter(|(_, game)| SearchKey::of(game).matches(&prepared))
+            .map(|(i, _)| i)
+            .collect()
+    }
+}
+
 /// Indices of the games the view and the search text show, in the library's order.
 pub fn shown(games: &[Game], query: &str, view: &LibraryView, facts: Facts) -> Vec<usize> {
-    let query = normalize(query);
-    games
-        .iter()
-        .enumerate()
-        .filter(|(_, game)| in_view(game, view, facts))
-        .filter(|(_, game)| matches(game, &query))
-        .map(|(index, _)| index)
-        .collect()
+    shown_indexed(games, &[], query, view, facts)
 }
 
 /// The first game shown for the search and view, in the lists' order (`sections`).
+#[cfg(test)]
 pub fn first_shown(games: &[Game], query: &str, view: &LibraryView, facts: Facts) -> Option<usize> {
-    let shown = shown(games, query, view, facts);
+    first_shown_indexed(games, &[], query, view, facts)
+}
+
+/// The first game shown using a precomputed search index.
+pub fn first_shown_indexed(
+    games: &[Game],
+    index: &[SearchKey],
+    query: &str,
+    view: &LibraryView,
+    facts: Facts,
+) -> Option<usize> {
+    let shown = shown_indexed(games, index, query, view, facts);
     let first = sections(games, &shown, view, facts).into_iter().next()?;
     first.games.first().copied()
 }
@@ -432,34 +584,6 @@ fn initials(normalized: &str) -> String {
             }
         })
         .collect()
-}
-
-/// Whether `game` matches an already `normalize`d query (an empty one matches every game).
-pub fn matches(game: &Game, query: &str) -> bool {
-    if query.is_empty() {
-        return true;
-    }
-    let name = normalize(&game.name);
-    let program = game
-        .program
-        .as_deref()
-        .and_then(|program| program.file_stem())
-        .map_or_default(|stem| normalize(&stem.to_string_lossy()));
-    let words: Vec<&str> = query.split(' ').collect();
-    // Every word somewhere in the name, in any order, or in the program's file name.
-    if words
-        .iter()
-        .all(|word| name.contains(word) || program.contains(word))
-    {
-        return true;
-    }
-    // "halflife" for "Half-Life", "farcry" for "Far Cry".
-    let joined: String = query.split(' ').collect();
-    if name.replace(' ', "").contains(&joined) {
-        return true;
-    }
-    // One word starting the name's initials: "gta", "tw3".
-    words.len() == 1 && query.chars().count() >= 2 && initials(&name).starts_with(query)
 }
 
 /// The stores to offer as filters, with how many games each has: those with games (hidden games
@@ -1113,5 +1237,101 @@ mod tests {
         let built = rows_to_build(&keys, &elsewhere, true, 3);
         let rows: Vec<usize> = (0..10).filter(|&n| built[n]).collect();
         assert_eq!(rows, [0, 1, 2]);
+    }
+
+    #[test]
+    fn grid_rows_to_build_survives_column_resize_and_page_switch() {
+        let games: Vec<Game> = (0..40)
+            .map(|n| game(&format!("steam:{n}"), &format!("Game {n}"), Store::Steam))
+            .collect();
+        let make_grid = |cols: usize| -> (Vec<Vec<&Game>>, Vec<String>) {
+            let lines: Vec<Vec<&Game>> = games
+                .chunks(cols)
+                .map(|chunk| chunk.iter().collect())
+                .collect();
+            let keys = lines
+                .iter()
+                .map(|line| format!("tiles:{}", line[0].id))
+                .collect();
+            (lines, keys)
+        };
+
+        // Scrolled to middle of a 4-column grid: rows 5 and 6 (games 20..28) were near screen.
+        let near_rows_4col: HashSet<String> = ["tiles:steam:20", "tiles:steam:24"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let near_games_4col: HashSet<String> = (20..28).map(|n| format!("steam:{n}")).collect();
+
+        // Resizing to 5 columns shifts leading keys (`tiles:steam:20`, `tiles:steam:25`):
+        // row 5 (`steam:25..30`) would have been blank under key-only matching, but builds
+        // immediately via `near_games_4col`.
+        let (lines_5col, keys_5col) = make_grid(5);
+        let built = grid_rows_to_build(
+            &lines_5col,
+            &keys_5col,
+            &near_rows_4col,
+            &near_games_4col,
+            true,
+            2,
+        );
+        let built_rows: Vec<usize> = (0..lines_5col.len()).filter(|&n| built[n]).collect();
+        assert_eq!(built_rows, [4, 5]);
+
+        // Returning from another page with stale `near_rows` empty for Library falls back to
+        // cached `near_rows_4col` / `near_games_4col` instead of snapping back to rows 0..first.
+        let empty_rows: HashSet<String> = HashSet::new();
+        let built_from_games = grid_rows_to_build(
+            &lines_5col,
+            &keys_5col,
+            &empty_rows,
+            &near_games_4col,
+            true,
+            2,
+        );
+        let built_rows: Vec<usize> = (0..lines_5col.len())
+            .filter(|&n| built_from_games[n])
+            .collect();
+        assert_eq!(built_rows, [4, 5]);
+
+        // With neither rows nor games cached (first ever visit): falls back to the first rows.
+        let built_initial =
+            grid_rows_to_build(&lines_5col, &keys_5col, &empty_rows, &empty_rows, true, 3);
+        let initial_rows: Vec<usize> = (0..lines_5col.len())
+            .filter(|&n| built_initial[n])
+            .collect();
+        assert_eq!(initial_rows, [0, 1, 2]);
+    }
+
+    #[test]
+    fn indexed_search_matches_unindexed_search() {
+        let mut games = vec![
+            game("steam:1", "Far Cry® 3", Store::Steam),
+            game("steam:2", "Half-Life 2", Store::Steam),
+            game("epic:1", "Grand Theft Auto V", Store::Epic),
+            game(
+                "gog:1",
+                "The Witcher 3: Wild Hunt - Game of the Year Edition",
+                Store::Gog,
+            ),
+            game("custom:1", "Final Fantasy XV", Store::Custom),
+        ];
+        games[4].program = Some(std::path::PathBuf::from(r"D:\Games\FFXV\ffxv_s.exe"));
+        let view = LibraryView::default();
+        let mods = ModsFile::default();
+        let facts = facts(&mods);
+        let index = search_index(&games);
+        for query in ["", "witcher", "tw3", "farcry", "gtav", "ffxv", "cry far 3"] {
+            assert_eq!(
+                shown_indexed(&games, &index, query, &view, facts),
+                shown(&games, query, &view, facts),
+                "query={query:?}"
+            );
+            assert_eq!(
+                first_shown_indexed(&games, &index, query, &view, facts),
+                first_shown(&games, query, &view, facts),
+                "query={query:?}"
+            );
+        }
     }
 }

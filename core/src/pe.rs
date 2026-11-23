@@ -65,16 +65,20 @@ pub(crate) fn section_names(path: &Path) -> Option<Vec<String>> {
 pub(crate) fn set_large_address_aware(bytes: &mut [u8]) -> Option<()> {
     let headers = Headers::read(&mut Cursor::new(&*bytes))?;
     let optional = usize::try_from(headers.optional_offset).ok()?;
-    if headers.machine != MACHINE_I386 || u16_at(bytes, optional)? != PE32_MAGIC {
+    if headers.machine != MACHINE_I386
+        || headers.optional_size < CHECKSUM_AT + 4
+        || u16_at(bytes, optional)? != PE32_MAGIC
+    {
         return None;
     }
-    let characteristics = usize::try_from(headers.pe_offset).ok()? + 22;
+    let characteristics = usize::try_from(headers.pe_offset).ok()?.checked_add(22)?;
+    let checksum_at = optional.checked_add(CHECKSUM_AT)?;
+    let existing_checksum = u32_at(bytes, checksum_at)?;
     let flags = headers.characteristics | LARGE_ADDRESS_AWARE;
     bytes
         .get_mut(characteristics..characteristics + 2)?
         .copy_from_slice(&flags.to_le_bytes());
-    let checksum_at = optional + CHECKSUM_AT;
-    if u32_at(bytes, checksum_at)? != 0 {
+    if existing_checksum != 0 {
         let sum = checksum(bytes, checksum_at);
         bytes
             .get_mut(checksum_at..checksum_at + 4)?
@@ -490,6 +494,13 @@ pub(crate) mod tests {
         let mut x64 = pe_file(MACHINE_AMD64, PE32_PLUS_MAGIC, None);
         assert_eq!(set_large_address_aware(&mut x64), None);
         assert_eq!(set_large_address_aware(&mut b"MZ".to_vec()), None);
+        // A PE with a truncated optional header (too short to contain the checksum field) is
+        // rejected without modifying any bytes.
+        let mut truncated = pe_file(MACHINE_I386, PE32_MAGIC, None);
+        put16(&mut truncated, 64 + 20, (CHECKSUM_AT + 3) as u16);
+        let before = truncated.clone();
+        assert_eq!(set_large_address_aware(&mut truncated), None);
+        assert_eq!(truncated, before);
 
         // Windows' own 32-bit Notepad: its stored checksum is the one computed here, it stays
         // valid once patched, and only the flag and the checksum change.

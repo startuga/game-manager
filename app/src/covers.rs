@@ -60,19 +60,20 @@ const BATCH: usize = 12;
 
 #[derive(Clone)]
 pub(crate) enum CoverMessage {
-    /// Covers that needed no network: their files.
-    Loaded(Vec<(String, Cover)>),
-    /// The games the stores' servers may have a cover for (or the original of a stand-in).
-    Missing(Vec<Game>),
-    /// One game's lookup on the network ended: its cover, if one was found.
-    Fetched(String, Option<Cover>),
+    /// Covers that needed no network: their game id, user-change revision, and file.
+    Loaded(Vec<(String, u64, Cover)>),
+    /// The games the stores' servers may have a cover for (or the original of a stand-in), with
+    /// each game's user-change revision when the local lookup started.
+    Missing(Vec<(Game, u64)>),
+    /// One game's lookup on the network ended: its revision and cover, if one was found.
+    Fetched(String, u64, Option<Cover>),
     /// The games whose tiles are on the screen or near it (`App::near_screen`).
     Near(HashSet<String>),
     /// A cover decoded from the source of that generation, and its animation when it is an
     /// animated picture; `None` when it couldn't be decoded.
     Decoded(String, u64, Option<Arc<Picture>>, Option<Arc<Animation>>),
-    /// The games the local job found no cover for, not even a stand-in.
-    NoneHere(Vec<String>),
+    /// The games the local job found no cover for, not even a stand-in, with their revision.
+    NoneHere(Vec<(String, u64)>),
     /// A game's icon made into a capsule, with the icon it was made from; `None` when it couldn't
     /// be.
     Capsule(String, Arc<Vec<u8>>, Option<Arc<Picture>>),
@@ -97,16 +98,23 @@ pub(crate) struct CoverState {
     near: HashSet<String>,
     /// The generation being decoded, by game.
     decoding: HashMap<String, u64>,
-    /// Games being looked up on the network.
-    fetching: HashSet<String>,
+    /// Games being looked up on the network, with the user revision each lookup started at.
+    fetching: HashMap<String, u64>,
     /// The last generation given out.
     generation: u64,
+    /// Per-game revision incremented whenever the user sets a custom cover or resets one, so slow
+    /// local/network fetches started beforehand never overwrite the user's choice.
+    user_rev: HashMap<String, u64>,
     /// Games the local job found no cover for, and none found since: their tiles show capsules.
     bare: HashSet<String>,
     /// Capsules, only for games near the screen, with the icon each was made from.
     capsules: HashMap<String, (Arc<Picture>, Arc<Vec<u8>>)>,
     /// The icons being made into capsules, by game.
     capsuling: HashMap<String, Arc<Vec<u8>>>,
+    /// Cover generations that failed to decode, so corrupt files aren't retried on every scroll.
+    failed_covers: HashMap<String, u64>,
+    /// Icon bytes that failed capsule generation, until the icon changes.
+    failed_capsules: HashMap<String, Arc<Vec<u8>>>,
 }
 
 /// Whether two icons are the same: the same bytes, read again or not.
@@ -140,6 +148,14 @@ impl CoverState {
         self.sources.get(id).map(|(cover, _)| cover.file.as_path())
     }
 
+    /// The file of a game's cover together with its source generation, so replacing a custom
+    /// cover at the same file path still produces a distinct blur key.
+    pub fn file_with_gen(&self, id: &str) -> Option<(&std::path::Path, u64)> {
+        self.sources
+            .get(id)
+            .map(|(cover, generation)| (cover.file.as_path(), *generation))
+    }
+
     /// Whether the game's cover is the user's own (the menu offers Reset cover).
     pub fn is_own(&self, id: &str) -> bool {
         self.sources.get(id).is_some_and(|(cover, _)| cover.own)
@@ -150,14 +166,47 @@ impl CoverState {
         self.sources.get(id).is_none_or(|(cover, _)| cover.stand_in)
     }
 
+    fn user_rev(&self, id: &str) -> u64 {
+        self.user_rev.get(id).copied().unwrap_or(0)
+    }
+
+    fn bump_user_rev(&mut self, id: &str) {
+        let entry = self.user_rev.entry(id.to_owned()).or_insert(0);
+        *entry += 1;
+    }
+
     /// A game's new cover, as a new generation. Its picture stays until the new one is decoded.
     fn set_source(&mut self, id: String, cover: Cover) {
         self.generation += 1;
         self.bare.remove(&id);
+        self.failed_covers.remove(&id);
         self.sources.insert(id, (cover, self.generation));
     }
 
+    /// Records a cover chosen explicitly by the user, bumping `user_rev` so slower local/network
+    /// lookups started earlier cannot overwrite it.
+    fn set_user_source(&mut self, id: String, cover: Cover) {
+        self.bump_user_rev(&id);
+        self.set_source(id, cover);
+    }
+
+    /// Sets a cover found by an async lookup started at `rev`; drops stale results if the user
+    /// chose or reset the cover meanwhile, or if a stand-in arrives after a non-stand-in.
+    fn set_fetched(&mut self, id: String, rev: u64, cover: Cover) {
+        if self.user_rev(&id) != rev {
+            return;
+        }
+        if let Some((current, _)) = self.sources.get(&id)
+            && ((current.own && !cover.own) || (!current.stand_in && cover.stand_in))
+        {
+            return;
+        }
+        self.set_source(id, cover);
+    }
+
     pub(crate) fn forget(&mut self, id: &str) {
+        self.bump_user_rev(id);
+        self.fetching.remove(id);
         self.sources.remove(id);
         self.pictures.remove(id);
         self.animations.remove(id);
@@ -165,6 +214,8 @@ impl CoverState {
         self.bare.remove(id);
         self.capsules.remove(id);
         self.capsuling.remove(id);
+        self.failed_covers.remove(id);
+        self.failed_capsules.remove(id);
     }
 
     /// The games now near the screen: the others' pictures are dropped.
@@ -176,9 +227,9 @@ impl CoverState {
     }
 
     /// The games the local job found nothing for: those still without a cover get capsules.
-    fn none_here(&mut self, ids: Vec<String>) {
-        for id in ids {
-            if !self.sources.contains_key(&id) {
+    fn none_here(&mut self, ids: Vec<(String, u64)>) {
+        for (id, rev) in ids {
+            if self.user_rev(&id) == rev && !self.sources.contains_key(&id) {
                 self.bare.insert(id);
             }
         }
@@ -204,7 +255,11 @@ impl CoverState {
                 .capsuling
                 .get(id)
                 .is_some_and(|from| same_icon(from, &bytes));
-            if !made && !making {
+            let failed = self
+                .failed_capsules
+                .get(id)
+                .is_some_and(|from| same_icon(from, &bytes));
+            if !made && !making && !failed {
                 wanted.push((id.clone(), bytes));
             }
         }
@@ -230,12 +285,19 @@ impl CoverState {
         {
             self.capsuling.remove(&id);
         }
-        if let Some(capsule) = capsule
-            && self.near.contains(&id)
-            && self.bare.contains(&id)
-            && now.is_some_and(|now| same_icon(now, &from))
-        {
-            self.capsules.insert(id, (capsule, from));
+        match capsule {
+            Some(capsule)
+                if self.near.contains(&id)
+                    && self.bare.contains(&id)
+                    && now.is_some_and(|now| same_icon(now, &from)) =>
+            {
+                self.failed_capsules.remove(&id);
+                self.capsules.insert(id, (capsule, from));
+            }
+            None if now.is_some_and(|now| same_icon(now, &from)) => {
+                self.failed_capsules.insert(id, from);
+            }
+            _ => {}
         }
     }
 
@@ -248,7 +310,10 @@ impl CoverState {
                 continue;
             };
             let shown = self.pictures.get(id).map(|(_, shown)| shown);
-            if shown == Some(generation) || self.decoding.get(id) == Some(generation) {
+            if shown == Some(generation)
+                || self.decoding.get(id) == Some(generation)
+                || self.failed_covers.get(id) == Some(generation)
+            {
                 continue;
             }
             wanted.push((id.clone(), cover.clone(), *generation));
@@ -265,13 +330,17 @@ impl CoverState {
             self.decoding.remove(&id);
         }
         let current = self.sources.get(&id).map(|(_, current)| *current);
-        if let Some(picture) = picture
-            && current == Some(generation)
-            && self.near.contains(&id)
-        {
-            // The cover shows now: its capsule is done with.
-            self.capsules.remove(&id);
-            self.pictures.insert(id, (picture, generation));
+        match picture {
+            Some(picture) if current == Some(generation) && self.near.contains(&id) => {
+                // The cover shows now: its capsule is done with.
+                self.capsules.remove(&id);
+                self.failed_covers.remove(&id);
+                self.pictures.insert(id, (picture, generation));
+            }
+            None if current == Some(generation) => {
+                self.failed_covers.insert(id, generation);
+            }
+            _ => {}
         }
     }
 
@@ -291,14 +360,19 @@ impl CoverState {
     }
 
     /// Keeps only what belongs to `ids` (after a scan, games that are gone).
-    fn retain(&mut self, ids: &HashSet<&str>) {
+    pub(crate) fn retain(&mut self, ids: &HashSet<&str>) {
         self.sources.retain(|id, _| ids.contains(id.as_str()));
         self.pictures.retain(|id, _| ids.contains(id.as_str()));
         self.animations.retain(|id, _| ids.contains(id.as_str()));
         self.decoding.retain(|id, _| ids.contains(id.as_str()));
+        self.fetching.retain(|id, _| ids.contains(id.as_str()));
         self.bare.retain(|id| ids.contains(id.as_str()));
         self.capsules.retain(|id, _| ids.contains(id.as_str()));
         self.capsuling.retain(|id, _| ids.contains(id.as_str()));
+        self.user_rev.retain(|id, _| ids.contains(id.as_str()));
+        self.failed_covers.retain(|id, _| ids.contains(id.as_str()));
+        self.failed_capsules
+            .retain(|id, _| ids.contains(id.as_str()));
     }
 }
 
@@ -332,13 +406,18 @@ impl GameManager {
             .filter(|game| self.covers.wants(&game.id))
             .cloned()
             .collect();
+        let revs: HashMap<String, u64> = wanted
+            .iter()
+            .map(|game| (game.id.clone(), self.covers.user_rev(&game.id)))
+            .collect();
         let library = prune.then(|| self.games.clone());
         context.spawn_stream(move |send| {
             let mut batch = Vec::new();
             let mut found = HashSet::new();
             let rest = gm_core::covers::load_local(&wanted, &mut |game, cover| {
                 found.insert(game.id.clone());
-                batch.push((game.id.clone(), cover));
+                let rev = revs.get(&game.id).copied().unwrap_or(0);
+                batch.push((game.id.clone(), rev, cover));
                 if batch.len() >= BATCH {
                     send(CoverMessage::Loaded(std::mem::take(&mut batch)).into());
                 }
@@ -346,10 +425,10 @@ impl GameManager {
             if !batch.is_empty() {
                 send(CoverMessage::Loaded(batch).into());
             }
-            let none: Vec<String> = wanted
+            let none: Vec<(String, u64)> = wanted
                 .iter()
                 .filter(|game| !found.contains(&game.id))
-                .map(|game| game.id.clone())
+                .map(|game| (game.id.clone(), revs.get(&game.id).copied().unwrap_or(0)))
                 .collect();
             if !none.is_empty() {
                 send(CoverMessage::NoneHere(none).into());
@@ -359,7 +438,14 @@ impl GameManager {
                 gm_core::page_art::prune(&library);
             }
             if network && !rest.is_empty() {
-                send(CoverMessage::Missing(rest).into());
+                let missing: Vec<(Game, u64)> = rest
+                    .into_iter()
+                    .map(|game| {
+                        let rev = revs.get(&game.id).copied().unwrap_or(0);
+                        (game, rev)
+                    })
+                    .collect();
+                send(CoverMessage::Missing(missing).into());
             }
         });
     }
@@ -404,27 +490,39 @@ impl GameManager {
     /// A game's cover found or chosen, unless the game is gone since (removed, uninstalled).
     pub(crate) fn add_cover(&mut self, id: String, cover: Cover) {
         if self.games.iter().any(|game| game.id == id) {
-            self.covers.set_source(id, cover);
+            if cover.own {
+                self.covers.set_user_source(id, cover);
+            } else {
+                self.covers.set_source(id, cover);
+            }
         }
     }
 
     pub(crate) fn handle_cover(&mut self, message: CoverMessage, context: &Ctx<Message>) {
         match message {
             CoverMessage::Loaded(covers) => {
-                for (id, cover) in covers {
-                    self.add_cover(id, cover);
+                for (id, rev, cover) in covers {
+                    if self.games.iter().any(|game| game.id == id) {
+                        self.covers.set_fetched(id, rev, cover);
+                    }
                 }
                 self.decode_near_covers(context);
             }
             CoverMessage::Missing(games) => {
-                let games: Vec<Game> = games
+                let games: Vec<(Game, u64)> = games
                     .into_iter()
-                    .filter(|game| self.covers.fetching.insert(game.id.clone()))
+                    .filter(|(game, rev)| {
+                        self.covers.user_rev(&game.id) == *rev
+                            && self.covers.fetching.get(&game.id).copied() != Some(*rev)
+                    })
                     .collect();
+                for (game, rev) in &games {
+                    self.covers.fetching.insert(game.id.clone(), *rev);
+                }
                 for list in deal(games, FETCHERS) {
                     context.spawn_stream(move |send| {
                         let mut offline = false;
-                        for game in list {
+                        for (game, rev) in list {
                             let cover = if offline {
                                 None
                             } else {
@@ -438,15 +536,19 @@ impl GameManager {
                                     Err(_) => None,
                                 }
                             };
-                            send(CoverMessage::Fetched(game.id, cover).into());
+                            send(CoverMessage::Fetched(game.id, rev, cover).into());
                         }
                     });
                 }
             }
-            CoverMessage::Fetched(id, cover) => {
-                self.covers.fetching.remove(&id);
-                if let Some(cover) = cover {
-                    self.add_cover(id, cover);
+            CoverMessage::Fetched(id, rev, cover) => {
+                if self.covers.fetching.get(&id).copied() == Some(rev) {
+                    self.covers.fetching.remove(&id);
+                }
+                if let Some(cover) = cover
+                    && self.games.iter().any(|game| game.id == id)
+                {
+                    self.covers.set_fetched(id, rev, cover);
                     self.decode_near_covers(context);
                 }
             }
@@ -467,12 +569,6 @@ impl GameManager {
                 self.covers.capsule_made(id, icon, capsule, now.as_ref());
             }
         }
-    }
-
-    /// After a scan: covers of games that are gone are dropped.
-    pub(crate) fn drop_covers_of_missing_games(&mut self) {
-        let ids: HashSet<&str> = self.games.iter().map(|game| game.id.as_str()).collect();
-        self.covers.retain(&ids);
     }
 }
 
@@ -571,11 +667,13 @@ mod tests {
         state.set_near(HashSet::new());
         state.decoded("epic:sifu".into(), 2, Some(picture()));
         assert!(state.picture("epic:sifu").is_none());
-        // One that failed can be tried again.
+        // One that failed is not retried in a loop until its source changes.
         state.set_near(near(&["epic:sifu"]));
         assert_eq!(decode(&mut state), [("epic:sifu".to_owned(), 2)]);
         state.decoded("epic:sifu".into(), 2, None);
-        assert_eq!(decode(&mut state), [("epic:sifu".to_owned(), 2)]);
+        assert!(decode(&mut state).is_empty());
+        state.set_source("epic:sifu".into(), cover("sifu2.png", false, false));
+        assert_eq!(decode(&mut state), [("epic:sifu".to_owned(), 3)]);
     }
 
     #[test]
@@ -630,9 +728,9 @@ mod tests {
         assert!(capsule_jobs(&mut state, &first).is_empty());
         // A game with a cover is never made into one; one far from the screen waits.
         state.none_here(vec![
-            "steam:220".into(),
-            "custom:1".into(),
-            "custom:3".into(),
+            ("steam:220".into(), 0),
+            ("custom:1".into(), 0),
+            ("custom:3".into(), 0),
         ]);
         assert_eq!(capsule_jobs(&mut state, &first), ["custom:1"]);
         assert!(capsule_jobs(&mut state, &first).is_empty());
@@ -698,5 +796,109 @@ mod tests {
         assert!(!state.wants("steam:220"));
         let keys = near(&["tile:steam:220", "tile:ea:1", "row:steam:220", "search"]);
         assert_eq!(near_tiles(&keys), near(&["steam:220", "ea:1"]));
+    }
+
+    #[test]
+    fn stale_fetch_never_overwrites_custom_cover_or_reset() {
+        let mut state = CoverState::default();
+        let initial_rev = state.user_rev("steam:220");
+        // User chooses a custom cover while a network fetch is in flight.
+        state.set_user_source("steam:220".into(), cover("custom.png", true, false));
+        state.set_fetched(
+            "steam:220".into(),
+            initial_rev,
+            cover("store.jpg", false, false),
+        );
+        assert_eq!(
+            state.file("steam:220"),
+            Some(std::path::Path::new("custom.png"))
+        );
+        // User resets the cover; an older fetch must still be ignored.
+        state.forget("steam:220");
+        state.set_fetched(
+            "steam:220".into(),
+            initial_rev,
+            cover("stale-store.jpg", false, false),
+        );
+        assert!(state.file("steam:220").is_none());
+    }
+
+    #[test]
+    fn reset_during_in_flight_fetch_starts_fresh_fetch_and_drops_stale_reply() {
+        let ctx = Ctx::headless();
+        let mut app = GameManager::for_test();
+        let hl2 = game("steam:220");
+        app.games = vec![hl2.clone()];
+
+        // Initial network fetch starts at rev 0.
+        app.handle_cover(CoverMessage::Missing(vec![(hl2.clone(), 0)]), &ctx);
+        assert_eq!(ctx.take_spawn_counts().1, 1);
+        assert_eq!(app.covers.fetching.get("steam:220").copied(), Some(0));
+
+        // User resets cover while rev 0 is still in flight -> rev bumps to 1 and fetching clears.
+        app.covers.forget("steam:220");
+        assert_eq!(app.covers.user_rev("steam:220"), 1);
+        assert!(!app.covers.fetching.contains_key("steam:220"));
+
+        // Fresh Missing at rev 1 must NOT be blocked by the stale rev 0 fetch.
+        app.handle_cover(CoverMessage::Missing(vec![(hl2, 1)]), &ctx);
+        assert_eq!(ctx.take_spawn_counts().1, 1);
+        assert_eq!(app.covers.fetching.get("steam:220").copied(), Some(1));
+
+        // Stale rev 0 reply arrives: ignored, and must NOT clear rev 1's fetching slot.
+        app.handle_cover(
+            CoverMessage::Fetched("steam:220".into(), 0, Some(cover("old.jpg", false, false))),
+            &ctx,
+        );
+        assert!(app.covers.file("steam:220").is_none());
+        assert_eq!(app.covers.fetching.get("steam:220").copied(), Some(1));
+
+        // Fresh rev 1 reply arrives: accepted and clears fetching.
+        app.handle_cover(
+            CoverMessage::Fetched("steam:220".into(), 1, Some(cover("new.jpg", false, false))),
+            &ctx,
+        );
+        assert_eq!(
+            app.covers.file("steam:220"),
+            Some(std::path::Path::new("new.jpg"))
+        );
+        assert!(!app.covers.fetching.contains_key("steam:220"));
+    }
+
+    #[test]
+    fn failed_cover_and_capsule_decodes_are_not_retried_until_source_changes() {
+        let mut state = CoverState::default();
+        state.set_near(near(&["steam:220", "custom:1"]));
+
+        // Corrupt cover fails to decode once and is memoized for that source generation.
+        state.set_source("steam:220".into(), cover("corrupt.png", false, false));
+        let first_gen = state.generation;
+        assert_eq!(decode(&mut state), [("steam:220".to_owned(), first_gen)]);
+        state.decoded("steam:220".into(), first_gen, None);
+        assert!(
+            decode(&mut state).is_empty(),
+            "corrupt cover must not be re-queued while its source is unchanged"
+        );
+        // Replacing the source clears the failure memo and allows decoding the new file.
+        state.set_source("steam:220".into(), cover("good.png", false, false));
+        let second_gen = state.generation;
+        assert_eq!(decode(&mut state), [("steam:220".to_owned(), second_gen)]);
+
+        // Corrupt icon capsule fails once and is not retried until the icon bytes change.
+        state.none_here(vec![("custom:1".into(), 0)]);
+        let bad_icon = icon(b"corrupt-icon");
+        assert_eq!(capsule_jobs(&mut state, &bad_icon), ["custom:1"]);
+        state.capsule_made(
+            "custom:1".into(),
+            Arc::clone(&bad_icon),
+            None,
+            Some(&bad_icon),
+        );
+        assert!(
+            capsule_jobs(&mut state, &bad_icon).is_empty(),
+            "corrupt capsule icon must not be retried"
+        );
+        let new_icon = icon(b"valid-icon");
+        assert_eq!(capsule_jobs(&mut state, &new_icon), ["custom:1"]);
     }
 }

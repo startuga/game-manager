@@ -1,6 +1,7 @@
 //! One window per copy of the app. A second start of the same `app.exe` brings the first one's
-//! window to the front and ends, so two windows never change the same games' files, the mod
-//! caches' work folders and `mods.json` at once (the core's locks are per process).
+//! window to the front and ends, so two windows never change the same games' files or the mod
+//! caches' work folders at once (JSON files are additionally serialized across processes by
+//! `gm_core::json_file::lock`).
 //!
 //! - **Which start is first**: a mutex in the session's namespace named after the program's path,
 //!   created by the first start, which keeps it until it ends. Another copy of the app (in another
@@ -141,20 +142,35 @@ fn hand_over(window: HWND, text: &str) {
     };
 }
 
+/// Largest `WM_COPYDATA` payload accepted from another start (4,096 UTF-16 code units).
+const MAX_COPY_DATA_BYTES: usize = 8 * 1024;
+
 /// The text another start handed over: `WM_COPYDATA`'s `lparam`, when it is marked as ours.
 ///
 /// # Safety
-/// `lparam` must be the `COPYDATASTRUCT` pointer of a `WM_COPYDATA` being handled.
+/// `lparam` must be `0` or a valid `COPYDATASTRUCT` pointer of a `WM_COPYDATA` being handled.
 pub unsafe fn handed_over(lparam: isize) -> Option<String> {
-    // SAFETY: the caller's contract: a live COPYDATASTRUCT while the message is handled.
-    let data = unsafe { &*(lparam as *const COPYDATASTRUCT) };
-    if data.dwData != COPY_DATA_MARK || data.lpData.is_null() {
+    let ptr = lparam as *const COPYDATASTRUCT;
+    if ptr.is_null() || !ptr.is_aligned() {
         return None;
     }
-    let len = data.cbData as usize / 2;
-    // SAFETY: Windows copied `cbData` bytes there for this message; UTF-16 units are read.
-    let units = unsafe { std::slice::from_raw_parts(data.lpData.cast::<u16>(), len) };
-    Some(String::from_utf16_lossy(units))
+    // SAFETY: the caller's contract plus the null and alignment checks above.
+    let data = unsafe { &*ptr };
+    let cb = data.cbData as usize;
+    if data.dwData != COPY_DATA_MARK
+        || data.lpData.is_null()
+        || cb == 0
+        || cb > MAX_COPY_DATA_BYTES
+        || !cb.is_multiple_of(2)
+    {
+        return None;
+    }
+    // SAFETY: `lpData` is non-null and Windows copied `cb` bytes for this message; reading bytes
+    // requires only 1-byte alignment regardless of `lpData`'s alignment.
+    let bytes = unsafe { std::slice::from_raw_parts(data.lpData.cast::<u8>(), cb) };
+    let (chunks, _) = bytes.as_chunks::<2>();
+    let units: Vec<u16> = chunks.iter().copied().map(u16::from_le_bytes).collect();
+    Some(String::from_utf16_lossy(&units))
 }
 
 /// The program the window's process runs.
@@ -238,6 +254,34 @@ mod tests {
         // SAFETY: as above.
         let unmarked = unsafe { handed_over(lparam) };
         assert_eq!(unmarked, None);
+
+        // Null lparam, odd byte length, empty or oversized payloads are rejected safely.
+        // SAFETY: null pointer is explicitly handled by `handed_over`.
+        assert_eq!(unsafe { handed_over(0) }, None);
+        for bad_cb in [0u32, 3, (MAX_COPY_DATA_BYTES + 2) as u32] {
+            let bad = COPYDATASTRUCT {
+                dwData: COPY_DATA_MARK,
+                cbData: bad_cb,
+                lpData: units.as_ptr().cast_mut().cast(),
+            };
+            // SAFETY: live COPYDATASTRUCT rejected before dereferencing `lpData`.
+            let rejected = unsafe { handed_over(std::ptr::from_ref(&bad) as isize) };
+            assert_eq!(rejected, None);
+        }
+
+        // Unaligned `lpData` (offset by 1 byte) is decoded without UB.
+        let mut raw = vec![0u8; 1 + units.len() * 2];
+        for (i, unit) in units.iter().enumerate() {
+            raw[1 + i * 2..1 + i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        let unaligned = COPYDATASTRUCT {
+            dwData: COPY_DATA_MARK,
+            cbData: (units.len() * 2) as u32,
+            lpData: raw[1..].as_ptr().cast_mut().cast(),
+        };
+        // SAFETY: live COPYDATASTRUCT pointing into `raw[1..]`.
+        let decoded = unsafe { handed_over(std::ptr::from_ref(&unaligned) as isize) };
+        assert_eq!(decoded.as_deref(), Some("play:steam:220"));
     }
 
     #[test]

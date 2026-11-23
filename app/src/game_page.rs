@@ -19,9 +19,10 @@
 //! Folder, PCGamingWiki and Nexus Mods
 //! (its page found in the background, `gm_core::nexus_mods`, the button waiting meanwhile), Saves
 //! and Config (the folders PCGamingWiki names, `gm_core::game_data`, looked up in the background
-//! each time the game is selected; disabled, the tooltip saying where the folder would be, that the
-//! game keeps it in the registry, or that the wiki lists none), then
-//! the tabs and the open tab's cards. A game added by hand is removed from its menu (`game_menu.rs`,
+//! while the game page shows and again when re-selected; disabled, the tooltip saying where the
+//! folder would be, that the game keeps it in the registry, or that the wiki lists none), then
+//! the tabs and the open tab's cards. Leaving the game page drops decoded hero/logo page art
+//! (`page_art.clear_pictures`). A game added by hand is removed from its menu (`game_menu.rs`,
 //! Remove from Game Manager), not from here.
 //!
 //! The tabs: Overview (Game settings, the draft in `edit.rs`: its text values `field`s, Bitness
@@ -79,9 +80,14 @@ impl GameManager {
         tabs
     }
 
-    pub(crate) fn page_view(&self, window: &WindowInfo) -> El<Message> {
+    pub(crate) fn page_view(
+        &self,
+        window: &WindowInfo,
+        shown: &[usize],
+        sections: &[crate::library::Section],
+    ) -> El<Message> {
         match self.page {
-            Page::Library => page("library", self.library_page(window)),
+            Page::Library => page("library", self.library_page(window, shown, sections)),
             Page::Game => self.game_page(window),
             Page::MyPc => page("my-pc", self.my_pc_page(window)),
             Page::Settings => page("settings", self.settings_page()),

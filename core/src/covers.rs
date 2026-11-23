@@ -27,12 +27,15 @@
 //!
 //! **The cache** (`picture_cache`, shared with the game page's art) holds downloads under their
 //! format's extension, named after a hash of what was asked: the game's id (by id), or its id and
-//! the letters of its name (by name). A lookup that found nothing leaves an empty `.none` file and
-//! is not asked again for a week; a failed request leaves nothing and is tried again at the next
-//! start.
+//! the letters of its name (by name). A lookup that found nothing (`404`/`410`) leaves an empty
+//! `.none` file and is not asked again for a week; HTTP `403` falls through to alternate URLs and
+//! Steam-by-name without caching a `.none` miss; other failed requests leave nothing and are tried
+//! again at the next start.
 
 use crate::picture;
-use crate::picture_cache::{EXTENSIONS, PictureCache, describe_file, read_file, read_picture};
+use crate::picture_cache::{
+    DirIndex, EXTENSIONS, PictureCache, describe_file, has_picture_header, header_format, read_file,
+};
 use crate::text::letters;
 use crate::{
     Error, Game, Result, Store, epic, gog, http, json_file, steam, ubisoft, whole_file, xbox,
@@ -83,10 +86,19 @@ pub fn load_local(games: &[Game], found: &mut dyn FnMut(&Game, Cover)) -> Vec<Ga
         return Vec::new();
     };
     let own = own_dir().ok();
+    let cache_index = cache.index();
+    let own_index = own.as_deref().map(DirIndex::scan);
     let stores = Stores::find();
     let mut rest = Vec::new();
     for game in games {
-        let (cover, ask) = local_cover(game, &cache, own.as_deref(), &stores);
+        let (cover, ask) = local_cover_indexed(
+            game,
+            &cache,
+            Some(&cache_index),
+            own.as_deref(),
+            own_index.as_ref(),
+            &stores,
+        );
         if let Some(cover) = cover {
             found(game, cover);
         }
@@ -256,27 +268,55 @@ fn name_identity(game: &Game) -> String {
 }
 
 /// Steps 1 to 3 for one game: its cover, and whether the network may still have its original.
+#[cfg(test)]
 fn local_cover(
     game: &Game,
     cache: &PictureCache,
     own: Option<&Path>,
     stores: &Stores,
 ) -> (Option<Cover>, bool) {
-    if let Some(file) = own.and_then(|dir| find_own(dir, &safe_name(&game.id))) {
+    local_cover_indexed(game, cache, None, own, None, stores)
+}
+
+fn local_cover_indexed(
+    game: &Game,
+    cache: &PictureCache,
+    cache_index: Option<&DirIndex>,
+    own: Option<&Path>,
+    own_index: Option<&DirIndex>,
+    stores: &Stores,
+) -> (Option<Cover>, bool) {
+    let own_stem = safe_name(&game.id);
+    let own_file = match (own_index, own) {
+        (Some(index), _) => index.find(&own_stem),
+        (None, Some(dir)) => find_own(dir, &own_stem),
+        (None, None) => None,
+    };
+    if let Some(file) = own_file {
         return (Some(Cover::new(file, true, false)), false);
     }
     let net = net_identity(game);
     let name = name_identity(game);
-    if let Some(file) = cache.find(&net).or_else(|| cache.find(&name)) {
+    let cached = match cache_index {
+        Some(index) => cache
+            .find_in(index, &net)
+            .or_else(|| cache.find_in(index, &name)),
+        None => cache.find(&net).or_else(|| cache.find(&name)),
+    };
+    if let Some(file) = cached {
         return (Some(Cover::new(file, false, false)), false);
     }
     // The original is still to be asked for, unless the stores said they have none.
-    let by_id = has_id_source(game.store) && !cache.missed(&net);
-    let by_name = game.store != Store::Steam && !cache.missed(&name);
+    let missed = |identity: &str| match cache_index {
+        Some(index) => cache.missed_in(index, identity),
+        None => cache.missed(identity),
+    };
+    let by_id = has_id_source(game.store) && !missed(&net);
+    let by_name = game.store != Store::Steam && !missed(&name);
     // Meanwhile, the store's smaller copy on this PC.
     let copy = stores
         .local_file(game)
-        .filter(|file| read_file(file).is_some_and(|bytes| picture::format(&bytes).is_some()))
+        .filter(|file| header_format(file).is_some())
         .map(|file| Cover::new(file, false, true));
     (copy, by_id || by_name)
 }
@@ -284,12 +324,23 @@ fn local_cover(
 fn fetch_into(game: &Game, cache: &PictureCache) -> Result<Option<Cover>> {
     let net = net_identity(game);
     if has_id_source(game.store) && !cache.missed(&net) {
+        let mut forbidden = false;
         let url = match store_cover_url(game) {
             Err(error) if is_absent(&error) => None,
+            Err(error) if is_forbidden(&error) => {
+                forbidden = true;
+                None
+            }
             url => url?,
         };
         let bytes = match url {
-            Some(url) => download(&url)?,
+            Some(url) => match download(&url) {
+                Err(error) if is_forbidden(&error) => {
+                    forbidden = true;
+                    None
+                }
+                other => other?,
+            },
             None => None,
         };
         match bytes {
@@ -297,7 +348,10 @@ fn fetch_into(game: &Game, cache: &PictureCache) -> Result<Option<Cover>> {
                 let file = cache.write(&net, &bytes);
                 return Ok(file.map(|file| Cover::new(file, false, false)));
             }
-            None => cache.mark_miss(&net),
+            // A 403 (WAF block or S3/CloudFront missing key) still falls through to Steam-by-name
+            // below, without writing a 7-day `.none` miss marker.
+            None if !forbidden => cache.mark_miss(&net),
+            None => {}
         }
     }
     if game.store == Store::Steam {
@@ -311,8 +365,15 @@ fn fetch_into(game: &Game, cache: &PictureCache) -> Result<Option<Cover>> {
         Some(app_id) => steam::cover_url(app_id)?,
         None => None,
     };
+    let mut forbidden = false;
     let bytes = match url {
-        Some(url) => download(&url)?,
+        Some(url) => match download(&url) {
+            Err(error) if is_forbidden(&error) => {
+                forbidden = true;
+                None
+            }
+            other => other?,
+        },
         None => None,
     };
     match bytes {
@@ -321,7 +382,9 @@ fn fetch_into(game: &Game, cache: &PictureCache) -> Result<Option<Cover>> {
             Ok(file.map(|file| Cover::new(file, false, false)))
         }
         None => {
-            cache.mark_miss(&name);
+            if !forbidden {
+                cache.mark_miss(&name);
+            }
             Ok(None)
         }
     }
@@ -364,15 +427,21 @@ fn whole_picture(bytes: Vec<u8>) -> Option<Vec<u8>> {
 }
 
 /// The server answered that there is no such thing, which asking again will not change (unlike a
-/// failed connection, a busy server or a rate limit).
+/// failed connection, a busy server, a CDN/WAF 403 block or a rate limit).
 pub(crate) fn is_absent(error: &Error) -> bool {
     matches!(
         error,
         Error::Http {
-            status: 400 | 403 | 404 | 410,
+            status: 400 | 404 | 410,
             ..
         }
     )
+}
+
+/// HTTP `403 Forbidden`: may be an S3/CloudFront missing key or a transient WAF block, so callers
+/// fall through to alternate URLs / Steam-by-name without caching a week-long `.none` miss.
+pub(crate) fn is_forbidden(error: &Error) -> bool {
+    matches!(error, Error::Http { status: 403, .. })
 }
 
 /// `%APPDATA%\Game Manager\covers`: the user's own covers.
@@ -405,7 +474,7 @@ pub(crate) fn own_files<'a>(dir: &'a Path, stem: &str) -> impl Iterator<Item = P
 
 /// The user's own picture named `stem`: the file that holds a picture of the format its name says.
 pub(crate) fn find_own(dir: &Path, stem: &str) -> Option<PathBuf> {
-    own_files(dir, stem).find(|file| read_picture(file).is_some())
+    own_files(dir, stem).find(|file| has_picture_header(file))
 }
 
 /// The largest picture file the user may choose: a 64-megapixel bitmap, the most `picture` decodes.
@@ -429,7 +498,7 @@ pub(crate) fn save_own(dir: &Path, stem: &str, image: &Path) -> Result<PathBuf> 
     picture::decode(&bytes).map_err(|_| not_a_picture())?;
     fs::create_dir_all(dir).map_err(Error::io(dir))?;
     let file = dir.join(format!("{stem}.{}", format.extension()));
-    whole_file::write(&file, &bytes).map_err(Error::io(&file))?;
+    whole_file::write_synced(&file, &bytes).map_err(Error::io(&file))?;
     // The earlier choice, in another format.
     for other in own_files(dir, stem).filter(|other| *other != file) {
         let _ = fs::remove_file(other);
@@ -501,6 +570,18 @@ mod tests {
         assert_eq!(whole_picture(picture[..40].to_vec()), None);
         assert_eq!(whole_picture(b"<html>Not found</html>".to_vec()), None);
         assert_eq!(whole_picture(Vec::new()), None);
+    }
+
+    #[test]
+    fn transient_403_is_not_treated_as_absent() {
+        let http = |status| Error::Http {
+            url: "https://example.com/cover.jpg".into(),
+            status,
+        };
+        assert!(is_absent(&http(404)));
+        assert!(is_absent(&http(410)));
+        assert!(!is_absent(&http(403)));
+        assert!(!is_absent(&http(503)));
     }
 
     #[test]

@@ -34,7 +34,7 @@ use gm_core::Store;
 use gm_core::game_data::FolderKind;
 use gm_core::uninstall::Route;
 
-use crate::app_view::{dialog, removal_dialog};
+use crate::app_view::{Modal, dialog, removal_dialog};
 use crate::shell::WindowInfo;
 use crate::shell::ctx::Ctx;
 use crate::ui::el::{Align, Edges, El, Role, col, glyph, layers, row, text};
@@ -106,43 +106,33 @@ impl From<MenuMessage> for Message {
 
 /// The open menu: which game, and where it was asked for (window DIPs).
 pub(crate) struct OpenMenu {
-    id: String,
+    pub(crate) id: String,
     x: f32,
     y: f32,
 }
 
 /// The game being renamed, and the name typed.
 pub(crate) struct Rename {
-    id: String,
+    pub(crate) id: String,
     name: String,
 }
 
 /// The game about to be uninstalled, and how.
 pub(crate) struct Uninstall {
-    id: String,
+    pub(crate) id: String,
     route: Route,
 }
 
-/// The menu and the dialogs it opens.
+/// The open game context menu popup (its Rename and Uninstall dialogs live in `GameManager::modal`).
 #[derive(Default)]
 pub(crate) struct MenuState {
     pub open: Option<OpenMenu>,
-    pub renaming: Option<Rename>,
-    pub uninstalling: Option<Uninstall>,
 }
 
 impl MenuState {
-    /// What Escape closes first: the menu, then its dialogs.
-    pub fn escape(&self) -> Option<Message> {
-        if self.open.is_some() {
-            Some(MenuMessage::Close.into())
-        } else if self.uninstalling.is_some() {
-            Some(MenuMessage::UninstallClosed(DialogResult::Cancel).into())
-        } else if self.renaming.is_some() {
-            Some(MenuMessage::RenameClosed(DialogResult::Cancel).into())
-        } else {
-            None
-        }
+    /// What Escape closes for the light-dismiss context menu popup.
+    pub fn popup_escape(&self) -> Option<Message> {
+        self.open.as_ref().map(|_| MenuMessage::Close.into())
     }
 }
 
@@ -382,67 +372,64 @@ impl GameManager {
         Some(layers([backdrop, placed]).grow())
     }
 
-    /// The Rename or Uninstall dialog, while one is open.
-    pub(crate) fn game_menu_dialog(&self, window: &WindowInfo) -> Option<El<Message>> {
-        if let Some(uninstall) = &self.menu.uninstalling {
-            let game = self.games.iter().find(|game| game.id == uninstall.id)?;
-            let primary = match &uninstall.route {
-                Route::Steam(_) | Route::Uninstaller { .. } => "Uninstall",
-                Route::StoreApp {
-                    store: Store::Epic, ..
-                } => "Open the Epic Games Launcher",
-                Route::StoreApp {
-                    store: Store::Gog, ..
-                } => "Open GOG Galaxy",
-                Route::StoreApp {
-                    store: Store::Ubisoft,
-                    ..
-                } => "Open Ubisoft Connect",
-                Route::StoreApp { .. } => "Open Installed apps",
-            };
-            let body = vec![
-                text(uninstall.route.describe()).wrap(),
-                hint(
-                    "Mods Game Manager set up outside the game's folder stay: ReShade's \
-                     Vulkan layer entry and NVIDIA profile settings. Remove them from the \
-                     game's tabs first if you want them gone. Once the game is uninstalled, \
-                     Rescan takes it off the list.",
-                ),
-            ];
-            let title = format!("Uninstall {}?", game.name);
-            let confirm = MenuMessage::UninstallClosed(DialogResult::Primary).into();
-            let cancel = MenuMessage::UninstallClosed(DialogResult::Cancel).into();
-            // Uninstalling here is a removal; opening the store's app removes nothing yet.
-            if matches!(uninstall.route, Route::Steam(_) | Route::Uninstaller { .. }) {
-                return Some(removal_dialog(
-                    window,
-                    &title,
-                    body,
-                    (primary, confirm),
-                    cancel,
-                ));
-            }
-            return Some(dialog(
+    /// The Uninstall dialog for `uninstall`.
+    pub(crate) fn uninstall_dialog(
+        &self,
+        window: &WindowInfo,
+        uninstall: &Uninstall,
+    ) -> Option<El<Message>> {
+        let game = self.games.iter().find(|game| game.id == uninstall.id)?;
+        let primary = match &uninstall.route {
+            Route::Steam(_) | Route::Uninstaller { .. } => "Uninstall",
+            Route::StoreApp {
+                store: Store::Epic, ..
+            } => "Open the Epic Games Launcher",
+            Route::StoreApp {
+                store: Store::Gog, ..
+            } => "Open GOG Galaxy",
+            Route::StoreApp {
+                store: Store::Ubisoft,
+                ..
+            } => "Open Ubisoft Connect",
+            Route::StoreApp { .. } => "Open Installed apps",
+        };
+        let body = vec![
+            text(uninstall.route.describe()).wrap(),
+            hint(
+                "Mods Game Manager set up outside the game's folder stay: ReShade's \
+                 Vulkan layer entry and NVIDIA profile settings. Remove them from the \
+                 game's tabs first if you want them gone. Once the game is uninstalled, \
+                 Rescan takes it off the list.",
+            ),
+        ];
+        let title = format!("Uninstall {}?", game.name);
+        let confirm = MenuMessage::UninstallClosed(DialogResult::Primary).into();
+        let cancel = MenuMessage::UninstallClosed(DialogResult::Cancel).into();
+        // Uninstalling here is a removal; opening the store's app removes nothing yet.
+        if matches!(uninstall.route, Route::Steam(_) | Route::Uninstaller { .. }) {
+            return Some(removal_dialog(
                 window,
                 &title,
-                vec![
-                    text(uninstall.route.describe()).wrap(),
-                    hint(
-                        "Mods Game Manager set up outside the game's folder stay: ReShade's \
-                         Vulkan layer entry and NVIDIA profile settings. Remove them from the \
-                         game's tabs first if you want them gone. Once the game is uninstalled, \
-                         Rescan takes it off the list.",
-                    ),
-                ],
-                Some((
-                    primary,
-                    true,
-                    MenuMessage::UninstallClosed(DialogResult::Primary).into(),
-                )),
-                MenuMessage::UninstallClosed(DialogResult::Cancel).into(),
+                body,
+                (primary, confirm),
+                cancel,
             ));
         }
-        let rename = self.menu.renaming.as_ref()?;
+        Some(dialog(
+            window,
+            &title,
+            body,
+            Some((primary, true, confirm)),
+            cancel,
+        ))
+    }
+
+    /// The Rename dialog for `rename`.
+    pub(crate) fn rename_dialog(
+        &self,
+        window: &WindowInfo,
+        rename: &Rename,
+    ) -> Option<El<Message>> {
         let game = self.games.iter().find(|game| game.id == rename.id)?;
         let empty = if game.store == Store::Custom {
             "Leave it empty for the name it was added with.".to_owned()
@@ -478,16 +465,23 @@ impl GameManager {
                 }
             }
             MenuMessage::RenameText(name) => {
-                if let Some(rename) = &mut self.menu.renaming {
+                if let Some(Modal::Rename(rename)) = &mut self.modal {
                     rename.name = name;
                 }
             }
-            MenuMessage::RenameClosed(DialogResult::Cancel) => self.menu.renaming = None,
+            MenuMessage::RenameClosed(DialogResult::Cancel) => {
+                let _ = self
+                    .modal
+                    .take_if(|modal| matches!(modal, Modal::Rename(_)));
+            }
             MenuMessage::RenameClosed(DialogResult::Primary) => {
                 if self.saving {
                     return;
                 }
-                let Some(rename) = self.menu.renaming.take() else {
+                let Some(Modal::Rename(rename)) = self
+                    .modal
+                    .take_if(|modal| matches!(modal, Modal::Rename(_)))
+                else {
                     return;
                 };
                 let Some(game) = self.games.iter().find(|game| game.id == rename.id) else {
@@ -510,12 +504,17 @@ impl GameManager {
                 });
             }
             MenuMessage::UninstallRoute(id, route) => {
-                if let Some(route) = route {
-                    self.menu.uninstalling = Some(Uninstall { id, route });
+                if let Some(route) = route
+                    && self.modal.is_none()
+                    && self.games.iter().any(|game| game.id == id)
+                {
+                    self.modal = Some(Modal::Uninstall(Uninstall { id, route }));
                 }
             }
             MenuMessage::UninstallClosed(result) => {
-                if let Some(uninstall) = self.menu.uninstalling.take()
+                if let Some(Modal::Uninstall(uninstall)) = self
+                    .modal
+                    .take_if(|modal| matches!(modal, Modal::Uninstall(_)))
                     && result == DialogResult::Primary
                 {
                     // Handed over through the Shell, on this thread as `launch` is.
@@ -561,7 +560,7 @@ impl GameManager {
             MenuAction::GameFolder(kind) => self.handle(Message::OpenGameFolder(id, kind), context),
             MenuAction::Rename => {
                 let name = game.name.clone();
-                self.menu.renaming = Some(Rename { id, name });
+                self.modal = Some(Modal::Rename(Rename { id, name }));
             }
             MenuAction::Artwork => {
                 let open =

@@ -169,12 +169,17 @@ impl Catalog {
     }
 }
 
+/// Parses a JSON string of NVIDIA override settings (used by `catalog` and UI tests).
+pub fn parse_catalog(text: &str) -> Result<Catalog> {
+    serde_json::from_str(text).map_err(Error::json(CATALOG_FILE))
+}
+
 /// The shipped settings. Blocking: reads a file.
 pub fn catalog() -> Result<Catalog> {
     let file = config::shipped_file(Path::new(CATALOG_FILE))
         .ok_or_else(|| Error::ToolMissing(PathBuf::from(CATALOG_FILE)))?;
     let text = fs::read_to_string(&file).map_err(Error::io(&file))?;
-    serde_json::from_str(&text).map_err(Error::json(CATALOG_FILE))
+    parse_catalog(&text)
 }
 
 /// What the NVIDIA driver offers: its version and its own DLLs' versions, by NGX model.

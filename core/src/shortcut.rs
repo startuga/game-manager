@@ -43,9 +43,41 @@ pub fn create_desktop_shortcut(game: &Game, app: &Path) -> Result<PathBuf> {
     Ok(link)
 }
 
-/// The arguments a game's shortcut passes: `--play "<id>"`.
+/// The arguments a game's shortcut passes: `--play "<id>"`, escaped for Windows command-line
+/// parsing so embedded quotes or trailing backslashes cannot break out of the quoted argument.
 pub fn play_args(id: &str) -> String {
-    format!("{PLAY_ARG} \"{id}\"")
+    format!("{PLAY_ARG} \"{}\"", quote_arg(id))
+}
+
+/// Escapes `value` for inside `"..."` according to Windows `CommandLineToArgvW` rules:
+/// backslashes immediately before `"` are doubled plus one for the quote, and trailing
+/// backslashes before the closing `"` are doubled.
+pub(crate) fn quote_arg(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut backslashes = 0usize;
+    for ch in value.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..backslashes * 2 + 1 {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            other => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(other);
+            }
+        }
+    }
+    for _ in 0..backslashes * 2 {
+        out.push('\\');
+    }
+    out
 }
 
 /// A shortcut to make.
@@ -341,5 +373,13 @@ pub(crate) mod tests {
         );
         assert_eq!(expand_env("100% sure"), "100% sure");
         assert_eq!(expand_env("%%"), "%%");
+    }
+
+    #[test]
+    fn play_args_escapes_quotes_and_trailing_backslashes() {
+        assert_eq!(play_args("steam:220"), r#"--play "steam:220""#);
+        assert_eq!(play_args(r#"custom:a"b"#), r#"--play "custom:a\"b""#);
+        assert_eq!(play_args(r#"custom:a\"b\"#), r#"--play "custom:a\\\"b\\""#);
+        assert_eq!(play_args(r"D:\"), r#"--play "D:\\""#);
     }
 }

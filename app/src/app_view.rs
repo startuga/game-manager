@@ -8,6 +8,8 @@
 //! under a dialog reacts, and Escape is its Cancel. Their buttons sit at the right, primary
 //! first, each at least `theme::BUTTON_MIN_WIDTH` wide; Add a game's inputs are `field`s.
 
+use crate::game_menu::{MenuMessage, Rename, Uninstall};
+use crate::mods_view::ModDialog;
 use crate::my_pc::MyPcMessage;
 use crate::shell::ctx::WindowCommand;
 use crate::shell::{CAPTION_CLOSE, CAPTION_DRAG, CAPTION_MAX, CAPTION_MIN, WindowInfo};
@@ -18,6 +20,7 @@ use crate::ui::widgets::{
     resize_grip, text_box, working,
 };
 use crate::{DialogResult, GameManager, Message};
+use gm_core::custom::NewGame;
 
 impl GameManager {
     pub(crate) fn root_view(&self, window: &WindowInfo) -> El<Message> {
@@ -52,10 +55,16 @@ impl GameManager {
                 .pad_xy(theme::space::M, theme::space::S),
             );
         }
+        let shown = self.shown_games();
+        let sections = crate::library::sections(&self.games, &shown, &self.view, self.facts());
         let grip = resize_grip("Resize the library", Message::SidebarWidth);
-        let body = row([self.sidebar(), grip, self.page_view(window)])
-            .grow()
-            .valign(Align::Stretch);
+        let body = row([
+            self.sidebar(&shown, &sections),
+            grip,
+            self.page_view(window, &shown, &sections),
+        ])
+        .grow()
+        .valign(Align::Stretch);
         // The Sort and filters flyout lies over the sidebar and the page only, so it opens right
         // under its button whatever is above them. Always a layer, so the elements under it keep
         // their place in the tree when it opens.
@@ -123,9 +132,58 @@ impl GameManager {
         .bg(theme::layer())
         .key(CAPTION_DRAG)
     }
+}
 
-    /// The open dialog: a new display mode to keep, renaming or uninstalling a game (its menu's),
-    /// adding a game, removing one, or a mod's Info or settings.
+/// A mutually exclusive modal dialog owned by `GameManager`. Only one of these can be open at a
+/// time by construction; `my_pc.trial` (a hardware safety countdown) takes priority ahead of it,
+/// and `artwork` (which keeps its own SteamGridDB cache/session state) sits behind it.
+pub(crate) enum Modal {
+    Rename(Rename),
+    Uninstall(Uninstall),
+    AddGame(NewGame),
+    RemoveGame(String),
+    Mod(ModDialog),
+}
+
+impl GameManager {
+    /// The open `ModDialog`, when `self.modal` holds one.
+    pub(crate) fn mod_dialog(&self) -> Option<&ModDialog> {
+        match &self.modal {
+            Some(Modal::Mod(dialog)) => Some(dialog),
+            _ => None,
+        }
+    }
+
+    /// Mutable access to the open `ModDialog`, when `self.modal` holds one.
+    pub(crate) fn mod_dialog_mut(&mut self) -> Option<&mut ModDialog> {
+        match &mut self.modal {
+            Some(Modal::Mod(dialog)) => Some(dialog),
+            _ => None,
+        }
+    }
+
+    /// What Escape sends to cancel the topmost open modal dialog, in the same priority order as
+    /// `dialog_layer`: display mode trial, then `self.modal`, then Artwork.
+    pub(crate) fn dialog_escape(&self) -> Option<Message> {
+        if self.my_pc.trial.is_some() {
+            Some(MyPcMessage::RevertMode.into())
+        } else if let Some(modal) = &self.modal {
+            Some(match modal {
+                Modal::Rename(_) => MenuMessage::RenameClosed(DialogResult::Cancel).into(),
+                Modal::Uninstall(_) => MenuMessage::UninstallClosed(DialogResult::Cancel).into(),
+                Modal::AddGame(_) => Message::DraftClosed(DialogResult::Cancel),
+                Modal::RemoveGame(_) => Message::RemoveClosed(DialogResult::Cancel),
+                Modal::Mod(_) => Message::ModDialogClosed(DialogResult::Cancel),
+            })
+        } else if self.artwork.is_open() {
+            Some(crate::artwork::ArtworkMessage::Close.into())
+        } else {
+            None
+        }
+    }
+
+    /// The open dialog: a new display mode to keep, renaming or uninstalling a game, adding or
+    /// removing a custom game, a mod's Info or settings, or Artwork.
     fn dialog_layer(&self, window: &WindowInfo) -> Option<El<Message>> {
         if let Some(trial) = &self.my_pc.trial {
             let mode = trial.after;
@@ -144,65 +202,72 @@ impl GameManager {
                 ("Go back", MyPcMessage::RevertMode.into()),
             ));
         }
-        if let Some(dialog) = self.game_menu_dialog(window) {
-            return Some(dialog);
+        if let Some(modal) = &self.modal {
+            return match modal {
+                Modal::Rename(rename) => self.rename_dialog(window, rename),
+                Modal::Uninstall(uninstall) => self.uninstall_dialog(window, uninstall),
+                Modal::AddGame(draft) => {
+                    let has_name = !draft.name.trim().is_empty();
+                    let body = vec![
+                        hint(draft.program.display().to_string()),
+                        field(
+                            "Name",
+                            text_box(
+                                "draft:name",
+                                draft.name.clone(),
+                                "",
+                                "Name",
+                                Message::DraftName,
+                            ),
+                            "",
+                        ),
+                        field(
+                            "Command-line arguments",
+                            text_box(
+                                "draft:args",
+                                draft.args.clone(),
+                                "For example: -windowed",
+                                "Command-line arguments",
+                                Message::DraftArgs,
+                            ),
+                            "Optional: passed to the program when Play starts it.",
+                        ),
+                    ];
+                    Some(dialog(
+                        window,
+                        "Add a game",
+                        body,
+                        Some(("Add", has_name, Message::DraftClosed(DialogResult::Primary))),
+                        Message::DraftClosed(DialogResult::Cancel),
+                    ))
+                }
+                Modal::RemoveGame(id) => {
+                    let name = self
+                        .games
+                        .iter()
+                        .find(|game| game.id == *id)
+                        .map_or_default(|game| game.name.clone());
+                    Some(removal_dialog(
+                        window,
+                        &format!("Remove {name}?"),
+                        vec![
+                            text(
+                                "It is removed from the library only. The game's files are not deleted.",
+                            )
+                            .wrap(),
+                        ],
+                        ("Remove", Message::RemoveClosed(DialogResult::Primary)),
+                        Message::RemoveClosed(DialogResult::Cancel),
+                    ))
+                }
+                Modal::Mod(dialog) => Some(self.mod_dialog_view(window, dialog)),
+            };
         }
-        if let Some(draft) = &self.draft {
-            let has_name = !draft.name.trim().is_empty();
-            let body = vec![
-                hint(draft.program.display().to_string()),
-                field(
-                    "Name",
-                    text_box(
-                        "draft:name",
-                        draft.name.clone(),
-                        "",
-                        "Name",
-                        Message::DraftName,
-                    ),
-                    "",
-                ),
-                field(
-                    "Command-line arguments",
-                    text_box(
-                        "draft:args",
-                        draft.args.clone(),
-                        "For example: -windowed",
-                        "Command-line arguments",
-                        Message::DraftArgs,
-                    ),
-                    "Optional: passed to the program when Play starts it.",
-                ),
-            ];
-            return Some(dialog(
-                window,
-                "Add a game",
-                body,
-                Some(("Add", has_name, Message::DraftClosed(DialogResult::Primary))),
-                Message::DraftClosed(DialogResult::Cancel),
-            ));
+        if self.artwork.is_open() {
+            self.artwork_dialog(window)
+        } else {
+            None
         }
-        if let Some(id) = &self.removing {
-            let name = self
-                .games
-                .iter()
-                .find(|game| game.id == *id)
-                .map_or_default(|game| game.name.clone());
-            return Some(removal_dialog(
-                window,
-                &format!("Remove {name}?"),
-                vec![
-                    text("It is removed from the library only. The game's files are not deleted.")
-                        .wrap(),
-                ],
-                ("Remove", Message::RemoveClosed(DialogResult::Primary)),
-                Message::RemoveClosed(DialogResult::Cancel),
-            ));
-        }
-        if let Some(artwork) = self.artwork_dialog(window) {
-            return Some(artwork);
-        }
-        self.mod_dialog_view(window)
     }
 }
 

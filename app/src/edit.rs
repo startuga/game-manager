@@ -184,16 +184,6 @@ impl EditDraft {
     }
 }
 
-/// A launch program or game program to save must exist.
-pub fn check_paths(edits: &GameEdits) -> Result<(), String> {
-    for path in [&edits.launch, &edits.program].into_iter().flatten() {
-        if !path.is_file() {
-            return Err(format!("{} does not exist", path.display()));
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

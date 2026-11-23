@@ -35,6 +35,7 @@ use crate::{GameManager, GameTab, Message, Page};
 use gm_core::Game;
 use gm_core::mods::dlss_override::{self, Catalog, Driver, OverrideState, Setting};
 use gm_core::mods::dxvk::Blocked;
+use gm_core::pc::GpuVendor;
 use std::collections::BTreeMap;
 
 /// The override settings and what the driver offers.
@@ -46,6 +47,8 @@ pub(crate) struct OverrideLibrary {
 
 /// The overrides being edited in the tab.
 pub(crate) struct OverrideDraft {
+    /// Generation of this draft, so a slower profile read for an earlier draft is dropped.
+    pub generation: u64,
     /// The game the draft was made for.
     pub game: String,
     /// The values chosen, by setting id; a setting left out is "Original".
@@ -115,7 +118,7 @@ fn changed_warning(state: &OverrideState, catalog: &Catalog) -> Option<El<Messag
 impl GameManager {
     /// The settings and the driver, once read and with an NVIDIA driver.
     fn override_library(&self) -> Option<&OverrideLibrary> {
-        match &self.upscalers.driver {
+        match self.upscalers.driver.get() {
             Some(Ok(Some(library))) => Some(library),
             _ => None,
         }
@@ -123,16 +126,17 @@ impl GameManager {
 
     /// Reads the settings and the driver's facts in the background, once.
     pub(crate) fn request_driver(&mut self, context: &Ctx<Message>) {
-        if self.upscalers.driver.is_some() || self.upscalers.driver_pending {
+        let Some(generation) = self.upscalers.driver.begin() else {
             return;
-        }
-        self.upscalers.driver_pending = true;
-        context.spawn_background(|| UpscalerMessage::DriverLoaded(load_driver()).into());
+        };
+        context.spawn_background(move || {
+            UpscalerMessage::DriverLoaded(generation, load_driver()).into()
+        });
     }
 
     /// The NVIDIA overrides tab is listed: an NVIDIA driver was found, or reading it failed.
     pub(crate) fn nvidia_tab_shown(&self) -> bool {
-        matches!(self.upscalers.driver, Some(Ok(Some(_)) | Err(_)))
+        matches!(self.upscalers.driver.get(), Some(Ok(Some(_)) | Err(_)))
     }
 
     /// While the NVIDIA overrides tab shows a game its draft wasn't made for: a new draft from
@@ -161,24 +165,30 @@ impl GameManager {
             .mods
             .dlss_override(&game.id)
             .map_or_default(|record| record.choice.clone());
+        self.upscalers.overrides_gen += 1;
+        let generation = self.upscalers.overrides_gen;
         self.upscalers.overrides = Some(OverrideDraft {
+            generation,
             game: game.id.clone(),
             choice,
             state: None,
         });
         context.spawn_background(move || {
             let read = dlss_override::state(&game, &catalog).map_err(|e| e.to_string());
-            UpscalerMessage::OverridesLoaded(game.id, read).into()
+            UpscalerMessage::OverridesLoaded(generation, game.id, read).into()
         });
     }
 
     pub(crate) fn handle_overrides(&mut self, message: UpscalerMessage, context: &Ctx<Message>) {
         match message {
-            UpscalerMessage::DriverLoaded(driver) => {
-                self.upscalers.driver_pending = false;
-                self.upscalers.driver = Some(driver);
+            UpscalerMessage::DriverLoaded(generation, driver) => {
+                if !self.upscalers.driver.finish(generation, driver) {
+                    context.quiet();
+                }
             }
-            UpscalerMessage::ShowOverridesInfo => self.mod_dialog = Some(ModDialog::OverridesInfo),
+            UpscalerMessage::ShowOverridesInfo => {
+                self.modal = Some(crate::app_view::Modal::Mod(ModDialog::OverridesInfo));
+            }
             UpscalerMessage::SaveOverrides => {
                 let (Some(game), Some(draft)) = (
                     self.selected_game().cloned(),
@@ -190,8 +200,9 @@ impl GameManager {
                 // Shown while the save runs; its end makes the draft again from the profile.
                 self.upscalers.overrides = Some(draft);
             }
-            UpscalerMessage::OverridesLoaded(id, read) => {
+            UpscalerMessage::OverridesLoaded(generation, id, read) => {
                 if let Some(draft) = &mut self.upscalers.overrides
+                    && draft.generation == generation
                     && draft.game == id
                 {
                     // What mods.json holds now is what was saved.
@@ -199,6 +210,8 @@ impl GameManager {
                         draft.choice = state.choice();
                     }
                     draft.state = Some(read);
+                } else {
+                    context.quiet();
                 }
             }
             UpscalerMessage::OverrideChosen(id, Some(index)) => {
@@ -261,7 +274,7 @@ impl GameManager {
     /// The NVIDIA overrides tab: its header card, then the settings with Save and Reset to
     /// original.
     pub(crate) fn nvidia_tab(&self, game: &Game) -> El<Message> {
-        let library = match &self.upscalers.driver {
+        let library = match self.upscalers.driver.get() {
             Some(Ok(Some(library))) => library,
             Some(Err(error)) => {
                 return error_card(
@@ -291,7 +304,7 @@ impl GameManager {
                 upscalers
                     .catalog
                     .kind(&found.kind)
-                    .is_some_and(|kind| kind.vendor == "NVIDIA")
+                    .is_some_and(|kind| kind.gpu_vendor() == GpuVendor::Nvidia)
             })),
             _ => None,
         };
@@ -473,5 +486,135 @@ impl GameManager {
                 .width(theme::SETTING_CONTROL_WIDTH),
             ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::App;
+    use crate::test_game;
+    use gm_core::Store;
+    use gm_core::nvidia::Profile;
+
+    fn sample_library() -> OverrideLibrary {
+        let catalog = dlss_override::parse_catalog(
+            r#"{
+                "groups": [{
+                    "name": "DLSS",
+                    "settings": [{
+                        "id": "0x10E41E01",
+                        "name": "DLSS Preset",
+                        "values": [
+                            { "value": 1, "name": "Preset A" },
+                            { "value": 2, "name": "Preset B" }
+                        ]
+                    }]
+                }]
+            }"#,
+        )
+        .unwrap();
+        let driver = Driver {
+            version: 57283,
+            dlls: BTreeMap::new(),
+        };
+        OverrideLibrary { catalog, driver }
+    }
+
+    #[test]
+    fn override_draft_edits_resets_and_drops_stale_profile_reads() {
+        let ctx = Ctx::headless();
+        let mut app = GameManager::for_test();
+        let library = sample_library();
+        let first_setting = library
+            .catalog
+            .settings()
+            .find(|s| shown_values(&library, s).len() >= 2)
+            .expect("shipped catalog has multi-value setting")
+            .clone();
+        let values = shown_values(&library, &first_setting);
+        let setting_id = first_setting.id;
+
+        app.games = vec![
+            test_game("steam:10", "Alpha", Store::Steam),
+            test_game("steam:20", "Beta", Store::Steam),
+        ];
+        app.selected = Some("steam:10".into());
+        app.page = Page::Game;
+        app.tab = GameTab::Nvidia;
+        app.upscalers.driver.set_ready(Ok(Some(library)));
+
+        // Requesting overrides builds a draft for steam:10 with gen 1.
+        app.request_overrides(&ctx);
+        let gen1 = app.upscalers.overrides.as_ref().unwrap().generation;
+        assert_eq!(app.upscalers.overrides.as_ref().unwrap().game, "steam:10");
+
+        // Switch to steam:20 before steam:10's profile load returns -> gen 2.
+        app.selected = Some("steam:20".into());
+        app.request_overrides(&ctx);
+        let gen2 = app.upscalers.overrides.as_ref().unwrap().generation;
+        assert!(gen2 > gen1);
+
+        // Stale load from gen1 must be dropped.
+        let loaded_state = OverrideState {
+            exe: "game.exe".into(),
+            profile: Profile::default(),
+            record: None,
+        };
+        app.update(
+            UpscalerMessage::OverridesLoaded(
+                gen1,
+                "steam:20".into(),
+                Ok(Some(loaded_state.clone())),
+            )
+            .into(),
+            &ctx,
+        );
+        assert!(app.upscalers.overrides.as_ref().unwrap().state.is_none());
+
+        // Matching gen2 populates state.
+        app.update(
+            UpscalerMessage::OverridesLoaded(gen2, "steam:20".into(), Ok(Some(loaded_state)))
+                .into(),
+            &ctx,
+        );
+        assert!(app.upscalers.overrides.as_ref().unwrap().loaded().is_some());
+
+        // Index 2 picks second value, index 0 resets to Original.
+        app.update(
+            UpscalerMessage::OverrideChosen(setting_id, Some(2)).into(),
+            &ctx,
+        );
+        assert_eq!(
+            app.upscalers
+                .overrides
+                .as_ref()
+                .unwrap()
+                .choice
+                .get(&setting_id),
+            Some(&values[1].0)
+        );
+        app.update(
+            UpscalerMessage::OverrideChosen(setting_id, Some(0)).into(),
+            &ctx,
+        );
+        assert!(app.upscalers.overrides.as_ref().unwrap().choice.is_empty());
+
+        // ResetOverrides clears all chosen overrides.
+        app.update(
+            UpscalerMessage::OverrideChosen(setting_id, Some(1)).into(),
+            &ctx,
+        );
+        assert_eq!(
+            app.upscalers
+                .overrides
+                .as_ref()
+                .unwrap()
+                .choice
+                .get(&setting_id),
+            Some(&values[0].0)
+        );
+        app.update(UpscalerMessage::ResetOverrides.into(), &ctx);
+        assert!(app.upscalers.overrides.as_ref().unwrap().choice.is_empty());
     }
 }

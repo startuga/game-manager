@@ -90,8 +90,9 @@ impl FormatKey {
     }
 }
 
-/// Layouts by text, format and maximum width, with the frame that last used each.
-type Layouts = HashMap<(String, FormatKey, u32), (TextLayout, u64)>;
+/// Layouts keyed by format and maximum width, then by text so cache hits look up via `&str`
+/// with zero heap allocations.
+type Layouts = HashMap<(FormatKey, u32), HashMap<String, (TextLayout, u64)>>;
 
 /// DirectWrite formats and layouts, shared by layout and drawing.
 pub struct Text {
@@ -154,15 +155,24 @@ impl Text {
             UNBOUNDED
         };
         let format_key = FormatKey::of(spec);
-        let key = (spec.text.clone(), format_key, max_width.to_bits());
+        let bucket = (format_key, max_width.to_bits());
         let frame = self.frame.get();
-        if let Some((layout, used)) = self.layouts.borrow_mut().get_mut(&key) {
+        if let Some((layout, used)) = self
+            .layouts
+            .borrow_mut()
+            .get_mut(&bucket)
+            .and_then(|by_text| by_text.get_mut(spec.text.as_str()))
+        {
             *used = frame;
             return f(layout);
         }
         let layout = TextLayout::new(&spec.text, &self.format(format_key), max_width, UNBOUNDED);
         let result = f(&layout);
-        self.layouts.borrow_mut().insert(key, (layout, frame));
+        self.layouts
+            .borrow_mut()
+            .entry(bucket)
+            .or_default()
+            .insert(spec.text.clone(), (layout, frame));
         result
     }
 
@@ -184,9 +194,10 @@ impl Text {
     pub fn next_frame(&self) {
         let frame = self.frame.get() + 1;
         self.frame.set(frame);
-        self.layouts
-            .borrow_mut()
-            .retain(|_, (_, used)| frame.saturating_sub(*used) <= KEEP_FRAMES);
+        self.layouts.borrow_mut().retain(|_, by_text| {
+            by_text.retain(|_, (_, used)| frame.saturating_sub(*used) <= KEEP_FRAMES);
+            !by_text.is_empty()
+        });
     }
 }
 
@@ -699,6 +710,7 @@ impl Painter<'_> {
     /// A premultiplied BGRA picture as a bitmap on this session's device, at 96 DPI, so its DIPs
     /// are its pixels (`DrawBitmap`'s source rectangles).
     fn create_bitmap(&self, picture: &Picture) -> Option<ID2D1Bitmap1> {
+        let pitch = valid_picture_pitch(picture)?;
         let context = self.session.as_interface::<ID2D1DeviceContext>();
         let properties = D2D1_BITMAP_PROPERTIES1 {
             pixelFormat: D2D1_PIXEL_FORMAT {
@@ -714,13 +726,14 @@ impl Painter<'_> {
             width: picture.width,
             height: picture.height,
         };
-        // SAFETY: `pixels` holds `width * 4 * height` bytes (`Picture`), as the size and pitch say;
-        // `properties` lives for the call and holds no interface to release.
+        // SAFETY: `valid_picture_pitch` verified `width > 0`, `height > 0`, `pitch = width * 4`,
+        // and `pixels.len() >= pitch * height`; `properties` lives for the call and holds no
+        // interface to release.
         unsafe {
             context.CreateBitmap(
                 size,
                 Some(picture.pixels.as_ptr().cast()),
-                picture.width * 4,
+                pitch,
                 &properties,
             )
         }
@@ -730,6 +743,9 @@ impl Painter<'_> {
     /// Uploads `picture` once per key, again when the view hands over another, and marks it drawn
     /// in this frame. False when it can't be.
     fn upload(&mut self, key: &str, picture: &Arc<Picture>) -> bool {
+        let Some(pitch) = valid_picture_pitch(picture) else {
+            return false;
+        };
         if let Some((bitmap, kept, drawn)) = self.bitmaps.get_mut(key) {
             if Arc::ptr_eq(kept, picture) {
                 *drawn = self.frame;
@@ -738,11 +754,10 @@ impl Painter<'_> {
             // Another picture of the same size (an animation's next frame) goes into the same
             // bitmap.
             if (kept.width, kept.height) == (picture.width, picture.height) {
-                // SAFETY: `pixels` holds `width * 4 * height` bytes (`Picture`), the bitmap's
-                // size and pitch, for the whole bitmap (no rectangle).
-                let copied = unsafe {
-                    bitmap.CopyFromMemory(None, picture.pixels.as_ptr().cast(), picture.width * 4)
-                };
+                // SAFETY: `valid_picture_pitch` verified `pixels.len() >= pitch * height` for the
+                // bitmap's size and pitch, for the whole bitmap (no rectangle).
+                let copied =
+                    unsafe { bitmap.CopyFromMemory(None, picture.pixels.as_ptr().cast(), pitch) };
                 if copied.is_ok() {
                     *kept = Arc::clone(picture);
                     *drawn = self.frame;
@@ -781,18 +796,17 @@ impl Painter<'_> {
         };
     }
 
-    /// A picture filling `rect`, cut around its centre (`cover_source`), its corners rounded by
-    /// `radius`: Direct2D's high-quality cubic filter scales it, pre-downscaling a picture it
-    /// shrinks, so a cover's original file is drawn at any display scaling.
+    /// A picture filling `rect`, cut around its centre (`cover_source`), scaled with high-quality
+    /// cubic filtering, its corners rounded by `radius` in a rounded layer.
     fn cover(&mut self, key: &str, picture: &Arc<Picture>, rect: Rect, radius: f32) {
         if rect.w <= 0.0 || rect.h <= 0.0 || !self.upload(key, picture) {
             return;
         }
+        let (x, y, w, h) =
+            cover_source(picture.width as f32, picture.height as f32, rect.w, rect.h);
         let Some((bitmap, _, _)) = self.bitmaps.get(key) else {
             return;
         };
-        let (x, y, w, h) =
-            cover_source(picture.width as f32, picture.height as f32, rect.w, rect.h);
         let source = D2D1_RECT_F {
             left: x,
             top: y,
@@ -1473,9 +1487,54 @@ pub fn glyph_spec(glyph: &str, size: f32, color: ColorF) -> TextSpec {
     }
 }
 
+/// Validates `picture`'s dimensions and buffer length before passing its raw pointer to Direct2D,
+/// returning its row pitch in bytes (`width * 4`).
+fn valid_picture_pitch(picture: &Picture) -> Option<u32> {
+    if picture.width == 0 || picture.height == 0 {
+        return None;
+    }
+    let pitch = picture.width.checked_mul(4)?;
+    let needed = (pitch as usize).checked_mul(picture.height as usize)?;
+    (picture.pixels.len() >= needed).then_some(pitch)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picture_pitch_validation_rejects_short_or_overflowing_buffers() {
+        let valid = Picture {
+            width: 2,
+            height: 2,
+            pixels: vec![0; 16],
+        };
+        assert_eq!(valid_picture_pitch(&valid), Some(8));
+        assert_eq!(
+            valid_picture_pitch(&Picture {
+                width: 0,
+                height: 2,
+                pixels: vec![],
+            }),
+            None
+        );
+        assert_eq!(
+            valid_picture_pitch(&Picture {
+                width: 2,
+                height: 2,
+                pixels: vec![0; 15],
+            }),
+            None
+        );
+        assert_eq!(
+            valid_picture_pitch(&Picture {
+                width: u32::MAX,
+                height: 1,
+                pixels: vec![],
+            }),
+            None
+        );
+    }
 
     #[test]
     fn only_what_the_latest_frame_drew_is_kept() {
@@ -1517,5 +1576,84 @@ mod tests {
         // Smaller than the tile (Ubisoft's 240 × 280): cut the same way, then enlarged.
         let (x, _, w, h) = cover_source(240.0, 280.0, 200.0, 300.0);
         assert!((w - 186.67).abs() < 0.01 && h == 280.0 && (x - 26.67).abs() < 0.01);
+    }
+
+    #[test]
+    fn rounded_cover_maps_center_crop_and_clips_corners() {
+        let device = GpuDevice::new().unwrap();
+        let target = device.create_render_target(100, 100).unwrap();
+        let text = Text::new();
+        // 100x50 landscape cover: left/right outer 25px strips are red (BGRA: 0,0,255,255),
+        // center 50x50 square is green (BGRA: 0,255,0,255). Drawing into a square 60x60 rect
+        // center-crops horizontally, so only green must appear inside the rounded rect.
+        let mut pixels = vec![0u8; 100 * 50 * 4];
+        for y in 0..50usize {
+            for x in 0..100usize {
+                let offset = (y * 100 + x) * 4;
+                if (25..75).contains(&x) {
+                    pixels[offset + 1] = 255; // G
+                    pixels[offset + 3] = 255; // A
+                } else {
+                    pixels[offset + 2] = 255; // R
+                    pixels[offset + 3] = 255; // A
+                }
+            }
+        }
+        let cover = Arc::new(Picture {
+            width: 100,
+            height: 50,
+            pixels,
+        });
+        let mut bitmaps = HashMap::new();
+        target
+            .draw(|session| {
+                session.clear(ColorF::BLACK);
+                let brush = session.create_solid_brush(ColorF::WHITE)?;
+                let mut painter = Painter {
+                    session,
+                    brush: &brush,
+                    text: &text,
+                    scale: 1.0,
+                    alpha: 1.0,
+                    bitmaps: &mut bitmaps,
+                    frame: 1,
+                    elapsed: 0.0,
+                    now: Instant::now(),
+                    animating: false,
+                    play: false,
+                    within_hover: false,
+                    next_frame: None,
+                    limited: 0,
+                };
+                painter.cover("crop-test", &cover, Rect::new(20.0, 20.0, 60.0, 60.0), 14.0);
+                Ok(())
+            })
+            .unwrap();
+        let out = target.read_pixels().unwrap();
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 100 + x) * 4;
+            [out[i], out[i + 1], out[i + 2], out[i + 3]]
+        };
+        // Center of the cover must be bright green, with no red bleed from cropped edges.
+        let center = px(50, 50);
+        assert!(center[1] > 240 && center[2] < 15, "center={center:?}");
+        // Near left inner edge (x=24, y=50) must still be green (center-crop matched exactly).
+        let left_inner = px(24, 50);
+        assert!(
+            left_inner[1] > 240 && left_inner[2] < 15,
+            "left_inner={left_inner:?}"
+        );
+        // Bounding-rect corner (x=20, y=20) lies outside the 14px rounded arc -> black background.
+        let corner = px(20, 20);
+        assert!(
+            corner[0] < 15 && corner[1] < 15 && corner[2] < 15,
+            "corner={corner:?}"
+        );
+        // Outside rect (x=5, y=5) -> black background.
+        let outside = px(5, 5);
+        assert!(
+            outside[0] < 15 && outside[1] < 15 && outside[2] < 15,
+            "outside={outside:?}"
+        );
     }
 }

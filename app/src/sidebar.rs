@@ -49,7 +49,7 @@ fn row_key(game: &Game) -> String {
 }
 
 impl GameManager {
-    pub(crate) fn sidebar(&self) -> El<Message> {
+    pub(crate) fn sidebar(&self, shown: &[usize], sections: &[Section]) -> El<Message> {
         let search = search_box(
             SEARCH_KEY,
             &self.query,
@@ -89,10 +89,9 @@ impl GameManager {
         let mut items = vec![search];
         if searching {
             // How many the search and the filters leave, while searching.
-            let shown = self.shown_games().len();
             let total = library::total(&self.games, &self.view);
             items.push(
-                hint(match shown {
+                hint(match shown.len() {
                     0 => "No game matches".to_owned(),
                     n => format!("{n} of {}", library::games_label(total)),
                 })
@@ -107,7 +106,7 @@ impl GameManager {
         items.extend([
             pages,
             divider(),
-            self.game_list().fill_height(),
+            self.game_list(shown, sections).fill_height(),
             divider(),
             add,
         ]);
@@ -119,7 +118,7 @@ impl GameManager {
             .bg(theme::layer())
     }
 
-    fn game_list(&self) -> El<Message> {
+    fn game_list(&self, shown: &[usize], sections: &[Section]) -> El<Message> {
         if self.games.is_empty() {
             return col([if self.scanning {
                 working("Looking for installed games…")
@@ -128,20 +127,18 @@ impl GameManager {
             }])
             .pad(theme::space::S);
         }
-        let shown = self.shown_games();
         if shown.is_empty() {
             return col([hint(library::empty_hint(&self.view, &self.query))]).pad(theme::space::S);
         }
         // A long list builds only the rows near the screen (`library::rows_to_build`), the others
         // placeholders of a row's height with its key.
-        let sections: Vec<(Section, (El<Message>, bool))> =
-            library::sections(&self.games, &shown, &self.view, self.facts())
-                .into_iter()
-                .map(|section| {
-                    let header = self.section_header("", &section);
-                    (section, header)
-                })
-                .collect();
+        let sections: Vec<(&Section, (El<Message>, bool))> = sections
+            .iter()
+            .map(|section| {
+                let header = self.section_header("", section);
+                (section, header)
+            })
+            .collect();
         let keys: Vec<String> = sections
             .iter()
             .filter(|(_, (_, folded))| !folded)

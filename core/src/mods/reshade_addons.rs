@@ -11,7 +11,10 @@
 //!
 //! An add-on is downloaded once into `%LOCALAPPDATA%\Game Manager\mods\reshade\addons\<id>`: its
 //! two files at the top, and its effects as `Shaders` and `Textures` (laid out as shader packs
-//! are). A `.source` file names its version: the release tag, or the ETag of its download.
+//! are). Each download stages into an isolated scratch folder before merging so a broken archive
+//! leaves no partial files, and `Error::BrokenSignature` always fails the add-on rather than
+//! falling back to another bitness. A `.source` file names its version: the release tag, or the
+//! ETag of its download.
 
 use super::shader_packs::{self, Catalog, SHADERS, TEXTURES};
 use super::{files_under, get_json, scratch};
@@ -354,29 +357,26 @@ pub fn ensure(addon: &Addon, refresh: bool) -> Result<PathBuf> {
     fs::create_dir_all(&kept).map_err(Error::io(&kept))?;
     // One of two links may be broken (ReShade's list has had such): the other still counts.
     let mut first_error = None;
-    for (url, name) in &downloads {
-        let download = work.join(name);
+    for (index, (url, name)) in downloads.iter().enumerate() {
+        let Some(name) = super::safe_file_name(name) else {
+            first_error.get_or_insert_with(|| Error::NoModBuild(PathBuf::from(&addon.name)));
+            continue;
+        };
+        let download = work.join(&name);
         if let Err(error) = http::download(url, &download) {
             first_error.get_or_insert(error);
             continue;
         }
-        if addon_bits(&download).is_some() {
-            let to = kept.join(name);
-            fs::copy(&download, &to).map_err(Error::io(&to))?;
-        } else {
-            // A ZIP: its add-on files, and its effects laid out as a pack's.
-            let unpacked = work.join("unpacked");
-            seven_zip::extract(&download, &unpacked)?;
-            for relative in files_under(&unpacked)? {
-                let path = unpacked.join(&relative);
-                if addon_bits(&path).is_some()
-                    && let Some(file_name) = path.file_name()
-                {
-                    let to = kept.join(file_name);
-                    fs::copy(&path, &to).map_err(Error::io(&to))?;
-                }
+        let unpacked = work.join(format!("unpacked-{index}"));
+        let staged = work.join(format!("staged-{index}"));
+        match stage_download(&download, &name, &unpacked, &staged, &kept) {
+            Ok(()) => {}
+            // Never swallow a broken, tampered, or explicitly distrusted signature.
+            Err(error @ Error::BrokenSignature { .. }) => return Err(error),
+            Err(error) => {
+                first_error.get_or_insert(error);
+                continue;
             }
-            shader_packs::lay_out(&Catalog::default(), &unpacked, &kept)?;
         }
     }
     let has_files = fs::read_dir(&kept).is_ok_and(|entries| {
@@ -402,12 +402,15 @@ pub fn ensure(addon: &Addon, refresh: bool) -> Result<PathBuf> {
 /// What to download now (address, file name) and the version. Blocking: one web request.
 fn latest(addon: &Addon) -> Result<(Vec<(String, String)>, String)> {
     let named = |url: &str| {
-        let name = url
+        let segment = url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(url)
             .rsplit('/')
             .next()
-            .filter(|name| !name.is_empty())
-            .unwrap_or("addon.zip");
-        (url.to_owned(), name.to_owned())
+            .unwrap_or("");
+        let name = super::safe_file_name(segment).unwrap_or_else(|| "addon.zip".to_owned());
+        (url.to_owned(), name)
     };
     match &addon.source {
         AddonSource::GitHub { github } => {
@@ -419,9 +422,9 @@ fn latest(addon: &Addon) -> Result<(Vec<(String, String)>, String)> {
                     assets
                         .iter()
                         .filter_map(|asset| {
-                            let name = asset["name"].as_str()?;
+                            let name = super::safe_file_name(asset["name"].as_str()?)?;
                             let link = asset["browser_download_url"].as_str()?;
-                            Some((link.to_owned(), name.to_owned()))
+                            Some((link.to_owned(), name))
                         })
                         .collect()
                 });
@@ -475,6 +478,88 @@ fn latest(addon: &Addon) -> Result<(Vec<(String, String)>, String)> {
         }
         AddonSource::Custom => Ok((Vec::new(), String::new())),
     }
+}
+
+/// Stages one downloaded add-on file or archive into an isolated `staged` folder first, then
+/// merges into `kept` only once the entire download succeeds (so an I/O or layout failure never
+/// leaves a half-staged add-on in `kept`). A wrong-architecture or corrupt binary inside a ZIP is
+/// skipped so a valid sibling binary still installs, whereas a broken/tampered Authenticode
+/// signature (`Error::BrokenSignature`) aborts immediately.
+fn stage_download(
+    download: &Path,
+    name: &str,
+    unpacked: &Path,
+    staged: &Path,
+    kept: &Path,
+) -> Result<()> {
+    if let Some(is_64) = addon_bits(download) {
+        verify_addon_binary(download, is_64)?;
+        let to = kept.join(name);
+        fs::copy(download, &to).map_err(Error::io(&to))?;
+        return Ok(());
+    }
+    // A ZIP: verify add-on files and lay out effects into `staged` before touching `kept`.
+    seven_zip::extract(download, unpacked)?;
+    fs::create_dir_all(staged).map_err(Error::io(staged))?;
+    let mut first_bad = None;
+    let mut copied = 0usize;
+    for relative in files_under(unpacked)? {
+        let path = unpacked.join(&relative);
+        if let Some(is_64) = addon_bits(&path)
+            && let Some(file_name) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(super::safe_file_name)
+        {
+            match verify_addon_binary(&path, is_64) {
+                Ok(()) => {}
+                Err(error @ Error::BrokenSignature { .. }) => return Err(error),
+                Err(error) => {
+                    first_bad.get_or_insert(error);
+                    continue;
+                }
+            }
+            let to = staged.join(file_name);
+            fs::copy(&path, &to).map_err(Error::io(&to))?;
+            copied += 1;
+        }
+    }
+    if copied == 0
+        && let Some(error) = first_bad
+    {
+        return Err(error);
+    }
+    shader_packs::lay_out(&Catalog::default(), unpacked, staged)?;
+    // Everything for this download succeeded: commit its files into `kept`.
+    for relative in files_under(staged)? {
+        let target = kept.join(&relative);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(Error::io(parent))?;
+        }
+        fs::copy(staged.join(&relative), &target).map_err(Error::io(&target))?;
+    }
+    Ok(())
+}
+
+/// Verifies that a downloaded `.addon64`/`.addon32` binary is a valid PE of the expected
+/// architecture and its signature, if any, is not broken (`signature::reject_broken`).
+fn verify_addon_binary(path: &Path, is_64_bit: bool) -> Result<()> {
+    let expected = if is_64_bit {
+        crate::Arch::X64
+    } else {
+        crate::Arch::X86
+    };
+    if crate::pe::architecture(path) != Some(expected) {
+        return Err(Error::InvalidModBinary(format!(
+            "{} is not a valid {} ReShade add-on DLL.",
+            path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into_owned()
+            ),
+            expected.label()
+        )));
+    }
+    crate::signature::reject_broken(path)
 }
 
 #[cfg(test)]
@@ -625,6 +710,97 @@ mod tests {
         let kept = dir.join("kept");
         shader_packs::lay_out(&Catalog::default(), &dir.join("unpacked"), &kept).unwrap();
         assert!(kept.join(r"Shaders\REST_NOOP.fx").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn safe_file_name_blocks_traversal_reserved_and_query_names() {
+        // Traversal, drive letters, path separators, control chars, and Windows reserved devices
+        // are rejected before reaching `work.join(...)` / `kept.join(...)`.
+        for unsafe_name in [
+            r"..\evil.addon64",
+            r"C:\evil.addon64",
+            r"sub\evil.addon64",
+            "sub/evil.addon64",
+            "..",
+            ".",
+            "CON.addon64",
+            "nul",
+            "COM1.zip",
+            "trailing.",
+            "bad\0name.addon64",
+        ] {
+            assert_eq!(
+                super::super::safe_file_name(unsafe_name),
+                None,
+                "must reject {unsafe_name:?}"
+            );
+        }
+        // Query strings and fragments on download URLs are stripped to the clean filename.
+        assert_eq!(
+            super::super::safe_file_name("renodx.addon64?token=abc#frag").as_deref(),
+            Some("renodx.addon64")
+        );
+
+        // Non-PE or wrong-architecture files are refused as ReShade add-on binaries.
+        let dir = temp_dir("addon-verify");
+        let fake = dir.join("fake.addon64");
+        fs::write(&fake, b"not a PE").unwrap();
+        assert!(verify_addon_binary(&fake, true).is_err());
+        let sys_dll = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join(r"System32\vcruntime140.dll");
+        if sys_dll.is_file() {
+            assert!(verify_addon_binary(&sys_dll, true).is_ok());
+            assert!(matches!(
+                verify_addon_binary(&sys_dll, false),
+                Err(Error::InvalidModBinary(_))
+            ));
+
+            // One bad add-on binary in a ZIP is skipped while a valid sibling binary still stages.
+            let zip_src = dir.join("mixed-zip-src");
+            fs::create_dir_all(&zip_src).unwrap();
+            fs::write(zip_src.join("broken.addon32"), b"not a PE").unwrap();
+            fs::copy(&sys_dll, zip_src.join("good.addon64")).unwrap();
+            seven_zip(&zip_src, &["a", "-tzip", r"..\mixed.zip", "*"]);
+            let kept = dir.join("kept");
+            fs::create_dir_all(&kept).unwrap();
+            stage_download(
+                &dir.join("mixed.zip"),
+                "mixed.zip",
+                &dir.join("unpacked-0"),
+                &dir.join("staged-0"),
+                &kept,
+            )
+            .unwrap();
+            assert!(kept.join("good.addon64").is_file());
+            assert!(!kept.join("broken.addon32").exists());
+
+            // A tampered signed binary (`BrokenSignature`) in a mixed ZIP must NEVER be swallowed,
+            // and must leave `kept` untouched.
+            let tampered_src = dir.join("tampered-zip-src");
+            fs::create_dir_all(&tampered_src).unwrap();
+            let mut tampered = fs::read(&sys_dll).unwrap();
+            let mid = tampered.len() / 2;
+            tampered[mid] ^= 0xFF;
+            fs::write(tampered_src.join("tampered.addon64"), &tampered).unwrap();
+            fs::copy(&sys_dll, tampered_src.join("valid.addon64")).unwrap();
+            seven_zip(&tampered_src, &["a", "-tzip", r"..\tampered.zip", "*"]);
+            let kept2 = dir.join("kept2");
+            fs::create_dir_all(&kept2).unwrap();
+            let err = stage_download(
+                &dir.join("tampered.zip"),
+                "tampered.zip",
+                &dir.join("unpacked-1"),
+                &dir.join("staged-1"),
+                &kept2,
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::BrokenSignature { .. }), "{err}");
+            assert!(
+                fs::read_dir(&kept2).unwrap().next().is_none(),
+                "failed stage must not leak files into kept"
+            );
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 }

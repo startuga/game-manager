@@ -20,7 +20,7 @@
 
 use crate::my_pc::{MyPcMessage, Switch, mode_for_size, rates, sizes};
 use crate::shell::WindowInfo;
-use crate::ui::el::{Align, El, col, dropdown, row, slider, text};
+use crate::ui::el::{Align, El, col, dropdown, row, slider, text, wrap_row};
 use crate::ui::theme::{self, glyph as g};
 use crate::ui::widgets::{
     busy_width, card, card_header, chip, error_card, facts, hint, icon_text_button, link_button,
@@ -376,7 +376,7 @@ impl GameManager {
             }
         }
         lines.push(
-            row([
+            wrap_row([
                 link_button("Display settings")
                     .on_click(MyPcMessage::OpenSettings("ms-settings:display").into()),
                 link_button("Advanced display")
@@ -465,7 +465,7 @@ impl GameManager {
             ));
         }
         lines.push(
-            row([
+            wrap_row([
                 link_button("Graphics settings").on_click(
                     MyPcMessage::OpenSettings("ms-settings:display-advancedgraphics").into(),
                 ),

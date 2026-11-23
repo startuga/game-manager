@@ -19,7 +19,7 @@
 use crate::appearance::Appearance;
 use crate::graphics::GraphicsApi;
 use crate::pc::DisplayMode;
-use crate::{Arch, Game, Launch, Result, Store, json_file, with_args};
+use crate::{Arch, Error, Game, Launch, Result, Store, json_file, with_args};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -513,9 +513,20 @@ fn update_setting(file: &Path, id: &str, change: impl FnOnce(&mut GameSetting)) 
     })
 }
 
+/// Validates that any non-empty launch program or game program in `edits` exists on disk.
+pub fn check_edit_paths(edits: &GameEdits) -> Result<()> {
+    for path in [&edits.launch, &edits.program].into_iter().flatten() {
+        if !path.as_os_str().is_empty() && !path.is_file() {
+            return Err(Error::NotFound(path.clone()));
+        }
+    }
+    Ok(())
+}
+
 /// Changes the settings file. Loading first also means a file that cannot be read is never
 /// overwritten.
 fn update_settings(file: &Path, change: impl FnOnce(&mut GameSettings)) -> Result<()> {
+    let _file_lock = json_file::lock(file)?;
     let mut settings = load_settings_from(file)?;
     change(&mut settings);
     json_file::save(file, &settings)
@@ -1255,5 +1266,67 @@ mod tests {
         // Tests read the repository's config\games.json (`shipped_file`).
         let shipped = load_defaults().unwrap();
         assert!(!shipped.games.is_empty());
+    }
+
+    #[test]
+    fn concurrent_settings_updates_do_not_lose_writes() {
+        let dir = std::env::temp_dir().join(format!("GM-Config-Race-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(SETTINGS_FILE);
+
+        let workers: Vec<_> = (0..6)
+            .map(|i| {
+                let file = file.clone();
+                std::thread::spawn(move || {
+                    let id = format!("steam:{i}");
+                    set_pinned_in(&file, &id, true).unwrap();
+                    set_hidden_in(&file, &id, true).unwrap();
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let saved = load_settings_from(&file).unwrap();
+        for i in 0..6 {
+            let id = format!("steam:{i}");
+            assert!(saved.pin_of(&id).is_some(), "missing pin for {id}");
+            assert!(saved.is_hidden(&id), "missing hidden for {id}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn check_edit_paths_requires_existing_files() {
+        let dir = temp_dir("edit-paths");
+        let exe = dir.join("game.exe");
+        fs::write(&exe, b"exe").unwrap();
+        assert!(check_edit_paths(&GameEdits::default()).is_ok());
+        assert!(
+            check_edit_paths(&GameEdits {
+                launch: Some(PathBuf::new()),
+                program: Some(PathBuf::new()),
+                ..GameEdits::default()
+            })
+            .is_ok()
+        );
+        assert!(
+            check_edit_paths(&GameEdits {
+                launch: Some(exe.clone()),
+                program: Some(exe),
+                ..GameEdits::default()
+            })
+            .is_ok()
+        );
+        let missing = dir.join("missing.exe");
+        assert!(matches!(
+            check_edit_paths(&GameEdits {
+                launch: Some(missing.clone()),
+                ..GameEdits::default()
+            }),
+            Err(Error::NotFound(path)) if path == missing
+        ));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

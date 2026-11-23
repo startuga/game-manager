@@ -183,8 +183,8 @@ fn parse_entries(lexer: &mut Lexer, depth: usize) -> Result<Vec<(String, Value)>
 pub enum BinaryKeys<'a> {
     /// Null-terminated strings in place (`appinfo.vdf` up to version 28).
     Inline,
-    /// `u32` indexes into a string table stored elsewhere (`appinfo.vdf` version 29).
-    Table(&'a [String]),
+    /// `u32` indexes into a borrowed string table stored elsewhere (`appinfo.vdf` version 29).
+    Table(&'a [&'a [u8]]),
 }
 
 /// Parses binary KeyValues into a root object. Numbers are kept as their decimal text, so the
@@ -255,7 +255,7 @@ impl BinaryReader<'_> {
                 let index = u32::from_le_bytes(self.bytes()?) as usize;
                 table
                     .get(index)
-                    .cloned()
+                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
                     .ok_or_else(|| self.error("key index outside the string table"))
             }
         }
@@ -343,19 +343,18 @@ mod tests {
 
     #[test]
     fn parses_binary_with_a_string_table() {
-        let table: Vec<String> = [
-            "appinfo",
-            "appid",
-            "config",
-            "launch",
-            "0",
-            "executable",
-            "size",
+        let table: Vec<&[u8]> = [
+            b"appinfo".as_slice(),
+            b"appid",
+            b"config",
+            b"launch",
+            b"0",
+            b"executable",
+            b"size",
         ]
-        .map(String::from)
         .to_vec();
         let data = binary_app(|data, name| {
-            let index = table.iter().position(|k| k == name).unwrap() as u32;
+            let index = table.iter().position(|k| *k == name.as_bytes()).unwrap() as u32;
             data.extend(index.to_le_bytes());
         });
         check_app(&parse_binary(&data, BinaryKeys::Table(&table)).unwrap());

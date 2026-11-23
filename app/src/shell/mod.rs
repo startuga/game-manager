@@ -30,7 +30,11 @@
 //! - **Near the screen**: after each layout the shell works out which watched elements
 //!   (`El::watch`) are on the screen or within one window height of it (`input::near_keys`).
 //!   When that set changes it goes to `App::near_screen`, and the app's answer is laid out before
-//!   the frame is drawn (cover tiles decode their pictures only then).
+//!   the frame is drawn — up to two passes so newly materialized virtualized rows immediately
+//!   report their inner watched tiles (`tile:<id>`) in the same frame.
+//! - **UI Automation & teardown**: UIA stays lazy until `WM_GETOBJECT` asks for the root (seeded
+//!   without re-entrant events via `Uia::seed`) and disconnects on `WM_DESTROY` or early loop exit
+//!   alongside `Ctx::clear_window`.
 //! - **Display scaling**: `Ctx::scale` holds the window's (set before the first message, and at
 //!   `WM_DPICHANGED`, which also calls `App::scale_changed`), for pictures the app makes at the
 //!   window's pixel size (covers).
@@ -76,14 +80,14 @@ use windows::Win32::{
     SPI_SETCLIENTAREAANIMATION, SW_SHOWMINNOACTIVE, SW_SHOWNORMAL, SetCapture, SetCursor, SetFocus,
     SetProcessDpiAwarenessContext, SetTimer, ShowWindow, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
     TrackMouseEvent, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, WM_ACTIVATEAPP, WM_CHAR,
-    WM_CONTEXTMENU, WM_COPYDATA, WM_DPICHANGED, WM_DROPFILES, WM_DWMCOLORIZATIONCOLORCHANGED,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_GETOBJECT, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-    WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
-    WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, WM_ACTIVATEAPP, WM_CAPTURECHANGED,
+    WM_CHAR, WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
+    WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_GETOBJECT,
+    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
+    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSELEAVE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE,
+    WM_NCMOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE,
+    WM_SIZE, WM_TIMER, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::PWSTR;
 use windows_window::{Window, run_with};
@@ -280,6 +284,12 @@ pub fn run<A: App>(
         shell.drain();
         shell.render()
     });
+    // Disconnect UIA providers even if the message loop exited early on error before WM_DESTROY.
+    if let Some(shell) = state.borrow().as_ref()
+        && shell.uia.is_active()
+    {
+        shell.uia.disconnect(shell.hwnd);
+    }
     // The renderer's swap chain goes before the window.
     state.borrow_mut().take();
     drop(window);
@@ -358,6 +368,8 @@ struct Shell<A: App> {
     next_later: usize,
     /// Windows' backdrop shows behind the window: frames leave it clear.
     transparent: bool,
+    /// True while our window holds Win32 mouse capture (`SetCapture`).
+    has_capture: bool,
 }
 
 /// `WM_SETTINGCHANGE`'s setting is "ImmersiveColorSet": Windows' colours or light or dark mode.
@@ -414,6 +426,7 @@ impl<A: App> Shell<A> {
             last_click: None,
             later: HashMap::new(),
             transparent: false,
+            has_capture: false,
             next_later: FIRST_LATER_TIMER,
         }
     }
@@ -514,32 +527,55 @@ impl<A: App> Shell<A> {
     }
 
     /// Tells the app when the watched elements near the screen have changed, and lays out its
-    /// answer at once, so the frame about to be drawn shows it.
+    /// answer at once when it marked the view stale, so the frame about to be drawn shows it. Runs
+    /// up to two passes so newly materialized virtualized rows immediately report their inner
+    /// watched tiles (`tile:<id>`) in the same frame.
     fn follow_near(&mut self) {
-        let Some(frame) = &self.frame else {
-            return;
-        };
-        let near = input::near_keys(frame, self.ui.window);
-        if near == self.near {
-            return;
-        }
-        let message = self.app.near_screen(&near);
-        self.near = near;
-        if let Some(message) = message {
-            self.dispatch(message);
-            self.layout();
+        for _ in 0..2 {
+            let Some(frame) = &self.frame else {
+                return;
+            };
+            let near = input::near_keys(frame, self.ui.window);
+            if near == self.near {
+                return;
+            }
+            let message = self.app.near_screen(&near);
+            self.near = near;
+            if let Some(message) = message {
+                self.dispatch(message);
+                if self.stale {
+                    self.layout();
+                    continue;
+                }
+            }
+            break;
         }
     }
 
-    fn refresh_uia(&self) {
-        let Some(frame) = &self.frame else {
-            return;
-        };
+    fn uia_tree(&self) -> Option<uia::AccessTree> {
+        let frame = self.frame.as_ref()?;
         let mut tree = uia::snapshot(frame, self.ui.focus, self.ui.open_dropdown);
         tree.scale = self.scale();
         let origin = window::client_origin(self.hwnd);
         tree.origin = (origin.0 as f32, origin.1 as f32);
-        self.uia.update(tree);
+        Some(tree)
+    }
+
+    fn refresh_uia(&self) {
+        if !self.uia.is_active() {
+            return;
+        }
+        if let Some(tree) = self.uia_tree() {
+            self.uia.update(tree);
+        }
+    }
+
+    /// Populates the initial UIA snapshot during `WM_GETOBJECT` without raising re-entrant
+    /// automation events.
+    fn seed_uia(&self) {
+        if let Some(tree) = self.uia_tree() {
+            self.uia.seed(tree);
+        }
     }
 
     /// Whether Windows' backdrop shows behind the window now; the next frame is drawn so.
@@ -586,8 +622,23 @@ impl<A: App> Shell<A> {
         let (Some(renderer), Some(frame)) = (self.renderer.as_mut(), self.frame.as_ref()) else {
             return Ok(false);
         };
-        renderer.resize(self.size.0, self.size.1, self.dpi as f32)?;
-        let drawn = renderer.draw(frame, &self.ui, &self.text)?;
+        if let Err(error) = renderer.resize(self.size.0, self.size.1, self.dpi as f32) {
+            if is_device_lost(&error) {
+                self.renderer = None;
+                self.redraw = true;
+                return Ok(true);
+            }
+            return Err(error);
+        }
+        let drawn = match renderer.draw(frame, &self.ui, &self.text) {
+            Ok(drawn) => drawn,
+            Err(error) if is_device_lost(&error) => {
+                self.renderer = None;
+                self.redraw = true;
+                return Ok(true);
+            }
+            Err(error) => return Err(error),
+        };
         // An animation's next frame is waited for (`wait_for_frame`).
         self.frame_due = drawn.next_frame.map(|next| Instant::now() + next);
         let animating = drawn.animating || self.frame_due.is_some();
@@ -619,8 +670,15 @@ impl<A: App> Shell<A> {
         let left = due - now;
         if left <= SOON {
             // SAFETY: takes nothing; it returns once the compositor has shown its next frame.
-            let _ = unsafe { DwmFlush() };
-            return Some(true);
+            if unsafe { DwmFlush() }.is_ok() {
+                return Some(true);
+            }
+            // DWM unavailable (RDP disconnect, locked workstation): fall back to a timer instead
+            // of spinning at 100% CPU for the whole `SOON` window.
+            let ms = u32::try_from(left.as_millis()).unwrap_or(u32::MAX).max(1);
+            // SAFETY: a timer on our own window; the same id restarts a running one.
+            unsafe { SetTimer(Some(hwnd(self.hwnd)), ANIMATION_TIMER, ms, None) };
+            return Some(false);
         }
         let ms = u32::try_from((left - SOON).as_millis())
             .unwrap_or(u32::MAX)
@@ -715,6 +773,7 @@ impl<A: App> Shell<A> {
                 let _ = unsafe { SetFocus(Some(hwnd(self.hwnd))) };
                 // SAFETY: capturing the pointer for our own window until the button is released.
                 let _ = unsafe { SetCapture(hwnd(self.hwnd)) };
+                self.has_capture = true;
                 let (x, y) = self.dips(low(lparam), high(lparam));
                 if self.edit_menu_press(x, y) {
                     return Some(0);
@@ -731,8 +790,11 @@ impl<A: App> Shell<A> {
                 Some(0)
             }
             WM_LBUTTONUP | WM_RBUTTONUP => {
-                // SAFETY: releases the capture taken on the button's press.
-                let _ = unsafe { ReleaseCapture() };
+                if self.has_capture {
+                    self.has_capture = false;
+                    // SAFETY: releases the capture taken on the button's press.
+                    let _ = unsafe { ReleaseCapture() };
+                }
                 let (x, y) = self.dips(low(lparam), high(lparam));
                 self.ui.selecting = None;
                 if self.edit_menu_release(x, y) {
@@ -755,6 +817,13 @@ impl<A: App> Shell<A> {
                 }
                 self.pointer_up(x, y, button);
                 Some(0)
+            }
+            WM_CAPTURECHANGED => {
+                self.has_capture = false;
+                if self.ui.cancel_capture() {
+                    self.redraw = true;
+                }
+                None
             }
             WM_MOUSEWHEEL => {
                 let (px, py) = window::client_point(self.hwnd, lparam);
@@ -891,7 +960,18 @@ impl<A: App> Shell<A> {
                 self.capture();
                 Some(0)
             }
-            WM_GETOBJECT => self.uia.get_object(self.hwnd, wparam, lparam),
+            WM_GETOBJECT => {
+                if Uia::is_root_request(lparam) && !self.uia.is_active() {
+                    self.uia.activate();
+                    self.seed_uia();
+                }
+                self.uia.get_object(self.hwnd, wparam, lparam)
+            }
+            WM_DESTROY => {
+                self.ctx.clear_window();
+                self.uia.disconnect(self.hwnd);
+                None
+            }
             WM_UIA_ACTION => {
                 if let Some(action) = Action::from_wparam(wparam) {
                     self.uia_action(action, lparam as u64, (wparam >> 8) as u32);
@@ -1206,4 +1286,30 @@ fn dropped_paths(wparam: usize) -> Vec<PathBuf> {
     // SAFETY: releases the drop's memory once, after the last query.
     unsafe { DragFinish(drop) };
     paths
+}
+
+/// Whether `error` indicates the Direct3D / Direct2D device was removed or reset (TDR, monitor
+/// sleep/wake, driver update), so dropping and recreating the renderer recovers cleanly.
+fn is_device_lost(error: &windows_core::Error) -> bool {
+    // DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, D2DERR_RECREATE_TARGET.
+    matches!(
+        error.code().0 as u32,
+        0x887A_0005 | 0x887A_0007 | 0x8899_000C
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_core::HRESULT;
+
+    #[test]
+    fn recognizes_dxgi_and_d2d_device_lost_errors() {
+        for code in [0x887A_0005u32, 0x887A_0007, 0x8899_000C] {
+            let err = windows_core::Error::from_hresult(HRESULT(code as i32));
+            assert!(is_device_lost(&err), "0x{code:08X}");
+        }
+        let other = windows_core::Error::from_hresult(HRESULT(0x8007_000E_u32 as i32));
+        assert!(!is_device_lost(&other));
+    }
 }

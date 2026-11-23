@@ -221,7 +221,13 @@ impl GameManager {
 
     /// The games the view and the search show (indices into `games`).
     pub(crate) fn shown_games(&self) -> Vec<usize> {
-        library::shown(&self.games, &self.query, &self.view, self.facts())
+        library::shown_indexed(
+            &self.games,
+            &self.search_index,
+            &self.query,
+            &self.view,
+            self.facts(),
+        )
     }
 
     /// The drop-down button beside the search.
@@ -339,17 +345,34 @@ impl GameManager {
             FilterMessage::Toggle if self.filters.open => self.close_filters(context),
             FilterMessage::Toggle => self.filters.open = true,
             FilterMessage::Close => self.close_filters(context),
-            FilterMessage::Sort(sort) => self.view.sort = sort,
-            FilterMessage::GroupByStore(on) => self.view.group_by_store = on,
-            FilterMessage::Store(store) => library::toggle_store(&mut self.view, store),
-            FilterMessage::Hidden(on) => library::set_hidden(&mut self.view, on),
+            FilterMessage::Sort(sort) => {
+                self.view.sort = sort;
+                self.clear_library_viewport();
+            }
+            FilterMessage::GroupByStore(on) => {
+                self.view.group_by_store = on;
+                self.clear_library_viewport();
+            }
+            FilterMessage::Store(store) => {
+                library::toggle_store(&mut self.view, store);
+                self.clear_library_viewport();
+            }
+            FilterMessage::Hidden(on) => {
+                library::set_hidden(&mut self.view, on);
+                self.clear_library_viewport();
+            }
             FilterMessage::Collection(collection) => {
                 library::pick_collection(&mut self.view, collection);
+                self.clear_library_viewport();
             }
-            FilterMessage::Clear => library::clear(&mut self.view),
+            FilterMessage::Clear => {
+                library::clear(&mut self.view);
+                self.clear_library_viewport();
+            }
             FilterMessage::Loaded(Ok(view)) => {
                 self.filters.saved = view.clone();
                 self.view = view;
+                self.clear_library_viewport();
                 // Before the first games are listed nothing can be judged empty.
                 if !self.games.is_empty() {
                     self.tidy_view();

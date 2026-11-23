@@ -39,11 +39,17 @@ pub(crate) enum ModDialog {
     /// A removal waiting for a yes.
     Confirm(Confirm),
     Info,
-    Settings(DxvkSettings),
+    Settings {
+        game_id: String,
+        settings: DxvkSettings,
+    },
     LaaInfo,
     ReshadeInfo,
-    /// ReShade settings: the variant being chosen.
-    ReshadeSettings(ReshadeVariant),
+    /// ReShade settings: the game and variant being chosen.
+    ReshadeSettings {
+        game_id: String,
+        variant: ReshadeVariant,
+    },
     UpscalerInfo,
     OverridesInfo,
 }
@@ -61,7 +67,7 @@ pub(crate) struct Confirm {
 }
 
 /// Which mod a job works on, so only its row shows "Working…".
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ModKind {
     Dxvk,
     Laa,
@@ -75,12 +81,33 @@ pub(crate) enum ModKind {
     Overrides,
 }
 
+/// The highest frame-rate limit the DXVK settings take; a larger one is set to this.
+const MAX_FRAME_RATE: u32 = 1000;
+
 /// The DXVK settings being edited in their dialog.
 #[derive(Clone)]
 pub(crate) struct DxvkSettings {
     pub variant: DxvkVariant,
     pub config: DxvkConfig,
+    /// The text shown in the Frame-rate limit box so the user can clear it back to empty (`0`).
+    pub max_frame_rate_text: String,
     pub nvidia: NvidiaChoice,
+}
+
+impl DxvkSettings {
+    pub(crate) fn new(variant: DxvkVariant, config: DxvkConfig, nvidia: NvidiaChoice) -> Self {
+        let max_frame_rate_text = if config.max_frame_rate == 0 {
+            String::new()
+        } else {
+            config.max_frame_rate.to_string()
+        };
+        Self {
+            variant,
+            config,
+            max_frame_rate_text,
+            nvidia,
+        }
+    }
 }
 
 /// A change in the DXVK settings dialog; `None` (a list losing its selection) changes nothing.
@@ -88,7 +115,7 @@ pub(crate) struct DxvkSettings {
 pub(crate) enum DxvkSettingsEdit {
     Variant(Option<usize>),
     Hdr(bool),
-    MaxFrameRate(Option<f64>),
+    MaxFrameRate(String),
     Hud(Option<usize>),
     /// The HDR-mod config picked; `Some(None)` is "None".
     HdrModConfig(Option<Option<String>>),
@@ -151,8 +178,23 @@ impl DxvkSettings {
                 }
             }
             DxvkSettingsEdit::Hdr(on) => self.config.hdr = on,
-            DxvkSettingsEdit::MaxFrameRate(Some(value)) if value.is_finite() => {
-                self.config.max_frame_rate = value.clamp(0.0, 1000.0).round() as u32;
+            DxvkSettingsEdit::MaxFrameRate(text) => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    self.max_frame_rate_text.clear();
+                    self.config.max_frame_rate = 0;
+                } else if trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+                    // DXVK takes whole frames a second: digits only, so the box shows what is
+                    // saved (a decimal point or an exponent would be rounded away).
+                    let value = trimmed.parse::<u32>().unwrap_or(u32::MAX);
+                    let clamped = value.min(MAX_FRAME_RATE);
+                    self.config.max_frame_rate = clamped;
+                    self.max_frame_rate_text = if value > MAX_FRAME_RATE {
+                        clamped.to_string()
+                    } else {
+                        trimmed.to_owned()
+                    };
+                }
             }
             DxvkSettingsEdit::Hud(Some(index)) => {
                 if let Some(&hud) = Hud::ALL.get(index) {
@@ -188,15 +230,20 @@ impl GameManager {
     /// Lists HDR-mod's configs in the background, once, while DXVK settings show HDR-mod.
     pub(crate) fn request_hdr_mod_configs(&mut self, context: &Ctx<Message>) {
         let shown = matches!(
-            &self.mod_dialog,
-            Some(ModDialog::Settings(settings)) if settings.variant == DxvkVariant::HdrMod
+            self.mod_dialog(),
+            Some(ModDialog::Settings { settings, .. }) if settings.variant == DxvkVariant::HdrMod
         );
-        if !shown || self.hdr_mod_configs.is_some() || self.hdr_mod_configs_pending {
+        if !shown {
             return;
         }
-        self.hdr_mod_configs_pending = true;
-        context.spawn_background(|| {
-            Message::HdrModConfigsLoaded(dxvk::hdr_mod_configs().map_err(|e| e.to_string()))
+        let Some(generation) = self.hdr_mod_configs.begin() else {
+            return;
+        };
+        context.spawn_background(move || {
+            Message::HdrModConfigsLoaded(
+                generation,
+                dxvk::hdr_mod_configs().map_err(|e| e.to_string()),
+            )
         });
     }
 
@@ -206,17 +253,17 @@ impl GameManager {
         let Some(game) = self.selected_game() else {
             return;
         };
-        if game.arch != Some(Arch::X86)
-            || self.laa.contains_key(&game.id)
-            || self.laa_pending.contains(&game.id)
-        {
+        if game.arch != Some(Arch::X86) || !self.laa.needs_fetch(&game.id) {
             return;
         }
-        let (game, mods) = (game.clone(), self.mods.clone());
-        self.laa_pending.insert(game.id.clone());
+        let game = game.clone();
+        let Some(generation) = self.laa.begin(game.id.clone()) else {
+            return;
+        };
+        let mods = self.mods.clone();
         context.spawn_background(move || {
             let status = gm_core::mods::laa::status(&game, &mods).map_err(|e| e.to_string());
-            Message::LaaLoaded(game.id, status)
+            Message::LaaLoaded(generation, game.id, status)
         });
     }
 
@@ -224,26 +271,28 @@ impl GameManager {
     /// its folder, the Vulkan layer) in the background, once (it is read again after a scan, a mod
     /// job or `mods.json` loading, which clear it).
     pub(crate) fn request_reshade(&mut self, context: &Ctx<Message>) {
-        let Some(game) = self.selected_game() else {
+        let Some(id) = self.selected.as_deref() else {
             return;
         };
-        if self.reshade.contains_key(&game.id) || self.reshade_pending.contains(&game.id) {
+        if !self.reshade.needs_fetch(id) {
             return;
         }
-        let (game, mods) = (game.clone(), self.mods.clone());
-        self.reshade_pending.insert(game.id.clone());
+        let Some(game) = self.selected_game().cloned() else {
+            return;
+        };
+        let Some(generation) = self.reshade.begin(game.id.clone()) else {
+            return;
+        };
+        let mods = self.mods.clone();
         context.spawn_background(move || {
             let status = reshade::status(&game, &mods);
-            Message::ReshadeLoaded(game.id, status)
+            Message::ReshadeLoaded(generation, game.id, status)
         });
     }
 
     /// Any dialog is open: one at a time.
     pub(crate) fn dialog_open(&self) -> bool {
-        self.mod_dialog.is_some()
-            || self.draft.is_some()
-            || self.removing.is_some()
-            || self.artwork.is_open()
+        self.my_pc.trial.is_some() || self.modal.is_some() || self.artwork.is_open()
     }
 
     /// Any work that the mod buttons wait for.
@@ -345,11 +394,11 @@ impl GameManager {
         let Some(line) = self.shown_mod_line() else {
             return;
         };
-        if self.mod_latest.contains_key(&line) || !self.mod_latest_pending.insert(line) {
+        let Some(generation) = self.mod_latest.begin(line) else {
             return;
-        }
+        };
         context.spawn_background(move || {
-            Message::ModLatest(line, updates::latest(line).ok().flatten())
+            Message::ModLatest(generation, line, updates::latest(line).ok().flatten())
         });
     }
 
@@ -410,11 +459,15 @@ impl GameManager {
             // The panel opens in `update` (`open_reshade_view`); a Deploy closes it until done.
             ReshadeView::Shaders | ReshadeView::Addons => {
                 self.reshade_page().unwrap_or_else(|| {
-                    working(if matches!(self.mod_job, Some((_, ModKind::Deploy))) {
-                        "Deploying…"
-                    } else {
-                        "Opening…"
-                    })
+                    working(
+                        if matches!(self.mod_job, Some((_, ModKind::Deploy)))
+                            || self.queued_deploy.is_some()
+                        {
+                            "Deploying…"
+                        } else {
+                            "Opening…"
+                        },
+                    )
                 })
             }
         };
@@ -461,7 +514,7 @@ impl GameManager {
                            in ReShade's overlay."
                         .to_owned(),
                     action: "Uninstall",
-                    then: Box::new(Message::UninstallReshade),
+                    then: Box::new(Message::UninstallReshade(game.id.clone())),
                 })),
             button("Info")
                 .enabled(!self.dialog_open())
@@ -713,7 +766,7 @@ impl GameManager {
                     text: "DXVK's DLLs and its dxvk.conf go, and the game's own files come back."
                         .to_owned(),
                     action: "Uninstall",
-                    then: Box::new(Message::UninstallDxvk),
+                    then: Box::new(Message::UninstallDxvk(game.id.clone())),
                 })),
             button("Info")
                 .enabled(!self.dialog_open())
@@ -787,7 +840,7 @@ impl GameManager {
     }
 
     /// The open mod dialog: an Info, or ReShade's or DXVK's settings.
-    pub(crate) fn mod_dialog_view(&self, window: &WindowInfo) -> Option<El<Message>> {
+    pub(crate) fn mod_dialog_view(&self, window: &WindowInfo, open: &ModDialog) -> El<Message> {
         let close = Message::ModDialogClosed(DialogResult::Cancel);
         let save = Some((
             "Save",
@@ -801,7 +854,7 @@ impl GameManager {
             }
             dialog(window, title, body, None, close.clone())
         };
-        Some(match self.mod_dialog.as_ref()? {
+        match open {
             ModDialog::Confirm(confirm) => removal_dialog(
                 window,
                 &confirm.title,
@@ -837,10 +890,10 @@ impl GameManager {
                     });
                 info("Large Address Aware (LAA)", LAA_INFO, this_game)
             }
-            ModDialog::Settings(settings) => dialog(
+            ModDialog::Settings { game_id, settings } => dialog(
                 window,
                 "DXVK settings",
-                self.dxvk_settings_form(settings),
+                self.dxvk_settings_form(game_id, settings),
                 save,
                 close,
             ),
@@ -854,7 +907,7 @@ impl GameManager {
                 });
                 info("ReShade", reshade::INFO, this_game)
             }
-            ModDialog::ReshadeSettings(variant) => {
+            ModDialog::ReshadeSettings { variant, .. } => {
                 let index = ReshadeVariant::ALL
                     .iter()
                     .position(|known| known == variant);
@@ -878,10 +931,10 @@ impl GameManager {
                         });
                 info("DXVK", dxvk::INFO, this_game)
             }
-        })
+        }
     }
 
-    fn dxvk_settings_form(&self, settings: &DxvkSettings) -> Vec<El<Message>> {
+    fn dxvk_settings_form(&self, game_id: &str, settings: &DxvkSettings) -> Vec<El<Message>> {
         let edited = Message::DxvkSettingsEdited;
         let variant = DxvkVariant::ALL
             .iter()
@@ -894,7 +947,7 @@ impl GameManager {
             edited(DxvkSettingsEdit::Variant(Some(i)))
         })];
         if settings.variant == DxvkVariant::HdrMod {
-            rows.push(self.hdr_mod_config_picker(settings));
+            rows.push(self.hdr_mod_config_picker(game_id, settings));
         }
         // Choices as setting rows, the frame-rate limit as a field.
         rows.push(setting_row(
@@ -922,25 +975,25 @@ impl GameManager {
             "Frame-rate limit",
             text_box(
                 "dxvk:fps",
-                settings.config.max_frame_rate.to_string(),
+                settings.max_frame_rate_text.clone(),
                 "0",
                 "Frame-rate limit",
-                move |value| edited(DxvkSettingsEdit::MaxFrameRate(value.trim().parse().ok())),
+                move |value| edited(DxvkSettingsEdit::MaxFrameRate(value)),
             ),
-            "0 is none.",
+            "0 or empty is none.",
         ));
         rows.push(hint(
             "The version is used by the next Install or Reinstall. The other settings are \
              written to dxvk.conf next to the game's program.",
         ));
-        rows.extend(self.nvidia_section(settings));
+        rows.extend(self.nvidia_section(game_id, settings));
         rows
     }
 
     /// NVIDIA's Present Method and its flags for the game's driver profile, which HDR with DXVK
     /// needs on NVIDIA GPUs; nothing without an NVIDIA driver.
-    fn nvidia_section(&self, settings: &DxvkSettings) -> Option<El<Message>> {
-        let game = self.selected_game()?;
+    fn nvidia_section(&self, game_id: &str, settings: &DxvkSettings) -> Option<El<Message>> {
+        let game = self.games.iter().find(|game| game.id == game_id)?;
         let exe = game
             .program
             .as_deref()
@@ -1040,16 +1093,20 @@ impl GameManager {
     }
 
     /// HDR-mod's own configs for the game's API: "None", then each in the latest HDR-mod build.
-    fn hdr_mod_config_picker(&self, settings: &DxvkSettings) -> El<Message> {
-        let api = self.selected_game().and_then(|game| self.mod_api(game));
-        let names: Vec<String> = match &self.hdr_mod_configs {
+    fn hdr_mod_config_picker(&self, game_id: &str, settings: &DxvkSettings) -> El<Message> {
+        let api = self
+            .games
+            .iter()
+            .find(|game| game.id == game_id)
+            .and_then(|game| self.mod_api(game));
+        let names: Vec<String> = match self.hdr_mod_configs.get() {
             Some(Ok(names)) => dxvk::configs_for(names, api)
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
             _ => Vec::new(),
         };
-        let (first, note) = match (&self.hdr_mod_configs, api) {
+        let (first, note) = match (self.hdr_mod_configs.get(), api) {
             (_, None) => ("None", Blocked::NoApi.to_string()),
             (None, _) => ("Loading the HDR-mod configs…", String::new()),
             (Some(Err(error)), _) => ("None", error.clone()),
@@ -1084,5 +1141,46 @@ impl GameManager {
         .name("HDR-mod config")
         .width(theme::SETTING_CONTROL_WIDTH);
         setting_row("HDR-mod config", &note, Some(picker))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dxvk_max_frame_rate_can_be_cleared_and_clamped() {
+        let mut settings = DxvkSettings::new(
+            DxvkVariant::default(),
+            DxvkConfig {
+                max_frame_rate: 60,
+                ..DxvkConfig::default()
+            },
+            NvidiaChoice::default(),
+        );
+        assert_eq!(settings.max_frame_rate_text, "60");
+
+        settings.edit(DxvkSettingsEdit::MaxFrameRate(String::new()));
+        assert_eq!(settings.config.max_frame_rate, 0);
+        assert_eq!(settings.max_frame_rate_text, "");
+
+        settings.edit(DxvkSettingsEdit::MaxFrameRate("120".to_owned()));
+        assert_eq!(settings.config.max_frame_rate, 120);
+        assert_eq!(settings.max_frame_rate_text, "120");
+
+        // Anything but whole numbers leaves the valid value and its text untouched: the box never
+        // shows a number other than the one saved.
+        for invalid in ["abc", "59.94", "0.5", "1e2", "-5", "+60"] {
+            settings.edit(DxvkSettingsEdit::MaxFrameRate(invalid.to_owned()));
+            assert_eq!(settings.config.max_frame_rate, 120, "{invalid}");
+            assert_eq!(settings.max_frame_rate_text, "120", "{invalid}");
+        }
+
+        // Out-of-range values clamp to 1000, even past `u32`.
+        for large in ["5000", "99999999999999999999"] {
+            settings.edit(DxvkSettingsEdit::MaxFrameRate(large.to_owned()));
+            assert_eq!(settings.config.max_frame_rate, 1000, "{large}");
+            assert_eq!(settings.max_frame_rate_text, "1000", "{large}");
+        }
     }
 }

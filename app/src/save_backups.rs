@@ -11,27 +11,38 @@
 //!   looked up and backed up if it changed since the newest backup, unless the game's switch is
 //!   off. A game without a saves folder on this PC is left alone, quietly.
 
+use crate::async_cache::AsyncMap;
 use crate::mods_view::Confirm;
 use crate::shell::ctx::Ctx;
 use crate::{GameManager, GameTab, Message, Page};
-use gm_core::game_data::{self, Folder};
+use gm_core::Game;
+use gm_core::game_data::Folder;
 use gm_core::save_backups::{self, Backup, Backups};
-use gm_core::{Error, Game};
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Default)]
 pub(crate) struct SaveBackupsState {
-    /// Each game's backups once listed, or why they couldn't be.
-    pub by_game: HashMap<String, Result<Backups, String>>,
-    pending: HashSet<String>,
+    /// Each game's backups once listed, or why they couldn't be, with generation-guarded requests.
+    pub by_game: AsyncMap<String, Result<Backups, String>>,
     /// The game whose Back up now or restore runs.
     pub working: Option<String>,
 }
 
+impl SaveBackupsState {
+    /// Marks `id` as needing a fresh listing, invalidating any cached or in-flight result.
+    pub(crate) fn forget(&mut self, id: &str) {
+        self.by_game.remove(id);
+    }
+
+    /// Prunes cached backup listings for uninstalled games after a full scan.
+    pub(crate) fn retain(&mut self, ids: &std::collections::HashSet<&str>) {
+        self.by_game.retain(|id| ids.contains(id.as_str()));
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum SaveBackupMessage {
-    Listed(String, Result<Backups, String>),
+    Listed(String, u64, Result<Backups, String>),
     BackUpNow(String),
     /// Restore said yes to: the game and the backup.
     Restore(String, PathBuf),
@@ -67,25 +78,27 @@ impl GameManager {
         if self.page != Page::Game || self.tab != GameTab::Overview {
             return;
         }
+        let Some(id) = self.selected.as_deref() else {
+            return;
+        };
+        if !self.save_backups.by_game.needs_fetch(id) {
+            return;
+        }
         let Some(game) = self.selected_game().cloned() else {
             return;
         };
-        let state = &mut self.save_backups;
-        if state.by_game.contains_key(&game.id) || state.pending.contains(&game.id) {
+        let Some(generation) = self.save_backups.by_game.begin(game.id.clone()) else {
             return;
-        }
-        state.pending.insert(game.id.clone());
+        };
         context.spawn_background(move || {
             let listed = save_backups::list(&game).map_err(|e| e.to_string());
-            SaveBackupMessage::Listed(game.id, listed).into()
+            SaveBackupMessage::Listed(game.id, generation, listed).into()
         });
     }
 
     /// The game's backups are read again when next shown.
     pub(crate) fn forget_save_backups(&mut self, id: &str) {
-        if !self.save_backups.pending.contains(id) {
-            self.save_backups.by_game.remove(id);
-        }
+        self.save_backups.forget(id);
     }
 
     pub(crate) fn handle_save_backups(
@@ -94,9 +107,10 @@ impl GameManager {
         context: &Ctx<Message>,
     ) {
         match message {
-            SaveBackupMessage::Listed(id, listed) => {
-                self.save_backups.pending.remove(&id);
-                self.save_backups.by_game.insert(id, listed);
+            SaveBackupMessage::Listed(id, generation, listed) => {
+                if !self.save_backups.by_game.finish(id, generation, listed) {
+                    context.quiet();
+                }
             }
             SaveBackupMessage::BackUpNow(id) => {
                 let Some((game, saves)) = self.backup_target(&id) else {
@@ -189,7 +203,7 @@ impl GameManager {
             return;
         };
         context.spawn_background(move || {
-            let made = after_session(&game).map_err(|e| e.to_string());
+            let made = save_backups::after_session(&game).map_err(|e| e.to_string());
             SaveBackupMessage::AfterSession(game.id, made).into()
         });
     }
@@ -218,21 +232,48 @@ impl GameManager {
     }
 }
 
-/// The backup after a session, off the UI thread: the switch first (so a game with it off isn't
-/// looked up), then the saves folder, then the backup if they changed.
-fn after_session(game: &Game) -> gm_core::Result<Option<Backup>> {
-    if !save_backups::backs_up_after_sessions(game)? {
-        return Ok(None);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_backups() -> Backups {
+        Backups {
+            folder: PathBuf::from("C:\\backups"),
+            folder_exists: false,
+            auto: true,
+            list: Vec::new(),
+        }
     }
-    // No saves folder known on this PC (or the wiki unreachable): nothing to do, quietly.
-    let Ok(folders) = game_data::folders(game) else {
-        return Ok(None);
-    };
-    let Folder::Found(saves) = folders.saves else {
-        return Ok(None);
-    };
-    match save_backups::back_up_after_session(game, &saves) {
-        Err(Error::EmptyFolder(_) | Error::NotFound(_)) => Ok(None),
-        other => other,
+
+    #[test]
+    fn stale_listing_after_forget_is_ignored() {
+        let mut state = SaveBackupsState::default();
+        let first = state.by_game.begin("steam:220".into()).unwrap();
+        assert_eq!(
+            state.by_game.begin("steam:220".into()),
+            None,
+            "already pending"
+        );
+
+        // A backup finishes and invalidates the game while the first listing is still in flight.
+        state.forget("steam:220");
+        let second = state.by_game.begin("steam:220".into()).unwrap();
+        assert_ne!(first, second);
+
+        // The slow first listing arrives after `forget` and must be dropped.
+        assert!(
+            !state
+                .by_game
+                .finish("steam:220".into(), first, Ok(empty_backups()))
+        );
+        assert!(!state.by_game.contains_key("steam:220"));
+
+        // The fresh listing is accepted.
+        assert!(
+            state
+                .by_game
+                .finish("steam:220".into(), second, Ok(empty_backups()))
+        );
+        assert!(state.by_game.contains_key("steam:220"));
     }
 }

@@ -106,6 +106,8 @@ pub enum Axis {
     Column,
     /// Left to right.
     Row,
+    /// Left to right, wrapping onto further lines when a child does not fit.
+    Wrap,
     /// On top of each other, the last child on top (pages and their dialogs, menus).
     Layers,
 }
@@ -303,8 +305,8 @@ pub struct El<M> {
     /// Drawn fading to nothing towards its bottom from this share of its height on, children
     /// and all (`fade_out`).
     pub fade_out: Option<f32>,
-    /// Behind a pointer, as most elements have none and a message is large (312 bytes for the
-    /// app's): every element is that much smaller (`tests::elements_stay_small`).
+    /// Behind a pointer, as most elements have none and `Message` is larger than a pointer:
+    /// every element stays compact (`tests::elements_stay_small`).
     pub on_click: Option<Box<M>>,
     /// A right-click, with the pointer's position in window DIPs.
     pub on_context: Option<OnValue<M, (f32, f32)>>,
@@ -651,6 +653,19 @@ pub fn row<M>(children: impl IntoIterator<Item = El<M>>) -> El<M> {
     el
 }
 
+/// A box laying out its children left to right, wrapping onto further lines when a child would
+/// pass the box's width; children are centered vertically on their line unless they say otherwise.
+pub fn wrap_row<M>(children: impl IntoIterator<Item = El<M>>) -> El<M> {
+    let mut el = El::new(Kind::Box).children(children);
+    el.axis = Axis::Wrap;
+    for child in &mut el.children {
+        if child.valign == Align::Stretch && !matches!(child.height, Size::Fill(_)) {
+            child.valign = Align::Center;
+        }
+    }
+    el
+}
+
 /// Children on top of each other, the last one on top.
 pub fn layers<M>(children: impl IntoIterator<Item = El<M>>) -> El<M> {
     let mut el = El::new(Kind::Box).children(children);
@@ -791,8 +806,8 @@ impl<M> El<M> {
 mod tests {
     use super::*;
 
-    /// An element holds no message inline: the app's is 312 bytes, and a page has hundreds of
-    /// elements (15,600 on a 1,900-game Library before only nearby rows were built).
+    /// An element holds no message inline, as a page has hundreds of elements
+    /// (15,600 on a 1,900-game Library before only nearby rows were built).
     #[test]
     fn elements_stay_small() {
         // 1,008 bytes when it held its click message inline; 400 since (2026-11-19).

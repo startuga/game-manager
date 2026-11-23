@@ -1,13 +1,20 @@
-//! Files written whole: the JSON files (`json_file::save`), the cached covers and icons, and a
-//! cover the user chose. Each is written to a temporary file beside it,
-//! `<name>.<process>-<n>.tmp`, then renamed over the file, so a crash or a reader never sees one
-//! half written. Each write has its own temporary name, so two writers (threads, or two copies of
-//! the app) never write into the same one, and it is removed when the write or the rename fails.
+//! Files written whole: the JSON files (`json_file::save`, `json_file::save_cache`), the cached
+//! covers and icons, and a cover the user chose. Each is written to a fresh temporary file beside
+//! it, `<name>.<process>-<n>.tmp` (retrying on `AlreadyExists` across PID reuse), then renamed
+//! over the file with retries on transient sharing violations (`read_with_retry` does the same for
+//! readers), so a crash or a reader never sees one half written. Each write has its own temporary
+//! name, so two writers (threads, or two copies of the app) never write into the same one, and
+//! only the temp file created by this call is removed when the write or rename fails.
+//!
+//! The user's own files (`write_synced`) are flushed to the disk before the rename, so a power cut
+//! just after it can't leave one empty. Caches (`write`) aren't: each flush waits for the disk, a
+//! first start writes one icon and cover per game, and a lost cache file is only read again.
 //!
 //! A cache's prune leaves temporary files younger than ten minutes (`is_stale_temp`), as they may
 //! be a write still in progress, and removes older ones.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
@@ -16,21 +23,101 @@ use std::time::{Duration, SystemTime};
 const TEMP_AGE: Duration = Duration::from_secs(10 * 60);
 
 /// Writes `bytes` as `file` through a temporary file of its own beside it (see the module's doc),
-/// which is removed when the write or the rename fails. The folder must exist.
+/// removed when the write or the rename fails. The folder must exist. For caches: nothing is
+/// flushed to the disk first.
 pub(crate) fn write(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_with(file, bytes, false)
+}
+
+/// Like `write`, with the temporary file flushed to the disk before the rename: for the user's
+/// own files (`json_file::save`, a picture they chose).
+pub(crate) fn write_synced(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_with(file, bytes, true)
+}
+
+const ERROR_ACCESS_DENIED: i32 = 5;
+const ERROR_SHARING_VIOLATION: i32 = 32;
+
+fn is_transient_sharing_error(error: &std::io::Error) -> bool {
+    error.kind() == ErrorKind::PermissionDenied
+        || matches!(
+            error.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+        )
+}
+
+/// Reads `file`, retrying briefly on Windows `ERROR_ACCESS_DENIED` / `ERROR_SHARING_VIOLATION`
+/// when an AV scanner, sync client, or concurrent atomic rename briefly holds the handle.
+pub(crate) fn read_with_retry(file: &Path) -> std::io::Result<Vec<u8>> {
+    let mut delay = Duration::from_millis(10);
+    for attempt in 0..5 {
+        match fs::read(file) {
+            Ok(bytes) => return Ok(bytes),
+            Err(error) if attempt < 4 && is_transient_sharing_error(&error) => {
+                std::thread::sleep(delay);
+                delay = delay.saturating_mul(2);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("loop returns on final attempt")
+}
+
+fn write_with(file: &Path, bytes: &[u8], synced: bool) -> std::io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let mut name = file.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(
-        ".{}-{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let temp = file.with_file_name(name);
-    let written = fs::write(&temp, bytes).and_then(|()| fs::rename(&temp, file));
+    let base_name = file.file_name().unwrap_or_default();
+    let (temp, mut out) = {
+        let mut attempts = 0usize;
+        loop {
+            let mut name = base_name.to_os_string();
+            name.push(format!(
+                ".{}-{}.tmp",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let candidate = file.with_file_name(name);
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(handle) => break (candidate, handle),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists && attempts < 16 => {
+                    attempts += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    };
+    let written = (|| -> std::io::Result<()> {
+        out.write_all(bytes)?;
+        if synced {
+            out.sync_all()?;
+        }
+        drop(out);
+        rename_with_retry(&temp, file)
+    })();
     if written.is_err() {
         let _ = fs::remove_file(&temp);
     }
     written
+}
+
+/// Renames `from` over `to`, retrying briefly when Windows AV/sync tools or a concurrent reader
+/// momentarily hold the destination handle (`ERROR_ACCESS_DENIED` / `ERROR_SHARING_VIOLATION`).
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut delay = Duration::from_millis(10);
+    for attempt in 0..5 {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt < 4 && !to.is_dir() && is_transient_sharing_error(&error) => {
+                std::thread::sleep(delay);
+                delay = delay.saturating_mul(2);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("loop returns on final attempt")
 }
 
 /// Whether `path` is a temporary file left by an earlier write: a `.tmp` file last written more
@@ -114,6 +201,41 @@ mod tests {
         assert!(is_stale_temp(&old));
         assert!(!is_stale_temp(&old_other), "not a temporary file");
         assert!(!is_stale_temp(&dir.join("missing.tmp")));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rename_and_read_retry_recover_from_transient_sharing_lock() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = temp_dir("sharing-retry");
+        let file = dir.join("state.json");
+        fs::write(&file, b"v1").unwrap();
+
+        // Hold an exclusive handle briefly (~25 ms), then release it while `write` / `read_with_retry`
+        // retries cleanly.
+        let lock_path = file.clone();
+        let holder = std::thread::spawn(move || {
+            let guard = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&lock_path)
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(25));
+            drop(guard);
+        });
+        std::thread::sleep(Duration::from_millis(5));
+        write(&file, b"v2").unwrap();
+        holder.join().unwrap();
+        assert_eq!(read_with_retry(&file).unwrap(), b"v2");
+
+        // An existing `<name>.<pid>-<n>.tmp` leftover must not fail or be deleted by `write`.
+        let orphan = dir.join(format!("state.json.{}-0.tmp", std::process::id()));
+        fs::write(&orphan, b"leftover").unwrap();
+        write(&file, b"v3").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"v3");
+        assert!(orphan.exists(), "must not delete pre-existing tmp file");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

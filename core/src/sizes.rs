@@ -95,7 +95,7 @@ fn remember_in(file: &Path, id: &str, bytes: u64, now: u64) {
             measured: now,
         },
     );
-    let _ = json_file::save(file, &kept);
+    let _ = json_file::save_cache(file, &kept);
 }
 
 /// The lengths of the files under `folder`, links not followed; `None` when it can't be read.

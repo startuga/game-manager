@@ -15,7 +15,7 @@
 use crate::picture::{self, Format};
 use crate::text::fnv1a;
 use crate::{json_file, whole_file};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -79,7 +79,25 @@ impl PictureCache {
     pub(crate) fn find(&self, identity: &str) -> Option<PathBuf> {
         self.files(identity)
             .into_iter()
-            .find(|file| read_picture(file).is_some())
+            .find(|file| has_picture_header(file))
+    }
+
+    /// Scans the cache folder once so batch callers (`covers::load_local`) avoid probing absent
+    /// extensions or miss markers on disk for every game.
+    pub(crate) fn index(&self) -> DirIndex {
+        DirIndex::scan(&self.dir)
+    }
+
+    /// Like `find`, using a pre-scanned `DirIndex`.
+    pub(crate) fn find_in(&self, index: &DirIndex, identity: &str) -> Option<PathBuf> {
+        let stem = format!("{:016x}", fnv1a(identity.as_bytes()));
+        index.find(&stem)
+    }
+
+    /// Like `missed`, avoiding a `stat` syscall when the folder index shows no `.none` marker.
+    pub(crate) fn missed_in(&self, index: &DirIndex, identity: &str) -> bool {
+        let stem = format!("{:016x}", fnv1a(identity.as_bytes()));
+        index.has_miss(&stem) && self.missed(identity)
     }
 
     /// Kept byte for byte under its format's extension: the file, or `None` when it is no
@@ -147,6 +165,61 @@ impl PictureCache {
     }
 }
 
+/// Snapshot of picture files and `.none` miss markers in a single folder, keyed by lowercase stem.
+pub(crate) struct DirIndex {
+    by_stem: HashMap<String, Vec<(usize, PathBuf)>>,
+    misses: HashSet<String>,
+}
+
+impl DirIndex {
+    pub(crate) fn scan(dir: &Path) -> Self {
+        let mut by_stem: HashMap<String, Vec<(usize, PathBuf)>> = HashMap::new();
+        let mut misses = HashSet::new();
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Self { by_stem, misses };
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+                continue;
+            };
+            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            if ext.eq_ignore_ascii_case("none") {
+                misses.insert(stem.to_lowercase());
+                continue;
+            }
+            if let Some(rank) = EXTENSIONS
+                .iter()
+                .position(|known| ext.eq_ignore_ascii_case(known))
+            {
+                by_stem
+                    .entry(stem.to_lowercase())
+                    .or_default()
+                    .push((rank, path));
+            }
+        }
+        for candidates in by_stem.values_mut() {
+            candidates.sort_by_key(|(rank, _)| *rank);
+        }
+        Self { by_stem, misses }
+    }
+
+    /// Returns the first indexed picture file for `stem` whose header matches its extension.
+    pub(crate) fn find(&self, stem: &str) -> Option<PathBuf> {
+        let candidates = self.by_stem.get(&stem.to_lowercase())?;
+        candidates
+            .iter()
+            .find(|(_, path)| has_picture_header(path))
+            .map(|(_, path)| path.clone())
+    }
+
+    pub(crate) fn has_miss(&self, stem: &str) -> bool {
+        self.misses.contains(&stem.to_lowercase())
+    }
+}
+
 /// A file's bytes; `None` when it can't be read or is empty.
 pub(crate) fn read_file(file: &Path) -> Option<Vec<u8>> {
     fs::read(file).ok().filter(|bytes| !bytes.is_empty())
@@ -163,11 +236,33 @@ pub(crate) fn describe_file(file: &Path) -> String {
     }
 }
 
-/// A file that holds a picture of the format its extension says.
-pub(crate) fn read_picture(file: &Path) -> Option<Vec<u8>> {
-    let bytes = read_file(file)?;
-    let extension = file.extension()?.to_str()?;
-    (picture::format(&bytes).map(Format::extension) == Some(extension)).then_some(bytes)
+/// Reads up to the first 32 bytes of `file` and returns its detected picture format without
+/// loading the rest of the file into memory.
+pub(crate) fn header_format(file: &Path) -> Option<Format> {
+    use std::io::Read;
+    let mut handle = fs::File::open(file).ok()?;
+    let mut header = [0u8; 32];
+    let mut read = 0usize;
+    while read < header.len() {
+        match handle.read(&mut header[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    (read > 0)
+        .then(|| picture::format(&header[..read]))
+        .flatten()
+}
+
+/// Whether `file` holds a picture header matching its file extension (reading at most 32 bytes,
+/// case-insensitively on Windows).
+pub(crate) fn has_picture_header(file: &Path) -> bool {
+    let Some(extension) = file.extension().and_then(|ext| ext.to_str()) else {
+        return false;
+    };
+    header_format(file).is_some_and(|fmt| extension.eq_ignore_ascii_case(fmt.extension()))
 }
 
 #[cfg(test)]
@@ -292,6 +387,35 @@ pub(crate) mod tests {
         assert!(!cache.miss_file(portal).exists());
         assert!(!stale.exists() && !old_webp.exists() && !leftover.exists());
         assert!(in_progress.exists() && unrelated.exists());
+        fs::remove_dir_all(&cache.dir).unwrap();
+    }
+
+    #[test]
+    fn dir_index_matches_find_and_missed_without_probing_absent_extensions() {
+        let cache = PictureCache::at(temp_dir("dir-index")).unwrap();
+        let (ok_id, bad_id, miss_id, absent_id) = (
+            "net|steam:1|2",
+            "net|steam:2|2",
+            "net|steam:3|2",
+            "net|steam:4|2",
+        );
+        let saved = cache.write(ok_id, &bmp(4, 4)).unwrap();
+        // Uppercase on-disk extension (e.g. user-placed `.PNG`) must still match via DirIndex.
+        let upper_id = "net|steam:5|2";
+        let upper_path = cache.stem(upper_id).with_extension("PNG");
+        fs::write(&upper_path, png(2, 2)).unwrap();
+        // Mismatched header under a valid extension must be rejected by DirIndex too.
+        fs::write(cache.stem(bad_id).with_extension("jpg"), png(2, 2)).unwrap();
+        cache.mark_miss(miss_id);
+
+        let index = cache.index();
+        assert_eq!(cache.find_in(&index, ok_id), Some(saved));
+        assert_eq!(cache.find_in(&index, upper_id), Some(upper_path));
+        assert_eq!(cache.find_in(&index, bad_id), None);
+        assert_eq!(cache.find_in(&index, absent_id), None);
+        assert!(cache.missed_in(&index, miss_id));
+        assert!(!cache.missed_in(&index, ok_id));
+        assert!(!cache.missed_in(&index, absent_id));
         fs::remove_dir_all(&cache.dir).unwrap();
     }
 }

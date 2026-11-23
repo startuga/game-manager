@@ -16,13 +16,14 @@
 //! how files get deleted elsewhere.
 //!
 //! **Where the work may go** (`check_paths`, run as administrator before any of it): every path
-//! whole, on a local drive (`C:\…`: no `..`, no `\\?\`, no network path), outside `%SystemRoot%`
-//! (compared as Windows reads the path, `GetFullPathNameW`), and through no junction or symbolic
-//! link that a standard user made. One owned by Administrators, SYSTEM or TrustedInstaller is
-//! followed (a game an administrator moved to another drive). Refused work ends with an exit code
-//! that says why, before anything ran: `ERROR_BAD_PATHNAME` for a path's form or place,
-//! `ERROR_REPARSE_POINT_ENCOUNTERED` for a junction, `ERROR_DATA_CHECKSUM_ERROR` for a work file
-//! that changed.
+//! whole, on a local drive (`C:\…`: no `..`, no `\\?\`, no network path, no NTFS `:` streams),
+//! outside the Windows directory (`GetWindowsDirectoryW` + `GetLongPathNameW`, compared as Windows
+//! reads the path via `GetFullPathNameW`, failing closed if unreadable), and through no junction
+//! or symbolic link that a standard user made. One owned by Administrators, SYSTEM or
+//! TrustedInstaller is followed (a game an administrator moved to another drive). Refused work ends
+//! with an exit code that says why, before anything ran: `ERROR_BAD_PATHNAME` for a path's form or
+//! place, `ERROR_REPARSE_POINT_ENCOUNTERED` for a junction, `ERROR_DATA_CHECKSUM_ERROR` for a work
+//! file that changed.
 
 use crate::crypto::{hex, random, sha256};
 use crate::text::{percent_decode, percent_encode};
@@ -35,10 +36,11 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use windows::Win32::{
     CloseHandle, E_FAIL, E_INVALIDARG, ERROR_BAD_PATHNAME, ERROR_CANCELLED,
     ERROR_DATA_CHECKSUM_ERROR, ERROR_REPARSE_POINT_ENCOUNTERED, FILE_FLAG_OPEN_REPARSE_POINT,
-    GetExitCodeProcess, HANDLE, INFINITE, SECURITY_IDENTIFICATION, SEE_MASK_NOASYNC,
-    SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SW_HIDE, ShellExecuteExW, WaitForSingleObject,
+    GetExitCodeProcess, GetLongPathNameW, GetWindowsDirectoryW, HANDLE, INFINITE,
+    INVALID_HANDLE_VALUE, SECURITY_IDENTIFICATION, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
+    SHELLEXECUTEINFOW, SW_HIDE, ShellExecuteExW, WaitForSingleObject,
 };
-use windows::core::{HSTRING, PCWSTR, WIN32_ERROR, w};
+use windows::core::{HSTRING, PCWSTR, PWSTR, WIN32_ERROR, w};
 
 /// The argument that makes `app.exe` run file operations instead of its window.
 pub const FILE_OPS_ARG: &str = "--file-ops";
@@ -191,40 +193,116 @@ fn io_code(error: &io::Error) -> u32 {
     })
 }
 
+/// Windows' real directory (`C:\Windows`), queried from the OS rather than trusting `%SystemRoot%`.
+fn windows_dir() -> Option<PathBuf> {
+    let mut buf = [0u16; 260];
+    // SAFETY: `buf` is writable for `buf.len()` UTF-16 units.
+    let len =
+        unsafe { GetWindowsDirectoryW(Some(PWSTR(buf.as_mut_ptr())), buf.len() as u32) } as usize;
+    let raw = if len > 0 && len < buf.len() {
+        PathBuf::from(String::from_utf16_lossy(&buf[..len]))
+    } else if len >= buf.len() {
+        let mut big = vec![0u16; len + 1];
+        // SAFETY: `big` holds `len + 1` UTF-16 units as requested by Windows.
+        let written =
+            unsafe { GetWindowsDirectoryW(Some(PWSTR(big.as_mut_ptr())), big.len() as u32) }
+                as usize;
+        if written > 0 && written < big.len() {
+            PathBuf::from(String::from_utf16_lossy(&big[..written]))
+        } else {
+            PathBuf::from(std::env::var_os("SystemRoot")?)
+        }
+    } else {
+        PathBuf::from(std::env::var_os("SystemRoot")?)
+    };
+    let abs = std::path::absolute(raw).ok()?;
+    Some(long_path_name(&abs).unwrap_or(abs))
+}
+
+/// Expands 8.3 short names in an existing path without dereferencing junctions.
+fn long_path_name(path: &Path) -> Option<PathBuf> {
+    let wide = HSTRING::from(path.as_os_str());
+    let mut buf = [0u16; 512];
+    // SAFETY: `wide` is null-terminated; `buf` is writable for `buf.len()` UTF-16 units.
+    let len = unsafe { GetLongPathNameW(&wide, Some(PWSTR(buf.as_mut_ptr())), buf.len() as u32) }
+        as usize;
+    if len == 0 {
+        return None;
+    }
+    if len < buf.len() {
+        return Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+    }
+    let mut big = vec![0u16; len + 1];
+    // SAFETY: `wide` is null-terminated; `big` has the size Windows requested.
+    let written =
+        unsafe { GetLongPathNameW(&wide, Some(PWSTR(big.as_mut_ptr())), big.len() as u32) }
+            as usize;
+    (written > 0 && written < big.len())
+        .then(|| PathBuf::from(String::from_utf16_lossy(&big[..written])))
+}
+
+/// Expands 8.3 short names (e.g. `WINDOW~1`) on `path`'s longest existing ancestor prefix.
+fn expand_short_names(path: &Path) -> PathBuf {
+    let mut current = path;
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    while !current.exists() {
+        let Some(name) = current.file_name() else {
+            break;
+        };
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        tail.push(name);
+        current = parent;
+    }
+    let mut out = long_path_name(current).unwrap_or_else(|| current.to_path_buf());
+    for name in tail.into_iter().rev() {
+        out.push(name);
+    }
+    out
+}
+
 /// Refuses, as administrator, paths that work may not reach (see the module's doc). The error
 /// is an I/O error of the path whose Windows error says why, so it becomes the exit code.
 pub(crate) fn check_paths<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Result<()> {
     let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
-    let system = std::env::var_os("SystemRoot")
-        .and_then(|root| std::path::absolute(root).ok())
-        .map(|root| lower(&root));
+    let system = windows_dir()
+        .map(|root| lower(&root))
+        .ok_or_else(|| Error::io("Windows")(io::Error::from_raw_os_error(ERROR_BAD_PATHNAME)))?;
     // Folders already looked at, and so every folder above them.
     let mut seen = HashSet::new();
     for path in paths {
         let refused = |code: i32| Err(Error::io(path)(io::Error::from_raw_os_error(code)));
         let mut components = path.components();
+        // Reject colons inside normal components too, so NTFS stream syntax such as
+        // `C:\Windows::$INDEX_ALLOCATION\System32\...` or `C:\Windows:ads` cannot bypass checks.
         let local = matches!(
             components.next(),
             Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_))
         ) && components.next() == Some(Component::RootDir)
-            && components.all(|component| matches!(component, Component::Normal(_)));
+            && components.all(|component| {
+                matches!(component, Component::Normal(part) if !part.as_encoded_bytes().contains(&b':'))
+            });
         if !local {
             return refused(ERROR_BAD_PATHNAME);
         }
-        // As Windows reads it: GetFullPathNameW drops a trailing dot or space, as opening does.
+        // As Windows reads it: GetFullPathNameW drops a trailing dot or space, as opening does,
+        // and GetLongPathNameW expands 8.3 short aliases (e.g. `WINDOW~1`) so they cannot bypass
+        // the Windows directory block.
         let full = std::path::absolute(path).map_err(Error::io(path))?;
-        if system
-            .as_ref()
-            .is_some_and(|system| lower(&full).starts_with(system))
-        {
+        let expanded = expand_short_names(&full);
+        if lower(&full).starts_with(&system) || lower(&expanded).starts_with(&system) {
             return refused(ERROR_BAD_PATHNAME);
         }
         for folder in full.ancestors() {
             if !seen.insert(folder.to_path_buf()) {
                 break;
             }
-            let linked =
-                fs::symlink_metadata(folder).is_ok_and(|item| item.file_type().is_symlink());
+            let linked = match fs::symlink_metadata(folder) {
+                Ok(item) => item.file_type().is_symlink(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(error) => return Err(Error::io(folder)(error)),
+            };
             if linked && !security::owner_is_admin(folder).unwrap_or(false) {
                 return refused(ERROR_REPARSE_POINT_ENCOUNTERED);
             }
@@ -239,7 +317,7 @@ pub(crate) struct OwnedHandle(pub(crate) HANDLE);
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
-        if !self.0.is_null() {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
             // SAFETY: the handle came from the call that opened it, only this value owns it, and
             // it is closed once.
             let _ = unsafe { CloseHandle(self.0) };
@@ -346,6 +424,12 @@ mod tests {
             PathBuf::from(r"\\localhost\C$\Games"),
             system.join(r"System32\dxgi.dll"),
             PathBuf::from(format!(r"{}.\System32\dxgi.dll", system.display())),
+            PathBuf::from(format!(
+                r"{}::$INDEX_ALLOCATION\System32\dxgi.dll",
+                system.display()
+            )),
+            PathBuf::from(format!(r"{}:ads", system.display())),
+            dir.join("file.dll:stream"),
             PathBuf::from(system.to_string_lossy().to_uppercase()),
         ] {
             assert_eq!(
@@ -364,6 +448,17 @@ mod tests {
         assert_eq!(refusal(&link), expected);
         assert_eq!(refusal(&link.join(r"Game\ReShade.ini")), expected);
         assert_eq!(refusal(&target.join(r"Game\ReShade.ini")), None);
+        // `windows_dir()` matches the OS directory and 8.3 short paths (when enabled on the
+        // volume) are expanded before the Windows-directory check.
+        assert!(windows_dir().is_some());
+        if let Some(root) = windows_dir()
+            && let Some(parent) = root.parent()
+        {
+            let short_win = parent.join(r"WINDOW~1\System32\dxgi.dll");
+            if parent.join("WINDOW~1").exists() {
+                assert_eq!(refusal(&short_win), Some(ERROR_BAD_PATHNAME));
+            }
+        }
         fs::remove_dir(&link).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }

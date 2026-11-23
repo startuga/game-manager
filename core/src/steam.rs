@@ -27,6 +27,13 @@ const APPINFO_V29: u32 = 0x0756_4429;
 /// the text form, change number and SHA-1 of the binary form.
 const APPINFO_ENTRY_HEADER: usize = 60;
 
+/// Whether `game_id` is a Steam game id (`steam:<app_id>`).
+pub fn is_steam_id(game_id: &str) -> bool {
+    game_id
+        .strip_prefix("steam:")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Locates the Steam install directory from the registry.
 pub fn install_dir() -> Option<PathBuf> {
     let from_user = windows_registry::CURRENT_USER
@@ -131,14 +138,11 @@ fn parse_app_info(data: &[u8], wanted: &HashSet<u32>) -> Option<HashMap<u32, vdf
     Some(apps)
 }
 
-/// Version 29's key table: a count, then that many null-terminated strings.
-fn string_table(data: &[u8]) -> Option<Vec<String>> {
+/// Version 29's key table: a count, then that many null-terminated strings, borrowed directly from
+/// the `appinfo.vdf` buffer so unused keys incur zero heap allocations.
+fn string_table(data: &[u8]) -> Option<Vec<&[u8]>> {
     let count = u32::from_le_bytes(data.get(..4)?.try_into().ok()?) as usize;
-    let table: Vec<String> = data[4..]
-        .split(|&b| b == 0)
-        .take(count)
-        .map(|key| String::from_utf8_lossy(key).into_owned())
-        .collect();
+    let table: Vec<&[u8]> = data[4..].split(|&b| b == 0).take(count).collect();
     (table.len() == count).then_some(table)
 }
 

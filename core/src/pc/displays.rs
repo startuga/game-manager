@@ -417,6 +417,9 @@ pub fn keep_mode(display: &Display, mode: DisplayMode) -> Result<()> {
 
 /// `ChangeDisplaySettingsExW` with `mode` and `flags`, once `CDS_TEST` says the display takes it.
 fn change_mode(display: &Display, mode: DisplayMode, flags: u32) -> Result<()> {
+    if display.gdi_name.is_empty() {
+        return Err(Error::DisplayNotConnected(display.name.clone()));
+    }
     let name = HSTRING::from(display.gdi_name.as_str());
     let mut devmode = devmode();
     // SAFETY: a null-terminated device name and a DEVMODEW with its size set.
@@ -555,14 +558,22 @@ pub fn set_brightness(display: &Display, percent: u32) -> Result<()> {
 
 /// `current` within the monitor's range, in percent.
 pub(crate) fn percent_of(current: u32, minimum: u32, maximum: u32) -> u32 {
-    let range = maximum - minimum;
-    let current = current.clamp(minimum, maximum) - minimum;
-    (current * 100 + range / 2) / range
+    if maximum <= minimum {
+        return 0;
+    }
+    let range = u64::from(maximum - minimum);
+    let current = u64::from(current.clamp(minimum, maximum) - minimum);
+    ((current * 100 + range / 2) / range) as u32
 }
 
 /// A percentage as a level in the monitor's range.
 pub(crate) fn level(percent: u32, minimum: u32, maximum: u32) -> u32 {
-    minimum + ((maximum - minimum) * percent.min(100) + 50) / 100
+    if maximum <= minimum {
+        return minimum;
+    }
+    let range = u64::from(maximum - minimum);
+    let offset = (range * u64::from(percent.min(100)) + 50) / 100;
+    minimum.saturating_add(offset as u32).min(maximum)
 }
 
 /// The display's monitor handle: the one at its top-left corner, if it carries its GDI name.
@@ -849,5 +860,10 @@ mod tests {
         assert_eq!(level(100, 10, 60), 60);
         assert_eq!(level(150, 0, 100), 100);
         assert_eq!(level(0, 10, 60), 10);
+        // Wide VCP ranges (> u32::MAX / 100) must not overflow.
+        assert_eq!(percent_of(500_000_000, 0, 1_000_000_000), 50);
+        assert_eq!(level(50, 0, 1_000_000_000), 500_000_000);
+        assert_eq!(percent_of(u32::MAX, 0, u32::MAX), 100);
+        assert_eq!(level(100, 0, u32::MAX), u32::MAX);
     }
 }

@@ -266,22 +266,42 @@ const SCANNERS: [(Store, Scanner); 6] = [
     (Store::Xbox, xbox::scan),
 ];
 
-/// Scans all supported stores, adds the custom games and returns them all sorted by name.
+/// Scans all supported stores in parallel, adds the custom games and returns them all sorted by
+/// name. Priority order (`SCANNERS`) is preserved when deduplicating shared install folders.
 pub fn scan_all() -> ScanReport {
     let mut report = ScanReport::default();
     let mut failed = |part, error| report.errors.push(ScanError { part, error });
-    for (store, scan) in SCANNERS {
-        match scan() {
+    let (scanned, defaults, settings, custom) = std::thread::scope(|scope| {
+        let store_handles: Vec<_> = SCANNERS
+            .iter()
+            .map(|&(store, scan)| scope.spawn(move || (store, scan())))
+            .collect();
+        // Load the three small JSON files on the calling thread while the 6 store scanners run.
+        let defaults = config::load_defaults();
+        let settings = config::load_settings();
+        let custom = custom::scan();
+        let scanned: Vec<(Store, Result<Vec<Game>>)> = store_handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+            })
+            .collect();
+        (scanned, defaults, settings, custom)
+    });
+    for (store, result) in scanned {
+        match result {
             Ok(games) => report.games.extend(games),
             Err(error) => failed(ScanPart::Store(store), error),
         }
     }
     // A configuration file that cannot be read is reported and skipped; it never hides games.
-    let defaults = config::load_defaults().unwrap_or_else(|error| {
+    let defaults = defaults.unwrap_or_else(|error| {
         failed(ScanPart::GameConfiguration, error);
         config::GameDefaults::default()
     });
-    let settings = config::load_settings().unwrap_or_else(|error| {
+    let settings = settings.unwrap_or_else(|error| {
         failed(ScanPart::GameSettings, error);
         config::GameSettings::default()
     });
@@ -291,7 +311,7 @@ pub fn scan_all() -> ScanReport {
     report.games.iter_mut().for_each(default_program);
     dedupe_install_dirs(&mut report.games);
     // After deduplication: a game added by hand stays even when a store reports its folder too.
-    match custom::scan() {
+    match custom {
         Ok(mut games) => {
             config::apply(&mut games, &defaults, &settings);
             report.games.extend(games);
@@ -461,10 +481,47 @@ pub(crate) fn store_client_programs() -> impl Iterator<Item = &'static str> {
 }
 
 pub(crate) fn folder_key(dir: &Path) -> String {
-    dir.to_string_lossy()
+    let text = dir.to_string_lossy();
+    let stripped = if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{share}")
+    } else if let Some(local) = text.strip_prefix(r"\\?\") {
+        local.to_owned()
+    } else {
+        text.into_owned()
+    };
+    stripped
         .trim_end_matches(['\\', '/'])
         .replace('/', "\\")
         .to_lowercase()
+}
+
+/// Resolves the longest existing prefix of `path` to its canonical on-disk path (expanding 8.3
+/// short names, junctions, and `\\?\` prefixes), re-joining any non-existent trailing components.
+pub(crate) fn resolve_existing_prefix(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut current = abs.as_path();
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    while !current.exists() {
+        let Some(name) = current.file_name() else {
+            break;
+        };
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        tail.push(name);
+        current = parent;
+    }
+    let mut resolved = on_disk_case(current);
+    for name in tail.into_iter().rev() {
+        resolved.push(name);
+    }
+    resolved
+}
+
+/// Canonical, Unicode case-folded key for `path`, matching across `\\?\`, 8.3 short names, and
+/// junctions even when the final file does not exist yet.
+pub(crate) fn canonical_key(path: &Path) -> String {
+    folder_key(&resolve_existing_prefix(path))
 }
 
 #[cfg(test)]

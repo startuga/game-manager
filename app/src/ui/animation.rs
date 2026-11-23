@@ -3,14 +3,14 @@
 //!
 //! - **From its file**: an animation keeps only its file open (`Frames::open`), not its bytes,
 //!   so the covers near the screen hold no more than their first frames until they play.
-//! - **One thread an animation**, started the first time it plays: it decodes the next frame
-//!   while the current one shows, made no larger than it is drawn (`image::decode_frame`), then
-//!   waits until that one is taken. Dropping the `Animation` (its tile far from the screen,
-//!   another game's page) ends the thread.
+//! - **Bounded worker pool**: a shared pool of 2–4 worker threads (`Pool`) decodes the next frame
+//!   of each playing animation on demand while the current frame shows (`image::decode_frame`), so
+//!   even `AnimatedCovers::Always` never spawns an unbounded number of OS threads. Dropping an
+//!   `Animation` discards any queued weak reference automatically.
 //! - **The renderer** asks for the frame to draw (`Animation::frame`) and hears when the next one
 //!   is due. Frames never go through the app's `update`, so playing rebuilds no view; the shell
-//!   draws again when the next frame is due (`render::Drawn::next_frame`). A frame the thread
-//!   hasn't finished is looked for again a moment later (`LATE`), the current one still showing.
+//!   draws again when the next frame is due (`render::Drawn::next_frame`). A frame the pool hasn't
+//!   finished is looked for again a moment later (`LATE`), the current one still showing.
 //! - **Stopping** (the pointer leaves a tile that plays on hover, the window goes behind another)
 //!   shows the still picture again, and the next play starts from the first frame.
 //! - **One clock for all**: each animation keeps its own frames' times, but says its next frame is
@@ -19,30 +19,73 @@
 //! - **How many play** is the views' choice (`el::Play`); with `Play::Limited` (Settings ▸
 //!   Appearance ▸ Animated covers ▸ Automatic) at most `automatic_limit` in a frame.
 
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant};
-
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use gm_core::picture::Frames;
 
 use super::image::{self, Picture};
 
-/// How soon to look again for a frame the thread hasn't finished.
+/// How soon to look again for a frame the pool hasn't finished.
 const LATE: Duration = Duration::from_millis(8);
 /// The shared clock's tick: 60 a second.
 const TICK: Duration = Duration::from_nanos(16_666_667);
 /// The most `Play::Limited` animations a frame plays.
 const LIMITED_MOST: usize = 6;
+/// Bounds on the shared animation decode worker pool.
+const POOL_MIN: usize = 2;
+const POOL_MAX: usize = 4;
 
 /// How many `Play::Limited` animations play at once: half the processor's threads, from 1 to
-/// `LIMITED_MOST`, as each one keeps a thread decoding.
+/// `LIMITED_MOST`.
 pub fn automatic_limit() -> usize {
     std::thread::available_parallelism()
         .map_or(1, |threads| threads.get() / 2)
         .clamp(1, LIMITED_MOST)
+}
+
+/// How many shared worker threads decode animation frames across the whole window.
+fn pool_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(POOL_MIN, |threads| threads.get() / 4)
+        .clamp(POOL_MIN, POOL_MAX)
+}
+
+/// Shared bounded worker pool serving every active `Animation`.
+struct Pool {
+    queue: Mutex<VecDeque<Weak<Shared>>>,
+    wake: Condvar,
+}
+
+impl Pool {
+    fn start_workers() -> &'static Arc<Pool> {
+        static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let pool = Arc::new(Pool {
+                queue: Mutex::new(VecDeque::new()),
+                wake: Condvar::new(),
+            });
+            for index in 0..pool_threads() {
+                let worker_pool = Arc::clone(&pool);
+                let _ = std::thread::Builder::new()
+                    .name(format!("animation-{index}"))
+                    .spawn(move || worker_loop(&worker_pool));
+            }
+            pool
+        })
+    }
+
+    fn enqueue(job: Weak<Shared>) {
+        let pool = Self::start_workers();
+        if let Ok(mut queue) = pool.queue.lock() {
+            queue.push_back(job);
+            pool.wake.notify_one();
+        }
+    }
 }
 
 /// The first tick of the shared clock at or after `at`.
@@ -61,17 +104,15 @@ fn on_tick(at: Instant) -> Instant {
 pub struct Animation {
     shared: Arc<Shared>,
     clock: Mutex<Clock>,
-    /// The frames, read from the file, until the first play hands them to the thread.
-    frames: Mutex<Option<Frames<BufReader<File>>>>,
-    /// The size its frames are made to cover, in pixels.
-    size: (u32, u32),
 }
 
-/// What the renderer and the thread share.
-#[derive(Default)]
+/// What the renderer and the shared worker pool share for one animation.
 struct Shared {
     slot: Mutex<Slot>,
-    wake: Condvar,
+    /// The file decoder, accessed by at most one pool worker at a time (`Slot::queued`).
+    frames: Mutex<Frames<BufReader<File>>>,
+    /// The size its frames are made to cover, in pixels.
+    size: (u32, u32),
 }
 
 #[derive(Default)]
@@ -86,6 +127,8 @@ struct Slot {
     done: bool,
     /// The `Animation` is gone.
     stop: bool,
+    /// This animation is currently queued or being decoded by a pool worker.
+    queued: bool,
 }
 
 /// The renderer's side: what shows, until when.
@@ -103,10 +146,12 @@ impl Animation {
     pub fn open(file: &Path, size: (u32, u32)) -> Option<Arc<Self>> {
         let frames = Frames::open(file)?;
         Some(Arc::new(Self {
-            shared: Arc::default(),
+            shared: Arc::new(Shared {
+                slot: Mutex::default(),
+                frames: Mutex::new(frames),
+                size,
+            }),
             clock: Mutex::default(),
-            frames: Mutex::new(Some(frames)),
-            size,
         }))
     }
 
@@ -123,15 +168,13 @@ impl Animation {
                 slot.playing = false;
                 slot.rewind = true;
                 slot.done = false;
-                self.shared.wake.notify_one();
             }
             return (None, None);
         }
         if !clock.playing {
             clock.playing = true;
             slot.playing = true;
-            self.start(&mut slot);
-            self.shared.wake.notify_one();
+            enqueue_if_needed(&self.shared, &mut slot);
         }
         let due = clock.due.unwrap_or(now);
         if now >= due {
@@ -141,10 +184,13 @@ impl Animation {
                     // Late (a slow decode, the window was busy): the next counts from now.
                     let next = due + shows;
                     clock.due = Some(if next < now { now + shows } else { next });
-                    self.shared.wake.notify_one();
+                    enqueue_if_needed(&self.shared, &mut slot);
                 }
                 None if slot.done => return (clock.shown.clone(), None),
-                None => return (clock.shown.clone(), Some(LATE)),
+                None => {
+                    enqueue_if_needed(&self.shared, &mut slot);
+                    return (clock.shown.clone(), Some(LATE));
+                }
             }
         }
         // Said on the shared clock; the frame itself is taken at its own time, which comes first.
@@ -153,70 +199,81 @@ impl Animation {
             .map(|due| on_tick(due).saturating_duration_since(now));
         (clock.shown.clone(), next)
     }
-
-    /// Hands the frames to a thread of their own, the first time it plays.
-    fn start(&self, slot: &mut Slot) {
-        let Some(mut frames) = self.frames.lock().ok().and_then(|mut frames| frames.take()) else {
-            return;
-        };
-        let shared = Arc::clone(&self.shared);
-        let size = self.size;
-        let started = std::thread::Builder::new()
-            .name("animation".into())
-            .spawn(move || decode_ahead(&mut frames, size, &shared));
-        if started.is_err() {
-            slot.done = true;
-        }
-    }
 }
 
 impl Drop for Animation {
     fn drop(&mut self) {
         if let Ok(mut slot) = self.shared.slot.lock() {
             slot.stop = true;
+            slot.playing = false;
+            slot.ready = None;
         }
-        self.shared.wake.notify_one();
     }
 }
 
-/// The thread: decodes the next frame whenever the last one was taken, until the `Animation` is
-/// gone.
-fn decode_ahead(frames: &mut Frames<BufReader<File>>, size: (u32, u32), shared: &Shared) {
+/// Queues `shared` on the shared worker pool when it needs a frame decoded and isn't already
+/// queued.
+fn enqueue_if_needed(shared: &Arc<Shared>, slot: &mut Slot) {
+    if !slot.stop && slot.playing && !slot.done && slot.ready.is_none() && !slot.queued {
+        slot.queued = true;
+        Pool::enqueue(Arc::downgrade(shared));
+    }
+}
+
+/// Worker loop shared by all active animations: pops the next animation needing a frame, decodes
+/// one frame, and returns immediately to serve the next animation in the queue.
+fn worker_loop(pool: &Pool) {
     loop {
-        {
-            let Ok(mut slot) = shared.slot.lock() else {
+        let weak = {
+            let Ok(mut queue) = pool.queue.lock() else {
                 return;
             };
             loop {
-                if slot.stop {
-                    return;
+                if let Some(job) = queue.pop_front() {
+                    break job;
                 }
-                if slot.rewind {
-                    slot.rewind = false;
-                    frames.rewind();
-                }
-                if slot.playing && slot.ready.is_none() && !slot.done {
-                    break;
-                }
-                slot = match shared.wake.wait(slot) {
-                    Ok(slot) => slot,
+                queue = match pool.wake.wait(queue) {
+                    Ok(queue) => queue,
                     Err(_) => return,
                 };
             }
-        }
-        let frame = frames
-            .next_frame()
-            .ok()
-            .flatten()
-            .and_then(|(frame, shows)| {
-                let picture = image::decode_frame(frame, size)?;
-                Some((Arc::new(picture), shows))
-            });
-        let Ok(mut slot) = shared.slot.lock() else {
-            return;
         };
-        // Stopped meanwhile: the frame belongs to the play that ended.
+        let Some(shared) = weak.upgrade() else {
+            continue;
+        };
+        let rewind = {
+            let Ok(mut slot) = shared.slot.lock() else {
+                continue;
+            };
+            if slot.stop || !slot.playing || slot.done || slot.ready.is_some() {
+                slot.queued = false;
+                continue;
+            }
+            std::mem::take(&mut slot.rewind)
+        };
+        let frame = shared.frames.lock().ok().and_then(|mut frames| {
+            if rewind {
+                frames.rewind();
+            }
+            frames
+                .next_frame()
+                .ok()
+                .flatten()
+                .and_then(|(frame, shows)| {
+                    let picture = image::decode_frame(frame, shared.size)?;
+                    Some((Arc::new(picture), shows))
+                })
+        });
+        let Ok(mut slot) = shared.slot.lock() else {
+            continue;
+        };
+        slot.queued = false;
+        if slot.stop {
+            continue;
+        }
+        // Stopped or rewound while decoding: discard this stale frame and re-queue if playing.
         if slot.rewind || !slot.playing {
+            enqueue_if_needed(&shared, &mut slot);
             continue;
         }
         match frame {
@@ -244,7 +301,8 @@ mod tests {
         // A time on a tick stays.
         assert_eq!(on_tick(a), a);
         assert!(on_tick(a + Duration::from_nanos(1)).duration_since(a) == TICK);
-        // At least one, at most `LIMITED_MOST`.
+        // At least one, at most `LIMITED_MOST`; worker pool stays bounded to 2..=4 threads.
         assert!((1..=LIMITED_MOST).contains(&automatic_limit()));
+        assert!((POOL_MIN..=POOL_MAX).contains(&pool_threads()));
     }
 }

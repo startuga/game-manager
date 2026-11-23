@@ -311,7 +311,7 @@ fn write_entry(file: &Path, id: &str, entry: Entry) {
     // An unreadable cache is replaced: it holds nothing that cannot be found again.
     let mut cache: CacheFile = json_file::load(file).unwrap_or_default();
     cache.games.insert(id.to_owned(), entry);
-    let _ = json_file::save(file, &cache);
+    let _ = json_file::save_cache(file, &cache);
 }
 
 fn program_stamp(game: &Game) -> Option<(u64, u64)> {

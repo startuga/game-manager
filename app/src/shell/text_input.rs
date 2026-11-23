@@ -26,11 +26,12 @@ use std::time::Instant;
 use windows::Win32::{
     CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, CPS_CANCEL, DefWindowProcW,
     GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, GetCaretBlinkTime, GetDoubleClickTime,
-    GetSystemMetrics, HIMC, HWND, IACE_DEFAULT, ISC_SHOWUICOMPOSITIONWINDOW, ImmAssociateContextEx,
-    ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME, ImmReleaseContext,
-    ImmSetCandidateWindow, ImmSetCompositionWindow, KillTimer, NI_COMPOSITIONSTR, POINT, RECT,
-    SM_CXDOUBLECLK, SM_CYDOUBLECLK, SetTimer, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
-    VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+    GetSystemMetricsForDpi, HIMC, HWND, IACE_DEFAULT, ISC_SHOWUICOMPOSITIONWINDOW,
+    ImmAssociateContextEx, ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME,
+    ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow, KillTimer,
+    NI_COMPOSITIONSTR, POINT, RECT, SM_CXDOUBLECLK, SM_CYDOUBLECLK, SetTimer, VK_BACK, VK_DELETE,
+    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN,
+    VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 
 use super::window::hwnd;
@@ -205,15 +206,15 @@ impl ImeContext {
             x: caret.left,
             y: caret.bottom,
         };
-        let candidates = CANDIDATEFORM {
+        let mut candidates = CANDIDATEFORM {
             dwIndex: 0,
             dwStyle: CFS_EXCLUDE as u32,
             ptCurrentPos: point,
             rcArea: caret,
         };
         // SAFETY: a valid form for our window's context, read during the call.
-        let _ = unsafe { ImmSetCandidateWindow(self.context, &candidates as *const _ as *mut _) };
-        let composition = COMPOSITIONFORM {
+        let _ = unsafe { ImmSetCandidateWindow(self.context, &raw mut candidates) };
+        let mut composition = COMPOSITIONFORM {
             dwStyle: CFS_POINT as u32,
             ptCurrentPos: POINT {
                 x: caret.left,
@@ -222,8 +223,7 @@ impl ImeContext {
             rcArea: caret,
         };
         // SAFETY: as above.
-        let _ =
-            unsafe { ImmSetCompositionWindow(self.context, &composition as *const _ as *mut _) };
+        let _ = unsafe { ImmSetCompositionWindow(self.context, &raw mut composition) };
     }
 
     /// Drops the composition being typed.
@@ -588,12 +588,12 @@ impl<A: App> Shell<A> {
             self.last_click = None;
             return;
         };
-        // SAFETY: plain queries of the user's double-click settings.
+        // SAFETY: plain queries of the user's double-click settings at the window's DPI.
         let time = unsafe { GetDoubleClickTime() };
         // SAFETY: as above.
-        let slop_x = unsafe { GetSystemMetrics(SM_CXDOUBLECLK) };
+        let slop_x = unsafe { GetSystemMetricsForDpi(SM_CXDOUBLECLK, self.dpi) };
         // SAFETY: as above.
-        let slop_y = unsafe { GetSystemMetrics(SM_CYDOUBLECLK) };
+        let slop_y = unsafe { GetSystemMetricsForDpi(SM_CYDOUBLECLK, self.dpi) };
         let slop = (slop_x, slop_y);
         let scale = self.scale();
         let clicks = count_click(

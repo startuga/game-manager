@@ -180,12 +180,15 @@ pub fn format(bytes: &[u8]) -> Option<Format> {
 pub fn size(bytes: &[u8]) -> Option<(u32, u32)> {
     let size = match format(bytes)? {
         Format::Jpeg => jpeg_size(bytes),
-        Format::Png => (bytes.get(12..16) == Some(b"IHDR")).then(|| {
-            let be = |at: usize| {
-                u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
-            };
-            (be(16), be(20))
-        }),
+        Format::Png => {
+            if bytes.get(12..16) == Some(b"IHDR") {
+                let width = u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?);
+                let height = u32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?);
+                Some((width, height))
+            } else {
+                None
+            }
+        }
         Format::Webp => image_webp::WebPDecoder::new(Cursor::new(bytes))
             .ok()
             .map(|decoder| decoder.dimensions()),
@@ -2783,5 +2786,21 @@ mod tests {
         // Premultiplied.
         let half = covering(solid(2, 2, [200, 100, 0, 128]), 2, 2).unwrap();
         assert_eq!(half.pixels[..4], [100, 50, 0, 128]);
+    }
+
+    #[test]
+    fn truncated_png_headers_return_none_without_panicking() {
+        // PNG signature (8) + IHDR length (4) + "IHDR" (4) + width (4) + height (4) = 24 bytes.
+        let mut header = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        header.extend_from_slice(&13u32.to_be_bytes());
+        header.extend_from_slice(b"IHDR");
+        header.extend_from_slice(&64u32.to_be_bytes());
+        header.extend_from_slice(&32u32.to_be_bytes());
+        for len in 0..header.len() {
+            let truncated = &header[..len];
+            assert_eq!(size(truncated), None, "len={len}");
+            assert!(decode(truncated).is_err(), "len={len}");
+        }
+        assert_eq!(size(&header), Some((64, 32)));
     }
 }

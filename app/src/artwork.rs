@@ -23,7 +23,7 @@
 //!   memory only, and never shown. Settings saves or removes it (`steamgriddb_card`: a `field`
 //!   with Save, or once saved a `setting_row` with Remove).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -67,15 +67,25 @@ pub(crate) enum ArtworkMessage {
     Open(String, Kind),
     Close,
     Tab(Kind),
-    /// What shows now, read for the game, and what came from SteamGridDB.
-    Previewed(String, Previews, BTreeMap<Kind, u64>),
+    /// What shows now, read for the dialog and preview generation, and what came from SteamGridDB.
+    Previewed {
+        dialog_id: u64,
+        preview_gen: u64,
+        game_id: String,
+        previews: Previews,
+        chosen: BTreeMap<Kind, u64>,
+    },
     /// Choose a file…: the Open dialog.
     ChooseFile,
     Picked(String, Kind, Result<Option<PathBuf>, String>),
     /// Use the store's (the game's, for an icon): the own picture goes.
     UseStore,
-    /// A part's own picture was set or dropped, or why not.
-    Saved(String, Result<Changed, String>),
+    /// A part's own picture was set or dropped, or why not (for the dialog generation that asked).
+    Saved {
+        dialog_id: u64,
+        game_id: String,
+        result: Result<Changed, String>,
+    },
     /// The key, read from Credential Manager at start.
     KeyRead(Result<Option<String>, String>),
     /// Settings: the key typed, Save, Remove, and the result.
@@ -86,19 +96,38 @@ pub(crate) enum ArtworkMessage {
     /// Settings: where a key is made, in the browser.
     OpenKeyPage,
     /// The dialog's game on SteamGridDB, or why not.
-    GameFound(String, Result<sgdb::Found, String>),
+    GameFound {
+        dialog_id: u64,
+        game_id: String,
+        result: Result<sgdb::Found, String>,
+    },
     /// The search for another game: its text, Enter, the ✕, the games found, one picked.
     Query(String),
     Search,
     ClearSearch,
-    Searched(Result<Vec<SgdbGame>, String>),
+    Searched {
+        dialog_id: u64,
+        search_gen: u64,
+        result: Result<Vec<SgdbGame>, String>,
+    },
     PickGame(SgdbGame),
     /// A page of a game's pictures of a kind, and whether there may be more.
-    Listed(u64, Kind, u32, Result<(Vec<sgdb::Picture>, bool), String>),
+    Listed {
+        dialog_id: u64,
+        list_gen: u64,
+        sgdb_game_id: u64,
+        kind: Kind,
+        page: u32,
+        result: Result<(Vec<sgdb::Picture>, bool), String>,
+    },
     /// Show more: the next page.
     More,
-    /// A thumbnail, decoded; `None` when it can't be had.
-    Thumb(u64, Option<Arc<Picture>>),
+    /// A thumbnail, decoded for a dialog generation; `None` when it can't be had.
+    Thumb {
+        dialog_id: u64,
+        picture_id: u64,
+        picture: Option<Arc<Picture>>,
+    },
     /// A SteamGridDB picture chosen for the tab's part.
     Apply(sgdb::Picture),
     /// No key yet: Settings.
@@ -107,7 +136,7 @@ pub(crate) enum ArtworkMessage {
 
 impl From<ArtworkMessage> for Message {
     fn from(message: ArtworkMessage) -> Self {
-        Message::Artwork(message)
+        Message::Artwork(Box::new(message))
     }
 }
 
@@ -199,15 +228,20 @@ enum Thumb {
 
 /// The open dialog.
 struct Open {
+    /// Monotonic id for this dialog instance: replies from an older open are dropped.
+    id: u64,
     game: String,
     tab: Kind,
     previews: Option<Previews>,
+    preview_gen: u64,
     chosen: BTreeMap<Kind, u64>,
     /// The game on SteamGridDB: `Found(None)` when it has none.
     sgdb_game: Lookup<Option<SgdbGame>>,
     query: String,
     results: Lookup<Vec<SgdbGame>>,
+    search_gen: u64,
     lists: HashMap<Kind, List>,
+    list_gen: u64,
     /// A picture or file being made a part's own.
     applying: Option<Kind>,
     /// True while the dialog is open: its thumbnail jobs stop once it closes.
@@ -215,16 +249,20 @@ struct Open {
 }
 
 impl Open {
-    fn new(game: String, tab: Kind) -> Self {
+    fn new(id: u64, game: String, tab: Kind) -> Self {
         Self {
+            id,
             game,
             tab,
             previews: None,
+            preview_gen: 0,
             chosen: BTreeMap::new(),
             sgdb_game: Lookup::Idle,
             query: String::new(),
             results: Lookup::Idle,
+            search_gen: 0,
             lists: HashMap::new(),
+            list_gen: 0,
             applying: None,
             alive: Arc::new(AtomicBool::new(true)),
         }
@@ -234,6 +272,8 @@ impl Open {
 #[derive(Default)]
 pub(crate) struct ArtworkState {
     open: Option<Open>,
+    /// Bumped each time the dialog opens so replies from a previous open are dropped.
+    next_dialog: u64,
     /// The SteamGridDB key, once read: `Some(None)` when there is none.
     key: Option<Option<String>>,
     /// Settings: the key being typed.
@@ -246,6 +286,13 @@ pub(crate) struct ArtworkState {
 }
 
 impl ArtworkState {
+    /// Opens the dialog for `game` on `tab`, closing any previous dialog instance first.
+    fn open_for(&mut self, game: String, tab: Kind) {
+        self.close();
+        self.next_dialog += 1;
+        self.open = Some(Open::new(self.next_dialog, game, tab));
+    }
+
     /// Closes the dialog: its thumbnails go, and its thumbnail jobs stop before their next
     /// picture.
     fn close(&mut self) {
@@ -255,11 +302,27 @@ impl ArtworkState {
         self.thumbs.clear();
     }
 
-    /// A thumbnail made: kept while it is still asked for (the dialog may have closed since).
-    fn thumb_made(&mut self, id: u64, thumb: Thumb) {
-        if let Some(slot) = self.thumbs.get_mut(&id) {
-            *slot = thumb;
+    /// Closes the dialog if its target game is no longer in `ids`.
+    pub fn close_if_game_missing(&mut self, ids: &HashSet<&str>) {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| !ids.contains(open.game.as_str()))
+        {
+            self.close();
         }
+    }
+
+    /// A thumbnail made: kept while the same dialog instance still asks for it. Returns whether
+    /// the thumbnail was accepted.
+    fn thumb_made(&mut self, dialog_id: u64, id: u64, thumb: Thumb) -> bool {
+        if self.open.as_ref().is_some_and(|open| open.id == dialog_id)
+            && let Some(slot) = self.thumbs.get_mut(&id)
+        {
+            *slot = thumb;
+            return true;
+        }
+        false
     }
 
     /// Whether the dialog is open.
@@ -336,13 +399,15 @@ impl GameManager {
 
     /// Reads and decodes what each part shows now, for the open dialog (again when its icons have
     /// been read anew, `icons.rs`).
-    pub(crate) fn request_previews(&self, context: &Ctx<Message>) {
-        let Some(open) = &self.artwork.open else {
+    pub(crate) fn request_previews(&mut self, context: &Ctx<Message>) {
+        let Some(open) = &mut self.artwork.open else {
             return;
         };
         let Some(game) = self.games.iter().find(|game| game.id == open.game).cloned() else {
             return;
         };
+        open.preview_gen += 1;
+        let (dialog_id, preview_gen) = (open.id, open.preview_gen);
         let cover = self.covers.file(&game.id).map(PathBuf::from);
         let own_cover = self.covers.is_own(&game.id);
         let icon = self.icons.bytes(&game.id).cloned();
@@ -414,7 +479,14 @@ impl GameManager {
                 None => (None, Source::Nothing),
             };
             parts.insert(Kind::Icon, icon_preview);
-            ArtworkMessage::Previewed(game.id, Previews { parts }, chosen).into()
+            ArtworkMessage::Previewed {
+                dialog_id,
+                preview_gen,
+                game_id: game.id,
+                previews: Previews { parts },
+                chosen,
+            }
+            .into()
         });
     }
 
@@ -432,10 +504,16 @@ impl GameManager {
         let Some(game) = self.games.iter().find(|game| game.id == open.game).cloned() else {
             return;
         };
+        let dialog_id = open.id;
         open.sgdb_game = Lookup::Looking;
         context.spawn_background(move || {
-            let found = sgdb::find_game(&key, &game).map_err(|e| sgdb_error(&e));
-            ArtworkMessage::GameFound(game.id, found).into()
+            let result = sgdb::find_game(&key, &game).map_err(|e| sgdb_error(&e));
+            ArtworkMessage::GameFound {
+                dialog_id,
+                game_id: game.id,
+                result,
+            }
+            .into()
         });
     }
 
@@ -450,7 +528,7 @@ impl GameManager {
         let Lookup::Found(Some(game)) = &open.sgdb_game else {
             return;
         };
-        let (game, kind) = (game.id, open.tab);
+        let (dialog_id, list_gen, sgdb_game_id, kind) = (open.id, open.list_gen, game.id, open.tab);
         let list = open.lists.entry(kind).or_default();
         if list.loading || (list.pages > 0 && !list.more) {
             return;
@@ -458,8 +536,16 @@ impl GameManager {
         list.loading = true;
         let page = list.pages;
         context.spawn_background(move || {
-            let listed = sgdb::pictures(&key, kind, game, page).map_err(|e| sgdb_error(&e));
-            ArtworkMessage::Listed(game, kind, page, listed).into()
+            let result = sgdb::pictures(&key, kind, sgdb_game_id, page).map_err(|e| sgdb_error(&e));
+            ArtworkMessage::Listed {
+                dialog_id,
+                list_gen,
+                sgdb_game_id,
+                kind,
+                page,
+                result,
+            }
+            .into()
         });
     }
 
@@ -470,11 +556,11 @@ impl GameManager {
             .filter(|picture| !self.artwork.thumbs.contains_key(&picture.id))
             .cloned()
             .collect();
-        let Some(alive) = self
+        let Some((dialog_id, alive)) = self
             .artwork
             .open
             .as_ref()
-            .map(|open| Arc::clone(&open.alive))
+            .map(|open| (open.id, Arc::clone(&open.alive)))
         else {
             return;
         };
@@ -503,7 +589,14 @@ impl GameManager {
                     let thumb = sgdb::preview(&picture)
                         .and_then(|bytes| image::decode_thumbnail(&bytes, THUMB_PIXELS))
                         .map(Arc::new);
-                    send(ArtworkMessage::Thumb(picture.id, thumb).into());
+                    send(
+                        ArtworkMessage::Thumb {
+                            dialog_id,
+                            picture_id: picture.id,
+                            picture: thumb,
+                        }
+                        .into(),
+                    );
                 }
             });
         }
@@ -521,8 +614,7 @@ impl GameManager {
                 if !self.games.iter().any(|game| game.id == id) {
                     return;
                 }
-                self.artwork.close();
-                self.artwork.open = Some(Open::new(id, tab));
+                self.artwork.open_for(id, tab);
                 self.request_previews(context);
                 self.find_sgdb_game(context);
             }
@@ -533,18 +625,31 @@ impl GameManager {
                 }
                 self.list_pictures(context);
             }
-            ArtworkMessage::Previewed(id, previews, chosen) => {
+            ArtworkMessage::Previewed {
+                dialog_id,
+                preview_gen,
+                game_id: id,
+                previews,
+                chosen,
+            } => {
                 if let Some(open) = &mut self.artwork.open
+                    && open.id == dialog_id
+                    && open.preview_gen == preview_gen
                     && open.game == id
                 {
                     open.previews = Some(previews);
                     open.chosen = chosen;
+                } else {
+                    context.quiet();
                 }
             }
             ArtworkMessage::ChooseFile => {
                 let (Some(game), Some(open)) = (self.artwork_game(), &self.artwork.open) else {
                     return;
                 };
+                if open.applying.is_some() {
+                    return;
+                }
                 let kind = open.tab;
                 let (name, _) = describe(kind);
                 let extensions: &[&str] = if kind == Kind::Icon {
@@ -573,16 +678,28 @@ impl GameManager {
                 let Some(game) = self.games.iter().find(|game| game.id == id).cloned() else {
                     return;
                 };
-                if let Some(open) = &mut self.artwork.open {
-                    open.applying = Some(kind);
-                }
+                let dialog_id = match &mut self.artwork.open {
+                    Some(open) if open.game == id => {
+                        if open.applying.is_some() {
+                            return;
+                        }
+                        open.applying = Some(kind);
+                        open.id
+                    }
+                    _ => 0,
+                };
                 // Reading and checking the picture are blocking work.
                 context.spawn_background(move || {
                     let saved = set_own(&game, kind, &file).and_then(|changed| {
                         sgdb::record(&game.id, kind, None)?;
                         Ok(changed)
                     });
-                    ArtworkMessage::Saved(game.id, saved.map_err(|e| e.to_string())).into()
+                    ArtworkMessage::Saved {
+                        dialog_id,
+                        game_id: game.id,
+                        result: saved.map_err(|e| e.to_string()),
+                    }
+                    .into()
                 });
             }
             ArtworkMessage::Picked(_, _, Ok(None)) => self.picking = false,
@@ -594,14 +711,22 @@ impl GameManager {
                 let (Some(game), Some(open)) = (self.artwork_game(), &mut self.artwork.open) else {
                     return;
                 };
-                let kind = open.tab;
+                if open.applying.is_some() {
+                    return;
+                }
+                let (dialog_id, kind) = (open.id, open.tab);
                 open.applying = Some(kind);
                 context.spawn_background(move || {
                     let saved = clear_own(&game, kind).and_then(|changed| {
                         sgdb::record(&game.id, kind, None)?;
                         Ok(changed)
                     });
-                    ArtworkMessage::Saved(game.id, saved.map_err(|e| e.to_string())).into()
+                    ArtworkMessage::Saved {
+                        dialog_id,
+                        game_id: game.id,
+                        result: saved.map_err(|e| e.to_string()),
+                    }
+                    .into()
                 });
             }
             ArtworkMessage::Apply(picture) => {
@@ -611,7 +736,7 @@ impl GameManager {
                 if open.applying.is_some() {
                     return;
                 }
-                let kind = open.tab;
+                let (dialog_id, kind) = (open.id, open.tab);
                 open.applying = Some(kind);
                 context.spawn_background(move || {
                     let saved = sgdb::download(&picture)
@@ -620,16 +745,27 @@ impl GameManager {
                             sgdb::record(&game.id, kind, Some(picture.id))?;
                             Ok(changed)
                         });
-                    ArtworkMessage::Saved(game.id, saved.map_err(|e| e.to_string())).into()
+                    ArtworkMessage::Saved {
+                        dialog_id,
+                        game_id: game.id,
+                        result: saved.map_err(|e| e.to_string()),
+                    }
+                    .into()
                 });
             }
-            ArtworkMessage::Saved(id, saved) => {
-                if let Some(open) = &mut self.artwork.open {
+            ArtworkMessage::Saved {
+                dialog_id,
+                game_id: id,
+                result: saved,
+            } => {
+                if let Some(open) = &mut self.artwork.open
+                    && open.id == dialog_id
+                {
                     open.applying = None;
                 }
                 match saved {
                     Ok(Changed::Cover(cover)) => {
-                        self.add_cover(id, cover);
+                        self.add_cover(id.clone(), cover);
                         self.decode_near_covers(context);
                     }
                     Ok(Changed::CoverReset) => {
@@ -641,12 +777,19 @@ impl GameManager {
                     Ok(Changed::Icon) => {
                         if let Some(game) = self.games.iter().find(|game| game.id == id).cloned() {
                             self.icons.forget(&id);
-                            Self::load_icons(vec![game], false, context);
+                            self.load_icons(vec![game], false, context);
                         }
                     }
                     Err(e) => self.error = Some(format!("Artwork: {e}")),
                 }
-                self.request_previews(context);
+                if self
+                    .artwork
+                    .open
+                    .as_ref()
+                    .is_some_and(|open| open.game == id)
+                {
+                    self.request_previews(context);
+                }
             }
             ArtworkMessage::KeyRead(Ok(key)) => {
                 self.artwork.key = Some(key);
@@ -693,11 +836,20 @@ impl GameManager {
                     .err()
                     .map(|e| format!("Could not open SteamGridDB: {e}"));
             }
-            ArtworkMessage::GameFound(id, found) => {
+            ArtworkMessage::GameFound {
+                dialog_id,
+                game_id: id,
+                result: found,
+            } => {
                 let Some(open) = &mut self.artwork.open else {
+                    context.quiet();
                     return;
                 };
-                if open.game != id || !matches!(open.sgdb_game, Lookup::Looking) {
+                if open.id != dialog_id
+                    || open.game != id
+                    || !matches!(open.sgdb_game, Lookup::Looking)
+                {
+                    context.quiet();
                     return;
                 }
                 match found {
@@ -728,46 +880,85 @@ impl GameManager {
                 if query.is_empty() {
                     return;
                 }
+                open.search_gen += 1;
+                let (dialog_id, search_gen) = (open.id, open.search_gen);
                 open.results = Lookup::Looking;
                 context.spawn_background(move || {
-                    let found = sgdb::search(&key, &query).map_err(|e| sgdb_error(&e));
-                    ArtworkMessage::Searched(found).into()
+                    let result = sgdb::search(&key, &query).map_err(|e| sgdb_error(&e));
+                    ArtworkMessage::Searched {
+                        dialog_id,
+                        search_gen,
+                        result,
+                    }
+                    .into()
                 });
             }
             ArtworkMessage::ClearSearch => {
                 if let Some(open) = &mut self.artwork.open {
+                    open.search_gen += 1;
                     open.query.clear();
                     open.results = Lookup::Idle;
                 }
             }
-            ArtworkMessage::Searched(found) => {
+            ArtworkMessage::Searched {
+                dialog_id,
+                search_gen,
+                result: found,
+            } => {
                 if let Some(open) = &mut self.artwork.open
+                    && open.id == dialog_id
+                    && open.search_gen == search_gen
                     && matches!(open.results, Lookup::Looking)
                 {
                     open.results = match found {
                         Ok(games) => Lookup::Found(games),
                         Err(e) => Lookup::Failed(e),
                     };
+                } else {
+                    context.quiet();
                 }
             }
             ArtworkMessage::PickGame(game) => {
                 if let Some(open) = &mut self.artwork.open {
+                    open.search_gen += 1;
+                    open.list_gen += 1;
+                    let previous =
+                        std::mem::replace(&mut open.alive, Arc::new(AtomicBool::new(true)));
+                    previous.store(false, Ordering::Relaxed);
                     open.sgdb_game = Lookup::Found(Some(game));
                     open.results = Lookup::Idle;
                     open.query.clear();
                     open.lists.clear();
+                    self.artwork.thumbs.clear();
                 }
                 self.list_pictures(context);
             }
-            ArtworkMessage::Listed(game, kind, page, listed) => {
+            ArtworkMessage::Listed {
+                dialog_id,
+                list_gen,
+                sgdb_game_id: game,
+                kind,
+                page,
+                result: listed,
+            } => {
                 let Some(open) = &mut self.artwork.open else {
+                    context.quiet();
                     return;
                 };
-                // Kept only for the game shown now.
+                // Kept only for the dialog, selection and page currently shown.
+                if open.id != dialog_id || open.list_gen != list_gen {
+                    context.quiet();
+                    return;
+                }
                 if !matches!(&open.sgdb_game, Lookup::Found(Some(found)) if found.id == game) {
+                    context.quiet();
                     return;
                 }
                 let list = open.lists.entry(kind).or_default();
+                if list.pages != page {
+                    context.quiet();
+                    return;
+                }
                 list.loading = false;
                 match listed {
                     Ok((pictures, more)) => {
@@ -781,12 +972,18 @@ impl GameManager {
                 }
             }
             ArtworkMessage::More => self.list_pictures(context),
-            ArtworkMessage::Thumb(id, thumb) => {
+            ArtworkMessage::Thumb {
+                dialog_id,
+                picture_id: id,
+                picture: thumb,
+            } => {
                 let thumb = match thumb {
                     Some(picture) => Thumb::Ready(picture),
                     None => Thumb::Failed,
                 };
-                self.artwork.thumb_made(id, thumb);
+                if !self.artwork.thumb_made(dialog_id, id, thumb) {
+                    context.quiet();
+                }
             }
             ArtworkMessage::OpenSettings => {
                 self.artwork.close();
@@ -1176,7 +1373,10 @@ fn search_results(games: &[SgdbGame]) -> El<Message> {
     let mut rows = vec![hint("Choose the game:")];
     for found in games {
         let mut label = found.name.clone();
-        if let Some(year) = found.release_date.and_then(year_of) {
+        if let Some(year) = found
+            .release_date
+            .and_then(gm_core::local_time::year_of_unix)
+        {
             label.push_str(&format!(" ({year})"));
         }
         rows.push(row([
@@ -1186,21 +1386,6 @@ fn search_results(games: &[SgdbGame]) -> El<Message> {
     col(rows).gap(theme::space::XS)
 }
 
-/// The year of a date in seconds since 1970 (UTC), from the civil calendar.
-fn year_of(seconds: i64) -> Option<i64> {
-    let days = seconds.div_euclid(86_400);
-    // Howard Hinnant's days-to-civil, for the year only.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    (year > 1900).then_some(year)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1208,10 +1393,10 @@ mod tests {
     #[test]
     fn release_years_come_from_seconds() {
         // Tomb Raider: Underworld, 2008-11-21.
-        assert_eq!(year_of(1_227_225_600), Some(2008));
-        assert_eq!(year_of(0), Some(1970));
-        assert_eq!(year_of(951_782_400), Some(2000)); // 2000-02-29
-        assert_eq!(year_of(-3_000_000_000), None);
+        assert_eq!(gm_core::local_time::year_of_unix(1_227_225_600), Some(2008));
+        assert_eq!(gm_core::local_time::year_of_unix(0), Some(1970));
+        assert_eq!(gm_core::local_time::year_of_unix(951_782_400), Some(2000)); // 2000-02-29
+        assert_eq!(gm_core::local_time::year_of_unix(-3_000_000_000), None);
     }
 
     #[test]
@@ -1232,20 +1417,28 @@ mod tests {
                 pixels: vec![0; 16],
             }))
         };
-        let mut state = ArtworkState {
-            open: Some(Open::new("steam:220".into(), Kind::Banner)),
-            ..ArtworkState::default()
-        };
+        let mut state = ArtworkState::default();
+        state.open_for("steam:220".into(), Kind::Banner);
+        let first_id = state.open.as_ref().unwrap().id;
         let alive = Arc::clone(&state.open.as_ref().unwrap().alive);
         state.thumbs.insert(1, Thumb::Loading);
         state.thumbs.insert(2, Thumb::Loading);
-        state.thumb_made(1, thumb());
+        state.thumb_made(first_id, 1, thumb());
         assert!(matches!(state.thumbs.get(&1), Some(Thumb::Ready(_))));
         state.close();
         assert!(state.open.is_none() && state.thumbs.is_empty());
         assert!(!alive.load(Ordering::Relaxed), "its jobs stop");
         // A thumbnail made after it closed is dropped.
-        state.thumb_made(2, thumb());
+        state.thumb_made(first_id, 2, thumb());
         assert!(state.thumbs.is_empty());
+        // Reopening gets a new dialog id, so a thumbnail from the previous open is ignored.
+        state.open_for("steam:220".into(), Kind::Banner);
+        let second_id = state.open.as_ref().unwrap().id;
+        assert_ne!(first_id, second_id);
+        state.thumbs.insert(2, Thumb::Loading);
+        state.thumb_made(first_id, 2, thumb());
+        assert!(matches!(state.thumbs.get(&2), Some(Thumb::Loading)));
+        state.thumb_made(second_id, 2, thumb());
+        assert!(matches!(state.thumbs.get(&2), Some(Thumb::Ready(_))));
     }
 }

@@ -478,13 +478,16 @@ pub(crate) fn cached_build(variant: ReshadeVariant, build: &Build) -> Result<Pat
     let Some(root) = dir.parent() else {
         return Err(Error::NoModBuild(dir));
     };
+    let Some(file_name) = super::safe_file_name(&build.file_name) else {
+        return Err(Error::NoModBuild(dir));
+    };
     // Removed when this returns, however it ends, before the lock is let go.
     let work = scratch(root.join("download"))?;
-    let download = work.join(&build.file_name);
+    let download = work.join(&file_name);
     http::download(&build.url, &download)?;
     check_download(build, &download)?;
     // A development build comes as a ZIP holding the setup.
-    let setup = if build.file_name.to_ascii_lowercase().ends_with(".zip") {
+    let setup = if file_name.to_ascii_lowercase().ends_with(".zip") {
         let artifact = work.join("artifact");
         seven_zip::extract(&download, &artifact)?;
         files_with_extension(&artifact, "exe")
@@ -494,6 +497,7 @@ pub(crate) fn cached_build(variant: ReshadeVariant, build: &Build) -> Result<Pat
     } else {
         download
     };
+    crate::signature::reject_broken(&setup)?;
     let bytes = fs::read(&setup).map_err(Error::io(&setup))?;
     let zip = appended_zip(&bytes).ok_or_else(|| Error::NoModBuild(setup.clone()))?;
     let zip_file = work.join("setup.zip");
@@ -507,6 +511,21 @@ pub(crate) fn cached_build(variant: ReshadeVariant, build: &Build) -> Result<Pat
         let (from, to) = (unpacked.join(name), kept.join(name));
         if !from.is_file() {
             return Err(Error::NoModBuild(setup));
+        }
+        let expected_arch = match name {
+            "ReShade64.dll" => Some(Arch::X64),
+            "ReShade32.dll" => Some(Arch::X86),
+            _ => None,
+        };
+        if let Some(expected) = expected_arch {
+            if crate::pe::architecture(&from) != Some(expected) {
+                return Err(Error::InvalidModBinary(format!(
+                    "{name} in ReShade {} is not a valid {} DLL.",
+                    build.version,
+                    expected.label()
+                )));
+            }
+            crate::signature::reject_broken(&from)?;
         }
         fs::copy(&from, &to).map_err(Error::io(&to))?;
     }
@@ -1067,6 +1086,15 @@ pub enum DeployTo {
     Game(String),
 }
 
+impl DeployTo {
+    fn reaches(&self, id: &str, settings: &ReshadeSettings) -> bool {
+        match self {
+            DeployTo::Sharing(part) => !settings.has_own(id, *part),
+            DeployTo::Game(game) => id == game,
+        }
+    }
+}
+
 /// The ids of the games with ReShade that `to` reaches.
 fn deploy_targets(mods: &ModsFile, settings: &ReshadeSettings, to: &DeployTo) -> Vec<String> {
     mods.games
@@ -1077,10 +1105,7 @@ fn deploy_targets(mods: &ModsFile, settings: &ReshadeSettings, to: &DeployTo) ->
                 .as_ref()
                 .is_some_and(|state| state.installed.is_some())
         })
-        .filter(|(id, _)| match to {
-            DeployTo::Sharing(part) => !settings.has_own(id, *part),
-            DeployTo::Game(game) => *id == game,
-        })
+        .filter(|(id, _)| to.reaches(id, settings))
         .map(|(id, _)| id.clone())
         .collect()
 }
@@ -1117,10 +1142,24 @@ pub fn deploy(games: &[Game], to: &DeployTo) -> Result<ModsFile> {
     };
     /// What a game gets: its effects' record, and its add-ons' (unchanged when `None`).
     type Records = (Effects, Option<Option<Installed>>);
-    let mut done: Vec<(String, Records)> = Vec::new();
+    let record_one = |id: &str, (effects, addons): Records| {
+        update(id, |mods| {
+            if let Some(reshade) = &mut mods.reshade {
+                // An earlier version's list of effect files is replaced by the folder's record.
+                if let Some(installed) = &mut reshade.installed {
+                    *installed = split_effects(Some(installed)).1;
+                }
+                reshade.effects = Some(effects);
+                if let Some(addons) = addons {
+                    reshade.addons = addons;
+                }
+            }
+        })
+    };
+    let mut saved = mods;
     let mut protected: Vec<(String, Vec<FileOp>, Records)> = Vec::new();
     for id in &targets {
-        let Some(state) = mods.reshade(id) else {
+        let Some(state) = saved.reshade(id) else {
             continue;
         };
         let Some(installed) = state.installed.as_ref().filter(|i| i.folder.is_dir()) else {
@@ -1189,7 +1228,12 @@ pub fn deploy(games: &[Game], to: &DeployTo) -> Result<ModsFile> {
         };
         match super::all_writable(&ops) {
             Ok(true) => match super::run(&ops) {
-                Ok(()) => done.push((id.clone(), record)),
+                // Record writable games immediately so a crash or canceled UAC later never leaves
+                // disk state ahead of `mods.json`.
+                Ok(()) => match record_one(id, record) {
+                    Ok(mods) => saved = mods,
+                    Err(error) => failed.push(format!("{}: {error}", name(id))),
+                },
                 Err(error) => failed.push(format!("{}: {error}", name(id))),
             },
             Ok(false) => protected.push((id.clone(), ops, record)),
@@ -1202,32 +1246,19 @@ pub fn deploy(games: &[Game], to: &DeployTo) -> Result<ModsFile> {
             .flat_map(|(_, ops, _)| ops.iter().cloned())
             .collect();
         match super::apply(&ops) {
-            Ok(()) => done.extend(protected.into_iter().map(|(id, _, record)| (id, record))),
+            Ok(()) => {
+                for (id, _, record) in protected {
+                    match record_one(&id, record) {
+                        Ok(mods) => saved = mods,
+                        Err(error) => failed.push(format!("{}: {error}", name(&id))),
+                    }
+                }
+            }
             Err(error) => failed.extend(
                 protected
                     .iter()
                     .map(|(id, _, _)| format!("{}: {error}", name(id))),
             ),
-        }
-    }
-    // Every game changed is recorded, even when another one's record can't be saved.
-    let mut saved = mods;
-    for (id, (effects, addons)) in done {
-        let recorded = update(&id, |mods| {
-            if let Some(reshade) = &mut mods.reshade {
-                // An earlier version's list of effect files is replaced by the folder's record.
-                if let Some(installed) = &mut reshade.installed {
-                    *installed = split_effects(Some(installed)).1;
-                }
-                reshade.effects = Some(effects);
-                if let Some(addons) = addons {
-                    reshade.addons = addons;
-                }
-            }
-        });
-        match recorded {
-            Ok(mods) => saved = mods,
-            Err(error) => failed.push(format!("{}: {error}", name(&id))),
         }
     }
     if failed.is_empty() {

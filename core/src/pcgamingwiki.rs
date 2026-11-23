@@ -30,7 +30,7 @@ use crate::{Error, Game, Result, Store, http};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const SITE: &str = "https://www.pcgamingwiki.com";
@@ -41,8 +41,52 @@ static LAST_REQUEST: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// How long a page read is kept in memory (`page`).
 const PAGE_LIFE: Duration = Duration::from_secs(10 * 60);
-/// The pages read lately, by game.
-static PAGES: Mutex<Vec<Remembered>> = Mutex::new(Vec::new());
+
+struct PageCache {
+    remembered: Vec<Remembered>,
+    in_flight: Vec<String>,
+}
+
+/// The pages read lately, by game, plus game ids currently being fetched.
+static PAGES: Mutex<PageCache> = Mutex::new(PageCache {
+    remembered: Vec::new(),
+    in_flight: Vec::new(),
+});
+static PAGE_DONE: Condvar = Condvar::new();
+
+/// Removes `game_id` from `in_flight` and wakes waiters even if fetching fails or panics.
+struct InFlightGuard {
+    game_id: String,
+    done: bool,
+}
+
+impl InFlightGuard {
+    /// Stores `page`, clears `in_flight`, and wakes waiters under a single lock acquisition.
+    fn finish(mut self, page: Option<Page>) -> Option<Page> {
+        self.done = true;
+        let mut cache = PAGES.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.remembered.retain(|r| r.game_id != self.game_id);
+        cache.remembered.push(Remembered {
+            game_id: self.game_id.clone(),
+            at: Instant::now(),
+            page: page.clone(),
+        });
+        cache.in_flight.retain(|id| id != &self.game_id);
+        PAGE_DONE.notify_all();
+        page
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let mut cache = PAGES.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.in_flight.retain(|id| id != &self.game_id);
+        PAGE_DONE.notify_all();
+    }
+}
 
 /// A page read lately for a game (`None`: the wiki has none for it).
 struct Remembered {
@@ -73,30 +117,47 @@ pub fn api_table(game: &Game) -> Result<Option<GraphicsInfo>> {
     }))
 }
 
-/// The game's page (see the module's doc); `None` when the wiki has none. One lookup at a time, so
-/// a second one for the same game meanwhile gets the page the first read. Blocking: up to five
-/// web requests (an id lookup, three searches, the page), none for a page read in the last ten
-/// minutes.
+/// The game's page (see the module's doc); `None` when the wiki has none. Concurrent lookups for
+/// the same game wait for the first one instead of making duplicate requests, while cached reads
+/// for other games return immediately without blocking on HTTP. Blocking: up to five web requests
+/// (an id lookup, three searches, the page), none for a page read in the last ten minutes.
 pub(crate) fn page(game: &Game) -> Result<Option<Page>> {
-    let mut pages = PAGES.lock().unwrap_or_else(PoisonError::into_inner);
-    pages.retain(|remembered| remembered.at.elapsed() < PAGE_LIFE);
-    if let Some(remembered) = pages
-        .iter()
-        .find(|remembered| remembered.game_id == game.id)
-    {
-        return Ok(remembered.page.clone());
-    }
-    let page = read_page(game, &pages)?;
-    pages.push(Remembered {
-        game_id: game.id.clone(),
-        at: Instant::now(),
-        page: page.clone(),
-    });
-    Ok(page)
+    page_with(&game.id, || read_page(game))
 }
 
-/// Reads the game's page from the wiki; `_held` is the memo's lock, held meanwhile.
-fn read_page(game: &Game, _held: &MutexGuard<'_, Vec<Remembered>>) -> Result<Option<Page>> {
+fn page_with(game_id: &str, fetch: impl FnOnce() -> Result<Option<Page>>) -> Result<Option<Page>> {
+    let guard = {
+        let mut cache = PAGES.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            cache
+                .remembered
+                .retain(|remembered| remembered.at.elapsed() < PAGE_LIFE);
+            if let Some(remembered) = cache
+                .remembered
+                .iter()
+                .find(|remembered| remembered.game_id == game_id)
+            {
+                return Ok(remembered.page.clone());
+            }
+            if cache.in_flight.iter().any(|id| id == game_id) {
+                cache = PAGE_DONE
+                    .wait(cache)
+                    .unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
+            cache.in_flight.push(game_id.to_owned());
+            break InFlightGuard {
+                game_id: game_id.to_owned(),
+                done: false,
+            };
+        }
+    };
+    let page = fetch()?;
+    Ok(guard.finish(page))
+}
+
+/// Reads the game's page from the wiki without holding `PAGES`.
+fn read_page(game: &Game) -> Result<Option<Page>> {
     let Some(title) = find_page(game)? else {
         return Ok(None);
     };
@@ -595,6 +656,40 @@ mod tests {
         assert_eq!(
             game_data(r"{{Game data/saves|Windows|{{p|game}}\save"),
             (vec![path("Windows", r"{{p|game}}\save")], Vec::new())
+        );
+    }
+
+    #[test]
+    fn page_cache_coalesces_concurrent_lookups_for_same_game() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let id = format!("test-singleflight-{}", std::process::id());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let id = id.clone();
+                let calls = Arc::clone(&calls);
+                std::thread::spawn(move || {
+                    page_with(&id, || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(30));
+                        Ok(Some(Page {
+                            title: "Sample".into(),
+                            wikitext: "body".into(),
+                        }))
+                    })
+                    .unwrap()
+                })
+            })
+            .collect();
+        for worker in workers {
+            assert_eq!(worker.join().unwrap().unwrap().title, "Sample");
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "concurrent callers for the same game must share one fetch"
         );
     }
 }

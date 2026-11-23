@@ -21,7 +21,8 @@
 //!   kept (`restores`, saved with the open sessions) and put back when the game's session ends,
 //!   or after `DISPLAY_WAIT` if the game never shows (another program runs, it failed to start).
 //!   Only one game's changes at a time, and none during My PC's mode trial. A change an earlier
-//!   run left is put back at start, unless its game still runs.
+//!   run left is put back after the first live process check confirms its game is no longer
+//!   running, so restarting Game Manager mid-session does not revert the display prematurely.
 //! - **The displays** the card lists are read when the Overview shows them, and again after a
 //!   change (`request_displays`).
 
@@ -81,12 +82,18 @@ pub(crate) struct PlayTracking {
     /// They were read (or couldn't be): a desktop shortcut's game waits for them.
     pub choices_ready: bool,
     /// The displays the While playing card lists: `None` until read (again).
-    pub displays: Option<Result<Vec<Display>, String>>,
-    displays_pending: bool,
+    pub displays: crate::async_cache::AsyncSlot<Result<Vec<Display>, String>>,
     /// Display settings being applied before their game starts.
     applying: HashSet<String>,
+    /// Display settings currently being put back in the background.
+    pub(crate) restoring: HashSet<String>,
     /// What Play changed on a display, by game, until it is put back; saved with the sessions.
     restores: BTreeMap<String, DisplayRestore>,
+    /// Leftover display restores loaded from disk waiting for the first live process poll
+    /// (once games are known) before deciding whether their game is still running.
+    pub(crate) startup_restores: HashSet<String>,
+    /// Whether at least one live process poll has completed since startup.
+    seen_once: bool,
     /// Each change's token, so the wait of an earlier one does nothing.
     restore_tokens: HashMap<String, u64>,
     changes: u64,
@@ -110,9 +117,7 @@ impl PlayTracking {
 
     /// The displays are read again when next shown (a change, another page).
     pub(crate) fn forget_displays(&mut self) {
-        if !self.displays_pending {
-            self.displays = None;
-        }
+        self.displays.clear();
     }
 
     /// The seconds a game was played in all, the session going on included.
@@ -150,23 +155,25 @@ pub(crate) enum PlayMessage {
     Seen(u64, Result<Vec<Seen>, String>),
     Saved(Result<History, String>),
     ReadSteam,
-    SteamRead(BTreeMap<u32, SteamPlay>),
+    /// Updated Steam playtimes (`None` on a transient VDF read error so existing data is kept).
+    SteamRead(Option<BTreeMap<u32, SteamPlay>>),
     /// The games' display choices, read at start.
     ChoicesLoaded(Result<BTreeMap<String, DisplayChoice>, String>),
-    DisplaysRead(Result<Vec<Display>, String>),
+    DisplaysRead(u64, Result<Vec<Display>, String>),
     /// A game's display choice changed on its card (`None`: don't change the display).
     SetChoice(String, Option<DisplayChoice>),
     ChoiceSaved(Result<(), String>),
-    /// A game's display settings were applied (what changed), or what failed: now it starts.
+    /// A game's display settings were applied (what changed, plus any error): now it starts.
     DisplayApplied {
         id: String,
         option: Option<usize>,
-        result: Result<Option<DisplayRestore>, String>,
+        restore: Option<DisplayRestore>,
+        error: Option<String>,
     },
     /// The wait of the change with this token is over: put it back unless its game runs.
     DisplayWaited(String, u64),
-    /// A game's display settings were put back, or what failed; the game's name.
-    DisplayRestored(String, Result<(), String>),
+    /// A game's display settings were put back, or what failed; the game's id and name.
+    DisplayRestored(String, String, Result<(), String>),
 }
 
 impl From<PlayMessage> for Message {
@@ -207,6 +214,12 @@ impl GameManager {
         });
     }
 
+    /// Whether `self.games` is populated (or the initial scan finished empty) so process matching
+    /// can safely judge whether leftover startup display restores still belong to a running game.
+    fn startup_games_known(&self) -> bool {
+        !self.games.is_empty() || !self.scanning
+    }
+
     pub(crate) fn handle_play(&mut self, message: PlayMessage, context: &Ctx<Message>) {
         match message {
             PlayMessage::Loaded(Ok((history, steam))) => {
@@ -216,19 +229,10 @@ impl GameManager {
                 state.steam = steam;
                 state.ready = true;
                 state.remerge();
-                // Display changes an earlier run left: kept while their game still runs (put back
-                // when it ends), else put back now.
-                let (running, done): (BTreeMap<_, _>, BTreeMap<_, _>) = history
-                    .displays
-                    .into_iter()
-                    .partition(|(id, _)| state.tracker.is_running(id));
-                state.restores = running;
-                if !done.is_empty() {
-                    for (id, restore) in done {
-                        self.put_back(&id, restore, context);
-                    }
-                    self.save_play(context);
-                }
+                // Keep leftover display restores until a live process poll (with games known)
+                // confirms whether their game is still running.
+                state.startup_restores = history.displays.keys().cloned().collect();
+                state.restores = history.displays;
                 self.tidy_view();
                 self.rewatch(context);
                 self.play.token += 1;
@@ -242,15 +246,54 @@ impl GameManager {
             }
             PlayMessage::Watching(watch) => {
                 self.play.watch = watch;
+                let need_startup_poll = !self.play.seen_once
+                    || (!self.play.startup_restores.is_empty() && self.startup_games_known());
+                if need_startup_poll
+                    && !self.play.looking
+                    && (!self.play.watch.is_empty() || !self.play.tracker.open().is_empty())
+                {
+                    // Advance token so any pending `Tick` timer from `Loaded` is invalidated
+                    // instead of spawning a duplicate permanent polling chain.
+                    self.play.token += 1;
+                    self.play.looking = true;
+                    let token = self.play.token;
+                    let watch = Arc::clone(&self.play.watch);
+                    context.spawn_background(move || {
+                        PlayMessage::Seen(token, play::running(&watch).map_err(|e| e.to_string()))
+                            .into()
+                    });
+                }
                 context.quiet();
             }
             PlayMessage::Tick(token) => {
                 context.quiet();
+                let games_known = self.startup_games_known();
                 let state = &mut self.play;
                 if token != state.token || state.looking {
                     return;
                 }
                 if state.watch.is_empty() && state.tracker.open().is_empty() {
+                    let mut should_save = false;
+                    if games_known && !state.startup_restores.is_empty() {
+                        let pending = std::mem::take(&mut state.startup_restores);
+                        let mut leftover = Vec::new();
+                        for id in pending {
+                            if let Some(restore) = state.restores.remove(&id) {
+                                leftover.push((id, restore));
+                            }
+                        }
+                        if !leftover.is_empty() {
+                            for (id, restore) in leftover {
+                                self.put_back(&id, restore, context);
+                            }
+                            should_save = true;
+                        }
+                    }
+                    let retry_unsaved = !self.play.unsaved.is_empty()
+                        && local_time::now().saturating_sub(self.play.last_saved) >= SAVE_EVERY;
+                    if should_save || retry_unsaved {
+                        self.save_play(context);
+                    }
                     tick(token, context);
                     return;
                 }
@@ -292,14 +335,13 @@ impl GameManager {
             }
             PlayMessage::ReadSteam => {
                 context.quiet();
-                context.spawn_background(|| {
-                    PlayMessage::SteamRead(play::steam_play().unwrap_or_default()).into()
-                });
+                context.spawn_background(|| PlayMessage::SteamRead(play::steam_play().ok()).into());
             }
-            PlayMessage::SteamRead(steam) => {
+            PlayMessage::SteamRead(Some(steam)) => {
                 self.play.steam = steam;
                 self.play.remerge();
             }
+            PlayMessage::SteamRead(None) => context.quiet(),
             PlayMessage::ChoicesLoaded(Ok(choices)) => {
                 self.play.display_choices = choices;
                 self.play.choices_ready = true;
@@ -310,9 +352,10 @@ impl GameManager {
             }
             PlayMessage::ChoiceSaved(Err(error)) => self.error = Some(error),
             PlayMessage::ChoiceSaved(Ok(())) => context.quiet(),
-            PlayMessage::DisplaysRead(displays) => {
-                self.play.displays_pending = false;
-                self.play.displays = Some(displays);
+            PlayMessage::DisplaysRead(generation, displays) => {
+                if !self.play.displays.finish(generation, displays) {
+                    context.quiet();
+                }
             }
             PlayMessage::SetChoice(id, choice) => {
                 let choices = &mut self.play.display_choices;
@@ -330,8 +373,13 @@ impl GameManager {
                     PlayMessage::ChoiceSaved(saved).into()
                 });
             }
-            PlayMessage::DisplayApplied { id, option, result } => {
-                self.display_applied(&id, option, result, context);
+            PlayMessage::DisplayApplied {
+                id,
+                option,
+                restore,
+                error,
+            } => {
+                self.display_applied(&id, option, restore, error, context);
             }
             PlayMessage::DisplayWaited(id, token) => {
                 let state = &mut self.play;
@@ -344,7 +392,8 @@ impl GameManager {
                     self.save_play(context);
                 }
             }
-            PlayMessage::DisplayRestored(name, result) => {
+            PlayMessage::DisplayRestored(id, name, result) => {
+                self.play.restoring.remove(&id);
                 self.displays_changed(context);
                 if let Err(error) = result {
                     self.error = Some(format!(
@@ -358,21 +407,20 @@ impl GameManager {
     /// The selected game's displays for its While playing card, read in the background while
     /// the Overview shows and they aren't known.
     pub(crate) fn request_displays(&mut self, context: &Ctx<Message>) {
-        let state = &self.play;
         if self.page != Page::Game
             || self.tab != GameTab::Overview
-            || state.displays.is_some()
-            || state.displays_pending
             || self
                 .selected_game()
                 .is_none_or(|game| game.program.is_none())
         {
             return;
         }
-        self.play.displays_pending = true;
-        context.spawn_background(|| {
+        let Some(generation) = self.play.displays.begin() else {
+            return;
+        };
+        context.spawn_background(move || {
             let displays = pc::displays().map_err(|e| e.to_string());
-            PlayMessage::DisplaysRead(displays).into()
+            PlayMessage::DisplaysRead(generation, displays).into()
         });
     }
 
@@ -393,12 +441,31 @@ impl GameManager {
             return Ok(false);
         };
         // Without its program the game's end can't be seen; already changed for this game (it
-        // was started and hasn't shown yet): as it is.
-        if game.program.is_none() || !state.ready || state.restores.contains_key(id) {
+        // was started and hasn't shown yet): claim any startup restore so the first poll won't
+        // revert it mid-launch, and start a fresh wait timer.
+        if game.program.is_none() || !state.ready {
+            return Ok(false);
+        }
+        if state.restores.contains_key(id) {
+            if self.play.startup_restores.remove(id) {
+                self.play.changes += 1;
+                let token = self.play.changes;
+                self.play.restore_tokens.insert(id.to_owned(), token);
+                context.after(
+                    DISPLAY_WAIT,
+                    PlayMessage::DisplayWaited(id.to_owned(), token).into(),
+                );
+            }
             return Ok(false);
         }
         let name = &game.name;
-        if let Some(other) = state.restores.keys().chain(&state.applying).next() {
+        if let Some(other) = state
+            .restores
+            .keys()
+            .chain(&state.applying)
+            .chain(&state.restoring)
+            .next()
+        {
             return Err(format!(
                 "{name} started without its display settings: {}'s are still on.",
                 self.game_name(other)
@@ -413,45 +480,53 @@ impl GameManager {
         self.launching = Some(id.to_owned());
         let id = id.to_owned();
         context.spawn_background(move || {
-            let result = display::apply(&choice).map_err(|e| e.to_string());
-            PlayMessage::DisplayApplied { id, option, result }.into()
+            let outcome = display::apply(&id, &choice);
+            PlayMessage::DisplayApplied {
+                id,
+                option,
+                restore: outcome.restore,
+                error: outcome.error.map(|e| e.to_string()),
+            }
+            .into()
         });
         Ok(true)
     }
 
-    /// A game's display settings are on (or failed): keep what changed, start the game, and put
-    /// them back if it didn't start.
+    /// A game's display settings are on (or failed): keep what changed (including a partial HDR
+    /// restore whose rollback failed), start the game, and put them back if it didn't start.
     fn display_applied(
         &mut self,
         id: &str,
         option: Option<usize>,
-        result: Result<Option<DisplayRestore>, String>,
+        restore: Option<DisplayRestore>,
+        error: Option<String>,
         context: &Ctx<Message>,
     ) {
         self.play.applying.remove(id);
         if self.launching.as_deref() == Some(id) {
             self.launching = None;
         }
-        let failed = match result {
-            Ok(Some(restore)) => {
-                let state = &mut self.play;
-                state.changes += 1;
-                state.restore_tokens.insert(id.to_owned(), state.changes);
-                state.restores.insert(id.to_owned(), restore);
-                context.after(
-                    DISPLAY_WAIT,
-                    PlayMessage::DisplayWaited(id.to_owned(), state.changes).into(),
-                );
-                self.save_play(context);
-                self.displays_changed(context);
-                None
-            }
-            Ok(None) => None,
-            Err(error) => Some(format!(
+        if let Some(restore) = restore {
+            let state = &mut self.play;
+            state.changes += 1;
+            state.restore_tokens.insert(id.to_owned(), state.changes);
+            state.restores.insert(id.to_owned(), restore);
+            context.after(
+                DISPLAY_WAIT,
+                PlayMessage::DisplayWaited(id.to_owned(), state.changes).into(),
+            );
+            self.save_play(context);
+            self.displays_changed(context);
+        } else if error.is_some() {
+            // Ensure any crash-recovery HDR entry written before a failed switch is cleared on disk.
+            self.save_play(context);
+        }
+        let failed = error.map(|error| {
+            format!(
                 "{} started without its display settings: {error}",
                 self.game_name(id)
-            )),
-        };
+            )
+        });
         if self.start_game(id, option, context) {
             if failed.is_some() {
                 self.error = failed;
@@ -465,10 +540,12 @@ impl GameManager {
     /// Puts back what Play changed on a display for a game, in the background.
     fn put_back(&mut self, id: &str, restore: DisplayRestore, context: &Ctx<Message>) {
         self.play.restore_tokens.remove(id);
+        self.play.restoring.insert(id.to_owned());
+        let game_id = id.to_owned();
         let name = self.game_name(id);
         context.spawn_background(move || {
             let result = display::restore(&restore).map_err(|e| e.to_string());
-            PlayMessage::DisplayRestored(name, result).into()
+            PlayMessage::DisplayRestored(game_id, name, result).into()
         });
     }
 
@@ -502,6 +579,7 @@ impl GameManager {
             return;
         };
         let now = local_time::now();
+        self.play.seen_once = true;
         let events = self.play.tracker.observe(now, &seen);
         let mut steam_ended = false;
         for event in &events {
@@ -514,7 +592,7 @@ impl GameManager {
                 Event::Ended(finished) => {
                     play::add(&mut self.play.totals, finished);
                     self.play.unsaved.push(finished.clone());
-                    steam_ended |= finished.game.starts_with("steam:");
+                    steam_ended |= gm_core::steam::is_steam_id(&finished.game);
                     // Its display settings go back now (saved below, with the session).
                     if let Some(restore) = self.play.restores.remove(&finished.game) {
                         self.put_back(&finished.game, restore, context);
@@ -526,6 +604,24 @@ impl GameManager {
                 }
             }
         }
+        let mut restored_leftovers = false;
+        if self.startup_games_known() && !self.play.startup_restores.is_empty() {
+            let pending = std::mem::take(&mut self.play.startup_restores);
+            let mut done = Vec::new();
+            for id in pending {
+                if !self.play.tracker.is_running(&id)
+                    && let Some(restore) = self.play.restores.remove(&id)
+                {
+                    done.push((id, restore));
+                }
+            }
+            if !done.is_empty() {
+                restored_leftovers = true;
+                for (id, restore) in done {
+                    self.put_back(&id, restore, context);
+                }
+            }
+        }
         if !events.is_empty() {
             self.play.remerge();
         }
@@ -533,7 +629,8 @@ impl GameManager {
             context.after(STEAM_AFTER, PlayMessage::ReadSteam.into());
         }
         let due = !events.is_empty()
-            || (!self.play.tracker.open().is_empty()
+            || restored_leftovers
+            || ((!self.play.tracker.open().is_empty() || !self.play.unsaved.is_empty())
                 && now.saturating_sub(self.play.last_saved) >= SAVE_EVERY);
         if due {
             self.save_play(context);
@@ -543,7 +640,7 @@ impl GameManager {
             .selected
             .as_deref()
             .is_some_and(|id| self.play.is_running(id));
-        if events.is_empty() && !(due && selected_running) {
+        if events.is_empty() && !restored_leftovers && !(due && selected_running) {
             context.quiet();
         }
     }
@@ -561,11 +658,13 @@ impl GameManager {
         let open = state.tracker.open().clone();
         let finished = state.in_flight.clone();
         let displays = state.restores.clone();
+        let applying = state.applying.clone();
         context.spawn_background(move || {
             let changes = play::Changes {
                 open: &open,
                 finished: &finished,
                 displays: &displays,
+                applying: &applying,
             };
             PlayMessage::Saved(play::save(&changes).map_err(|e| e.to_string())).into()
         });
@@ -650,5 +749,190 @@ mod tests {
         assert_eq!(day_label(day(2025, 12, 31), day(2026, 1, 2)), "2 days ago");
         // A clock set back: today.
         assert_eq!(day_label(day(2026, 11, 20), today), "Today");
+    }
+
+    fn restore_entry(display: &str) -> DisplayRestore {
+        DisplayRestore {
+            display: display.to_owned(),
+            name: "Main".to_owned(),
+            hdr_before: Some(false),
+            mode: None,
+        }
+    }
+
+    #[test]
+    fn startup_leftover_restores_wait_for_first_seen_and_keep_running_game() {
+        use crate::shell::App;
+        use crate::test_game;
+        use gm_core::Store;
+        use std::path::PathBuf;
+
+        let ctx = Ctx::headless();
+        let mut app = GameManager::for_test();
+        let running_game = test_game("steam:10", "Running", Store::Steam);
+        let closed_game = test_game("steam:20", "Closed", Store::Steam);
+        app.games = vec![running_game.clone(), closed_game.clone()];
+
+        let mut history = History::default();
+        history
+            .displays
+            .insert("steam:10".into(), restore_entry("DISP1"));
+        history
+            .displays
+            .insert("steam:20".into(), restore_entry("DISP2"));
+
+        // Loading play history must NOT immediately revert displays before the first live poll.
+        app.update(
+            PlayMessage::Loaded(Ok((history, BTreeMap::new()))).into(),
+            &ctx,
+        );
+        assert_eq!(app.play.startup_restores.len(), 2);
+        assert_eq!(app.play.restores.len(), 2);
+        assert!(app.play.restoring.is_empty());
+
+        // Watching bumps token before immediate poll so Loaded's earlier Tick timer is invalidated.
+        let loaded_token = app.play.token;
+        app.update(
+            PlayMessage::Watching(Arc::new(Watchlist::new(&app.games, &BTreeMap::new()))).into(),
+            &ctx,
+        );
+        let token = app.play.token;
+        assert!(
+            token > loaded_token,
+            "immediate poll must invalidate Loaded's pending Tick"
+        );
+        // Stale Tick from Loaded does nothing.
+        let _ = ctx.take_spawn_counts();
+        app.update(PlayMessage::Tick(loaded_token).into(), &ctx);
+        assert_eq!(ctx.take_spawn_counts().0, 0);
+
+        // First live poll reports steam:10 running and steam:20 gone.
+        let seen = vec![Seen {
+            game: "steam:10".into(),
+            pid: 4242,
+            created: 1_700_000_000,
+            program: PathBuf::from(r"C:\Games\Running\game.exe"),
+        }];
+        app.update(PlayMessage::Seen(token, Ok(seen)).into(), &ctx);
+
+        assert!(app.play.startup_restores.is_empty());
+        assert!(app.play.seen_once);
+        // Running game keeps its DisplayRestore; closed game was handed off to restore.
+        assert!(app.play.restores.contains_key("steam:10"));
+        assert!(!app.play.restores.contains_key("steam:20"));
+        assert!(app.play.restoring.contains("steam:20"));
+    }
+
+    #[test]
+    fn failed_save_retries_unsaved_sessions_after_game_closes() {
+        use crate::shell::App;
+        use crate::test_game;
+        use gm_core::Store;
+        use std::path::PathBuf;
+
+        let ctx = Ctx::headless();
+        let mut app = GameManager::for_test();
+        app.games = vec![test_game("steam:10", "Alpha", Store::Steam)];
+        app.update(
+            PlayMessage::Loaded(Ok((History::default(), BTreeMap::new()))).into(),
+            &ctx,
+        );
+        let token = app.play.token;
+
+        // Game starts, then exits -> queued into in_flight for saving.
+        let seen = vec![Seen {
+            game: "steam:10".into(),
+            pid: 99,
+            created: 1_700_000_000,
+            program: PathBuf::from(r"C:\Games\Alpha\game.exe"),
+        }];
+        app.update(PlayMessage::Seen(token, Ok(seen)).into(), &ctx);
+        assert!(app.play.is_running("steam:10"));
+        app.update(PlayMessage::Saved(Ok(History::default())).into(), &ctx);
+
+        // Game exits -> session ends and save starts.
+        app.update(PlayMessage::Seen(token, Ok(Vec::new())).into(), &ctx);
+        assert!(!app.play.is_running("steam:10"));
+        assert!(app.play.saving);
+        assert_eq!(app.play.in_flight.len(), 1);
+
+        // Transient save error returns the finished session to `unsaved`.
+        app.update(
+            PlayMessage::Saved(Err("sharing violation".into())).into(),
+            &ctx,
+        );
+        assert!(!app.play.saving);
+        assert_eq!(app.play.unsaved.len(), 1);
+        assert!(app.play.tracker.open().is_empty());
+
+        // Once SAVE_EVERY has elapsed, the next empty Seen poll MUST retry saving `unsaved`.
+        app.play.last_saved = 0;
+        let _ = ctx.take_spawn_counts();
+        app.update(PlayMessage::Seen(token, Ok(Vec::new())).into(), &ctx);
+        assert!(app.play.saving);
+        assert_eq!(app.play.in_flight.len(), 1);
+        assert!(app.play.unsaved.is_empty());
+        assert_eq!(ctx.take_spawn_counts().0, 1);
+    }
+
+    #[test]
+    fn transient_steam_read_error_preserves_existing_steam_playtime() {
+        use crate::shell::App;
+
+        let ctx = Ctx::headless();
+        let mut app = GameManager::for_test();
+        let steam = BTreeMap::from([(
+            220,
+            SteamPlay {
+                last_played: 1_700_000_000,
+                minutes: 60,
+            },
+        )]);
+        app.update(
+            PlayMessage::Loaded(Ok((History::default(), steam))).into(),
+            &ctx,
+        );
+        assert_eq!(app.play.seconds("steam:220"), 3600);
+
+        // A failed Steam VDF read sends `None` and must NOT wipe known Steam playtimes.
+        app.update(PlayMessage::SteamRead(None).into(), &ctx);
+        assert_eq!(app.play.seconds("steam:220"), 3600);
+    }
+
+    #[test]
+    fn partial_hdr_restore_on_failed_mode_switch_is_retained_and_queued_for_restore() {
+        use crate::shell::App;
+        use crate::test_game;
+        use gm_core::Store;
+
+        let ctx = Ctx::headless();
+        let mut app = GameManager::for_test();
+        let mut game = test_game("steam:10", "Alpha", Store::Steam);
+        // Invalid URI ensures `start_game` fails deterministically without launching anything,
+        // triggering immediate `put_back` of the partial HDR restore.
+        game.launch = gm_core::Launch::Uri(String::new());
+        app.games = vec![game];
+        app.play.applying.insert("steam:10".into());
+
+        let hdr_restore = DisplayRestore {
+            display: "tv".into(),
+            name: "TV".into(),
+            hdr_before: Some(false),
+            mode: None,
+        };
+        app.update(
+            PlayMessage::DisplayApplied {
+                id: "steam:10".into(),
+                option: None,
+                restore: Some(hdr_restore),
+                error: Some("mode refused".into()),
+            }
+            .into(),
+            &ctx,
+        );
+        // Because the launch itself did not start, `display_applied` immediately started putting
+        // HDR back instead of dropping the partial restore record.
+        assert!(!app.play.applying.contains("steam:10"));
+        assert!(app.play.restoring.contains("steam:10"));
     }
 }

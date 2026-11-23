@@ -17,6 +17,8 @@
 //!   `UpscalerState::row` says which card shows "Working…". A swap downloads what the cache lacks,
 //!   so the cache is read again after each job.
 
+use crate::app_view::Modal;
+use crate::async_cache::{AsyncMap, AsyncSlot};
 use crate::dlss_override_view::{OverrideDraft, OverrideLibrary};
 use crate::mods_view::{ModDialog, ModKind, shown_path, with_update};
 use crate::shell::ctx::Ctx;
@@ -26,18 +28,18 @@ use crate::ui::widgets::{
     busy_width, button, card, card_header_with, error_card, hint, remove_button, working,
     working_button,
 };
-use crate::{GameManager, Message};
+use crate::{GameManager, Message, Page};
 use gm_core::Game;
 use gm_core::mods::dlss_override::OverrideState;
-use gm_core::mods::upscalers::{self, Available, Catalog, Downloaded, Found, State};
+use gm_core::mods::upscalers::{self, Available, Catalog, Downloaded, Found, Kind, State};
+use gm_core::pc::GpuVendor;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// What the Upscalers tab and page show.
 #[derive(Default)]
 pub(crate) struct UpscalerState {
-    /// The DLLs found in each game's folder, by id, once scanned.
-    pub found: HashMap<String, Vec<Found>>,
-    pub pending: HashSet<String>,
+    /// The DLLs found in each game's folder, by id, once scanned (generation-guarded).
+    pub found: AsyncMap<String, Vec<Found>>,
     /// The tab shows (kept while switching games).
     pub open: bool,
     /// The kinds, their versions and the cache, once read (`Err`: what failed).
@@ -49,16 +51,26 @@ pub(crate) struct UpscalerState {
     pub row: Option<String>,
     /// The panel's download running: kind and version.
     pub download: Option<(String, String)>,
+    /// Bumped when a panel download starts so unrelated cache refreshes never clear `download`.
+    pub download_gen: u64,
     /// The Versions section is unfolded.
     pub versions_open: bool,
     /// The Versions section's kinds shown unfolded, by id.
     pub unfolded: HashSet<String>,
     /// NVIDIA's override settings and the driver's facts, read once at start (`Ok(None)`: no
     /// NVIDIA driver, and no NVIDIA overrides tab).
-    pub driver: Option<Result<Option<OverrideLibrary>, String>>,
-    pub driver_pending: bool,
+    pub driver: AsyncSlot<Result<Option<OverrideLibrary>, String>>,
     /// The NVIDIA overrides tab's draft, for the game it was made for.
     pub overrides: Option<OverrideDraft>,
+    /// Bumped each time a new override draft is created so older profile reads are dropped.
+    pub overrides_gen: u64,
+}
+
+impl UpscalerState {
+    /// Drops cached per-game DLL scans and invalidates any in-flight scans.
+    pub fn clear_found(&mut self) {
+        self.found.clear();
+    }
 }
 
 /// The kinds, every kind's versions (newest first) with what GitHub could not list, and the
@@ -109,8 +121,8 @@ pub(crate) enum UpscalerMessage {
     KindToggled(String),
     /// The kinds, their versions and the cache, or what failed.
     LibraryLoaded(Result<UpscalerLibrary, String>),
-    /// A game's upscaler DLLs, by id.
-    Scanned(String, Vec<Found>),
+    /// A game's upscaler DLLs, by scan generation and id.
+    Scanned(u64, String, Vec<Found>),
     /// A row's drop-down: its key and the version's index; `None` is ignored.
     VersionChosen(String, Option<usize>),
     /// Swaps the row's DLLs for the version picked.
@@ -123,14 +135,18 @@ pub(crate) enum UpscalerMessage {
     /// Versions' Download and Delete: kind and version.
     Download(String, String),
     Delete(String, String),
-    /// The cache after a download, a delete or a mod job, or what failed.
-    DownloadsChanged(Result<Vec<Downloaded>, String>),
+    /// The cache after a download (`Some(download_gen)`), a delete or a mod job (`None`).
+    DownloadsChanged {
+        download_gen: Option<u64>,
+        downloaded: Result<Vec<Downloaded>, String>,
+    },
     OpenCacheFolder,
     /// NVIDIA's override settings and the driver's facts, or what failed (`dlss_override_view.rs`).
-    DriverLoaded(Result<Option<OverrideLibrary>, String>),
+    DriverLoaded(u64, Result<Option<OverrideLibrary>, String>),
     ShowOverridesInfo,
-    /// A game's driver profile for the NVIDIA overrides tab, by id (`None`: no NVIDIA driver).
-    OverridesLoaded(String, Result<Option<OverrideState>, String>),
+    /// A game's driver profile for the NVIDIA overrides tab, by draft generation and id (`None`:
+    /// no NVIDIA driver).
+    OverridesLoaded(u64, String, Result<Option<OverrideState>, String>),
     /// A setting's drop-down in the tab: its id and the index picked (0 is "Original"); `None`
     /// is ignored.
     OverrideChosen(u32, Option<usize>),
@@ -141,7 +157,7 @@ pub(crate) enum UpscalerMessage {
 
 impl From<UpscalerMessage> for Message {
     fn from(message: UpscalerMessage) -> Self {
-        Message::Upscalers(message)
+        Message::Upscalers(Box::new(message))
     }
 }
 
@@ -179,9 +195,10 @@ impl GameManager {
                 self.upscalers.library_pending = false;
                 self.upscalers.library = Some(library);
             }
-            UpscalerMessage::Scanned(id, found) => {
-                self.upscalers.pending.remove(&id);
-                self.upscalers.found.insert(id, found);
+            UpscalerMessage::Scanned(generation, id, found) => {
+                if !self.upscalers.found.finish(id, generation, found) {
+                    context.quiet();
+                }
             }
             UpscalerMessage::VersionChosen(key, Some(index)) => {
                 self.upscalers.choice.insert(key, index);
@@ -219,12 +236,15 @@ impl GameManager {
                     )
                 });
             }
-            UpscalerMessage::ShowInfo => self.mod_dialog = Some(ModDialog::UpscalerInfo),
+            UpscalerMessage::ShowInfo => self.modal = Some(Modal::Mod(ModDialog::UpscalerInfo)),
             UpscalerMessage::VersionsToggled => {
                 self.upscalers.versions_open.toggle();
             }
             UpscalerMessage::Refresh => self.load_upscaler_library(true, context),
             UpscalerMessage::Download(kind, version) => {
+                if self.upscalers.download.is_some() {
+                    return;
+                }
                 let Some(Ok(library)) = &self.upscalers.library else {
                     return;
                 };
@@ -239,12 +259,18 @@ impl GameManager {
                 ) else {
                     return;
                 };
+                self.upscalers.download_gen += 1;
+                let download_gen = self.upscalers.download_gen;
                 self.upscalers.download = Some((kind, version));
                 context.spawn_background(move || {
                     let done = upscalers::download(&found_kind, &available)
                         .map(|()| upscalers::downloaded())
                         .map_err(|e| e.to_string());
-                    UpscalerMessage::DownloadsChanged(done).into()
+                    UpscalerMessage::DownloadsChanged {
+                        download_gen: Some(download_gen),
+                        downloaded: done,
+                    }
+                    .into()
                 });
             }
             UpscalerMessage::Delete(kind, version) => {
@@ -252,11 +278,20 @@ impl GameManager {
                     let done = upscalers::delete_download(&kind, &version)
                         .map(|()| upscalers::downloaded())
                         .map_err(|e| e.to_string());
-                    UpscalerMessage::DownloadsChanged(done).into()
+                    UpscalerMessage::DownloadsChanged {
+                        download_gen: None,
+                        downloaded: done,
+                    }
+                    .into()
                 });
             }
-            UpscalerMessage::DownloadsChanged(downloaded) => {
-                self.upscalers.download = None;
+            UpscalerMessage::DownloadsChanged {
+                download_gen,
+                downloaded,
+            } => {
+                if download_gen == Some(self.upscalers.download_gen) {
+                    self.upscalers.download = None;
+                }
                 match downloaded {
                     Ok(downloaded) => {
                         if let Some(Ok(library)) = &mut self.upscalers.library {
@@ -272,7 +307,7 @@ impl GameManager {
                     .err()
                     .map(|e| e.to_string());
             }
-            message @ (UpscalerMessage::DriverLoaded(_)
+            message @ (UpscalerMessage::DriverLoaded(..)
             | UpscalerMessage::ShowOverridesInfo
             | UpscalerMessage::OverridesLoaded(..)
             | UpscalerMessage::OverrideChosen(..)
@@ -284,12 +319,16 @@ impl GameManager {
     /// After a mod job: the rows' state may have changed, and a swap may have downloaded; saved
     /// overrides are read back from the profile (a new draft).
     pub(crate) fn upscaler_job_done(&mut self, context: &Ctx<Message>) {
-        self.upscalers.found.clear();
+        self.upscalers.clear_found();
         self.upscalers.row = None;
         self.upscalers.overrides = None;
         if matches!(self.upscalers.library, Some(Ok(_))) {
             context.spawn_background(|| {
-                UpscalerMessage::DownloadsChanged(Ok(upscalers::downloaded())).into()
+                UpscalerMessage::DownloadsChanged {
+                    download_gen: None,
+                    downloaded: Ok(upscalers::downloaded()),
+                }
+                .into()
             });
         }
     }
@@ -306,26 +345,30 @@ impl GameManager {
     /// While the Upscalers or NVIDIA overrides tab is open: the library once, and the selected
     /// game's DLLs.
     pub(crate) fn request_upscalers(&mut self, context: &Ctx<Message>) {
-        if !self.upscalers.open {
+        if self.page != Page::Game || !self.upscalers.open {
             return;
         }
         if self.upscalers.library.is_none() {
             self.load_upscaler_library(false, context);
         }
         self.request_driver(context);
-        let Some(game) = self.selected_game() else {
+        let Some(id) = self.selected.as_deref() else {
             return;
         };
-        if self.upscalers.found.contains_key(&game.id) || self.upscalers.pending.contains(&game.id)
-        {
+        if !self.upscalers.found.needs_fetch(id) {
             return;
         }
-        let (game, mods) = (game.clone(), self.mods.clone());
-        self.upscalers.pending.insert(game.id.clone());
+        let Some(game) = self.selected_game().cloned() else {
+            return;
+        };
+        let Some(generation) = self.upscalers.found.begin(game.id.clone()) else {
+            return;
+        };
+        let mods = self.mods.clone();
         context.spawn_background(move || {
             let found = upscalers::catalog()
                 .map_or_default(|catalog| upscalers::scan(&game, &catalog, &mods));
-            UpscalerMessage::Scanned(game.id, found).into()
+            UpscalerMessage::Scanned(generation, game.id, found).into()
         });
     }
 
@@ -421,7 +464,7 @@ impl GameManager {
         };
         let kind = library.and_then(|library| library.catalog.kind(&found.kind));
         let name = kind.map_or(found.kind.as_str(), |kind| kind.name.as_str());
-        let vendor = kind.map_or("", |kind| kind.vendor.as_str());
+        let vendor = kind.map(Kind::gpu_vendor);
         let version = found.version.as_deref().unwrap_or("unknown version");
         let mut state = match &found.state {
             State::Game => format!("{version}, the game's"),
@@ -530,10 +573,10 @@ impl GameManager {
             .enabled(restorable && !busy)
             .on_click(UpscalerMessage::Restore(key).into());
         let tint = match vendor {
-            "NVIDIA" => theme::green(),
-            "AMD" => theme::red(),
-            "Intel" => theme::blue(),
-            _ => theme::slate(),
+            Some(GpuVendor::Nvidia) => theme::green(),
+            Some(GpuVendor::Amd) => theme::red(),
+            Some(GpuVendor::Intel) => theme::blue(),
+            Some(GpuVendor::Other) | None => theme::slate(),
         };
         // A swapped DLL with a newer version that fits: said beside its state.
         let update = kind
@@ -557,5 +600,104 @@ impl GameManager {
             ),
             hint(place),
         ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::App;
+    use gm_core::mods::ModsFile;
+    use gm_core::mods::upscalers::Version;
+
+    #[test]
+    fn megabytes_and_library_labels_format_cached_and_remote_versions() {
+        assert_eq!(megabytes(1), "1 MB");
+        assert_eq!(megabytes(12_500_000), "13 MB");
+
+        let library = UpscalerLibrary {
+            catalog: Catalog::default(),
+            versions: BTreeMap::new(),
+            failed: Vec::new(),
+            downloaded: vec![Downloaded {
+                kind: "dlss".into(),
+                version: "3.8.10".into(),
+                files: vec!["nvngx_dlss.dll".into()],
+                size: 45_000_000,
+                dll_version: Some("3.8.10.0".into()),
+            }],
+        };
+        let cached_avail = Available {
+            tag: "3.8.10".into(),
+            version: Version::parse("3.8.10").unwrap(),
+            asset: Some(("https://example.invalid/dlss.zip".into(), 45_000_000)),
+        };
+        assert_eq!(
+            library.label("dlss", &cached_avail),
+            "3.8.10 (DLL 3.8.10.0), downloaded"
+        );
+        let remote_avail = Available {
+            tag: "3.9.0".into(),
+            version: Version::parse("3.9.0").unwrap(),
+            asset: Some(("https://example.invalid/dlss.zip".into(), 50_200_000)),
+        };
+        assert_eq!(
+            library.label("dlss", &remote_avail),
+            "3.9.0, 51 MB download"
+        );
+    }
+
+    #[test]
+    fn stale_scan_is_ignored_and_unrelated_mod_job_keeps_active_download() {
+        let ctx = Ctx::headless();
+        let mut app = GameManager::for_test();
+        let old_gen = app.upscalers.found.begin("steam:10".into()).unwrap();
+
+        // Invalidate scans (e.g., after rescan or mod job), then deliver the older scan.
+        app.upscalers.clear_found();
+        app.update(
+            UpscalerMessage::Scanned(old_gen, "steam:10".into(), Vec::new()).into(),
+            &ctx,
+        );
+        assert!(!app.upscalers.found.contains_key("steam:10"));
+
+        // Matching generation is accepted.
+        let cur_gen = app.upscalers.found.begin("steam:10".into()).unwrap();
+        app.update(
+            UpscalerMessage::Scanned(cur_gen, "steam:10".into(), Vec::new()).into(),
+            &ctx,
+        );
+        assert!(app.upscalers.found.contains_key("steam:10"));
+
+        // An active Versions-panel download must survive an unrelated ModJobDone and its
+        // cache refresh (`download_gen: None`), clearing only on its own generation completion.
+        app.upscalers.download_gen = 7;
+        app.upscalers.download = Some(("dlss".into(), "3.8.10".into()));
+        app.update(Message::ModJobDone(Ok(ModsFile::default())), &ctx);
+        assert_eq!(
+            app.upscalers.download,
+            Some(("dlss".into(), "3.8.10".into()))
+        );
+        app.update(
+            UpscalerMessage::DownloadsChanged {
+                download_gen: None,
+                downloaded: Ok(Vec::new()),
+            }
+            .into(),
+            &ctx,
+        );
+        assert_eq!(
+            app.upscalers.download,
+            Some(("dlss".into(), "3.8.10".into()))
+        );
+        app.update(
+            UpscalerMessage::DownloadsChanged {
+                download_gen: Some(7),
+                downloaded: Ok(Vec::new()),
+            }
+            .into(),
+            &ctx,
+        );
+        assert!(app.upscalers.download.is_none());
     }
 }

@@ -29,6 +29,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -54,7 +55,11 @@ pub fn key() -> Result<Option<String>> {
 
 /// Keeps `key` as the user's API key (spaces around it dropped).
 pub fn set_key(key: &str) -> Result<()> {
-    credentials::write(KEY_TARGET, key.trim())
+    let key = key.trim();
+    if key.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(Error::InvalidApiKey);
+    }
+    credentials::write(KEY_TARGET, key)
 }
 
 /// Drops the user's API key.
@@ -331,13 +336,26 @@ fn thumbnail(picture: &Picture) -> Option<Vec<u8>> {
 
 /// The picture itself, downloaded into the cache once: its file.
 pub fn download(picture: &Picture) -> Result<PathBuf> {
-    let file = cache_dir()?.join(file_name(picture.id, &picture.url, ""));
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = cache_dir()?;
+    let name = file_name(picture.id, &picture.url, "");
+    let file = dir.join(&name);
     if fs::metadata(&file).is_ok_and(|metadata| metadata.len() > 0) {
         return Ok(file);
     }
-    let part = file.with_extension("part");
+    let part = dir.join(format!(
+        "{name}.{}-{}.part",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
     http::download(&picture.url, &part)?;
-    fs::rename(&part, &file).map_err(Error::io(&file))?;
+    if let Err(error) = fs::rename(&part, &file) {
+        let _ = fs::remove_file(&part);
+        if fs::metadata(&file).is_ok_and(|metadata| metadata.len() > 0) {
+            return Ok(file);
+        }
+        return Err(Error::io(&file)(error));
+    }
     Ok(file)
 }
 
@@ -371,6 +389,7 @@ pub fn record(game_id: &str, kind: Kind, id: Option<u64>) -> Result<()> {
 }
 
 fn record_in(file: &Path, game_id: &str, kind: Kind, id: Option<u64>) -> Result<()> {
+    let _file_lock = json_file::lock(file)?;
     let mut choices: Choices = json_file::load(file)?;
     // Nothing to forget: the file isn't written (nor made, for one who never chose there).
     let noted = choices
@@ -496,5 +515,12 @@ mod tests {
         assert_eq!(saved["later"], 1);
         assert!(saved["games"].as_object().unwrap().is_empty());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn api_key_rejects_control_characters() {
+        for bad in ["abc\r\nX-Inject: 1", "abc\ndef", "abc\0def"] {
+            assert!(matches!(set_key(bad), Err(Error::InvalidApiKey)), "{bad:?}");
+        }
     }
 }

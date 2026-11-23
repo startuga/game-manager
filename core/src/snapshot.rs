@@ -39,7 +39,7 @@ pub fn load() -> Option<Vec<Game>> {
 }
 
 fn save_to(file: &Path, games: &[Game]) -> Result<()> {
-    json_file::save(
+    json_file::save_cache(
         file,
         &SnapshotRef {
             version: VERSION,

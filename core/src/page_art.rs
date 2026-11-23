@@ -28,10 +28,12 @@
 //! `local` needs no network and says whether the stores may still help; `fetch` asks them. Both
 //! block: call them off the UI thread.
 
-use crate::covers::{download, find_own, is_absent, remove_own, safe_name, save_own, store_number};
-use crate::picture_cache::{PictureCache, describe_file, read_file};
+use crate::covers::{
+    download, find_own, is_absent, is_forbidden, remove_own, safe_name, save_own, store_number,
+};
+use crate::picture_cache::{PictureCache, describe_file, header_format};
 use crate::text::letters;
-use crate::{Game, Result, Store, epic, gog, json_file, picture, steam, xbox};
+use crate::{Game, Result, Store, epic, gog, json_file, steam, xbox};
 use std::path::{Path, PathBuf};
 
 /// Bump when what is cached changes, so art cached by an older version is not reused.
@@ -304,7 +306,7 @@ fn local_in(
         }
         let copy = copies
             .file(part, game)
-            .filter(|file| read_file(file).is_some_and(|bytes| picture::format(&bytes).is_some()))
+            .filter(|file| header_format(file).is_some())
             .map(|file| Art {
                 file,
                 stand_in: true,
@@ -347,6 +349,7 @@ fn fetch_into(game: &Game, own: Option<&Path>, cache: &PictureCache) -> Result<(
         };
         let urls = match urls {
             Err(error) if is_absent(&error) => ArtUrls::default(),
+            Err(error) if is_forbidden(&error) => continue,
             urls => urls?,
         };
         for part in open {
@@ -356,15 +359,25 @@ fn fetch_into(game: &Game, own: Option<&Path>, cache: &PictureCache) -> Result<(
     Ok(())
 }
 
-/// The first of `urls` that is a whole picture, cached; a miss when none is.
+/// The first of `urls` that is a whole picture, cached; a miss when none is (unless a `403`
+/// blocked one of the URLs, in which case other candidates are still tried without caching a
+/// week-long `.none` miss).
 fn save(cache: &PictureCache, identity: &str, urls: &[String]) -> Result<()> {
+    let mut saw_forbidden = false;
     for url in urls {
-        if let Some(bytes) = download(url)? {
-            cache.write(identity, &bytes);
-            return Ok(());
+        match download(url) {
+            Ok(Some(bytes)) => {
+                cache.write(identity, &bytes);
+                return Ok(());
+            }
+            Ok(None) => {}
+            Err(error) if is_forbidden(&error) => saw_forbidden = true,
+            Err(error) => return Err(error),
         }
     }
-    cache.mark_miss(identity);
+    if !saw_forbidden {
+        cache.mark_miss(identity);
+    }
     Ok(())
 }
 
@@ -425,6 +438,7 @@ impl Copies {
 mod tests {
     use super::*;
     use crate::Launch;
+    use crate::picture;
     use crate::picture_cache::tests::{bmp, png, temp_dir};
     use std::fs;
 

@@ -36,6 +36,12 @@ pub fn now() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
+/// The civil year of `seconds` since 1970-01-01 (UTC), or `None` for dates before 1901.
+pub fn year_of_unix(seconds: i64) -> Option<i64> {
+    let (year, _, _) = civil_from_days(seconds.div_euclid(86_400));
+    (year > 1900).then_some(year)
+}
+
 /// `unix` seconds since 1970 as a UTC date and time.
 pub fn utc(unix: u64) -> LocalTime {
     let seconds = i64::try_from(unix).unwrap_or(i64::MAX);

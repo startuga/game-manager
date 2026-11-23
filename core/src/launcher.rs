@@ -1,4 +1,6 @@
-//! Starts games through the Windows shell, and opens their folders in File Explorer.
+//! Starts games through the Windows shell (`ShellExecuteW`, restricting URIs to
+//! `ALLOWED_URI_SCHEMES`, `shell:` to `shell:AppsFolder\`, and rejecting control characters), and
+//! opens their folders in File Explorer.
 
 use crate::{Error, Launch, Result, folder_key, on_disk_case};
 use std::path::Path;
@@ -8,10 +10,60 @@ use windows::Win32::{
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
+/// URI schemes `launch` allows passing to `ShellExecuteW`: store launchers, Windows shell and
+/// settings links, and web pages. Local `file:` URIs, script schemes and arbitrary protocol
+/// handlers are rejected.
+const ALLOWED_URI_SCHEMES: &[&str] = &[
+    "steam",
+    "com.epicgames.launcher",
+    "uplay",
+    "goggalaxy",
+    "origin2",
+    "ea",
+    "msxbox",
+    "shell",
+    "ms-settings",
+    "ms-windows-store",
+    "http",
+    "https",
+];
+
+fn is_allowed_uri(uri: &str) -> bool {
+    if uri.chars().any(char::is_control) {
+        return false;
+    }
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some((scheme, rest)) = trimmed.split_once(':') else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    if scheme.eq_ignore_ascii_case("shell") {
+        // Only allow launching registered UWP/Xbox apps (`shell:AppsFolder\...`), never arbitrary
+        // `shell:::{CLSID}` namespaces.
+        return rest
+            .get(..r"AppsFolder\".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"AppsFolder\"))
+            && rest.len() > r"AppsFolder\".len();
+    }
+    ALLOWED_URI_SCHEMES
+        .iter()
+        .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+}
+
 /// Launches a game. Store URIs (e.g. `steam://`) are handed to their registered client.
 pub fn launch(launch: &Launch) -> Result<()> {
     let (target, args, working_dir) = match launch {
-        Launch::Uri(uri) => (HSTRING::from(uri.as_str()), HSTRING::new(), HSTRING::new()),
+        Launch::Uri(uri) => {
+            if !is_allowed_uri(uri) {
+                return Err(Error::UnsupportedUri(uri.clone()));
+            }
+            (HSTRING::from(uri.trim()), HSTRING::new(), HSTRING::new())
+        }
         Launch::Exe {
             path,
             args,
@@ -164,5 +216,47 @@ mod tests {
             error.to_string(),
             r"C:\does\not\exist\Special K does not exist"
         );
+    }
+
+    #[test]
+    fn launch_uri_enforces_scheme_allowlist() {
+        for allowed in [
+            "steam://rungameid/220",
+            "STEAM://uninstall/220",
+            "com.epicgames.launcher://apps/fn?action=launch",
+            "uplay://launch/232/0",
+            "goggalaxy://openGameView/42",
+            "origin2://game/launch",
+            "ea://launch",
+            "msxbox://game/?productId=9N3PVJ211XZ2",
+            r"shell:AppsFolder\Microsoft.Halo!Game",
+            "ms-settings:display",
+            "ms-windows-store://pdp/?productid=9N3PVJ211XZ2",
+            "https://www.pcgamingwiki.com/wiki/Half-Life_2",
+            "http://example.com/",
+        ] {
+            assert!(is_allowed_uri(allowed), "should allow {allowed}");
+        }
+        for rejected in [
+            "",
+            "   ",
+            "file:///C:/Windows/System32/cmd.exe",
+            "javascript:alert(1)",
+            "cmd:calc",
+            "ms-msdt:/id PCWDiagnostic",
+            r"\\server\share\evil.exe",
+            "C:\\Windows\\System32\\calc.exe",
+            "steam://rungameid/220\r\n",
+            "steam:",
+            "shell:AppsFolder\\",
+            "shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+        ] {
+            assert!(!is_allowed_uri(rejected), "should reject {rejected}");
+            let error = launch(&Launch::Uri(rejected.to_owned())).unwrap_err();
+            assert!(
+                matches!(error, Error::UnsupportedUri(_)),
+                "{rejected}: {error}"
+            );
+        }
     }
 }

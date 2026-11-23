@@ -285,7 +285,7 @@ fn release_build(release: &Value, is_asset: fn(&str, &str) -> bool) -> Option<Bu
         version: version.to_owned(),
         page: release["html_url"].as_str()?.to_owned(),
         url: asset["browser_download_url"].as_str()?.to_owned(),
-        file_name: asset["name"].as_str()?.to_owned(),
+        file_name: super::safe_file_name(asset["name"].as_str()?)?,
         sha256: None,
     })
 }
@@ -666,9 +666,12 @@ fn cached_build(build: &Build) -> Result<PathBuf> {
     let Some(root) = dir.parent() else {
         return Err(Error::NoModBuild(dir));
     };
+    let Some(file_name) = super::safe_file_name(&build.file_name) else {
+        return Err(Error::NoModBuild(dir));
+    };
     // Removed when this returns, however it ends, before the lock is let go.
     let work = scratch(root.join("download"))?;
-    let archive = work.join(&build.file_name);
+    let archive = work.join(&file_name);
     http::download(&build.url, &archive)?;
     check_download(build, &archive)?;
     let unpacked = work.join("unpacked");

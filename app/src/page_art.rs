@@ -48,11 +48,10 @@ const BACKGROUND_FRAMES: (u32, u32) = (3840, 1240);
 
 #[derive(Clone)]
 pub(crate) enum PageArtMessage {
-    /// A game's art, decoded; `last` when no better is coming (the stores were asked, or have
-    /// nothing more).
-    Art(String, ArtPictures, bool),
-    /// A game's cover or icon blurred, from that source; `None` when it couldn't be decoded.
-    Blur(String, BlurSource, Option<Arc<Picture>>),
+    /// A game's art, decoded for a load generation; `last` when no better is coming.
+    Art(String, u64, ArtPictures, bool),
+    /// A game's cover or icon blurred, for a load generation and source; `None` on decode failure.
+    Blur(String, u64, BlurSource, Option<Arc<Picture>>),
 }
 
 impl From<PageArtMessage> for Message {
@@ -61,12 +60,13 @@ impl From<PageArtMessage> for Message {
     }
 }
 
-/// What a blur is made from: the cover's file, or the icon's bytes (told apart by where they are
-/// kept, so a new icon is blurred again).
+/// What a blur is made from: the cover's file and source generation (so replacing a custom cover
+/// at the same file path still produces a distinct key), or the icon's monotonic revision id (so
+/// freed `Arc` addresses can never cause ABA collisions).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BlurSource {
-    Cover(PathBuf),
-    Icon(usize),
+    Cover(PathBuf, u64),
+    Icon(u64),
 }
 
 /// A game's page art, decoded.
@@ -96,11 +96,13 @@ pub(crate) struct Shown<'a> {
 pub(crate) struct PageArtState {
     /// The game whose art is held or being looked up.
     game: Option<String>,
+    /// Monotonic generation incremented on every game switch or reload; stale replies are dropped.
+    generation: u64,
     /// Its art once the first answer came, and whether no better is coming.
     art: Option<(ArtPictures, bool)>,
-    /// Its cover or icon blurred, and what it was made from (the picture is the earlier one, or
-    /// `None`, while the new one is made).
-    blur: Option<(BlurSource, Option<Arc<Picture>>)>,
+    /// Its cover or icon blurred, the source and generation it was asked for, and the picture
+    /// (the earlier one, or `None`, while the new one is made).
+    blur: Option<(BlurSource, u64, Option<Arc<Picture>>)>,
     /// Games whose stores were asked this session.
     fetched: HashSet<String>,
     /// The game's art is to be read again (its own picture changed); what shows stays meanwhile.
@@ -108,6 +110,24 @@ pub(crate) struct PageArtState {
 }
 
 impl PageArtState {
+    /// Drops decoded hero/logo pictures and animations when leaving `Page::Game` so ~19 MB
+    /// textures and animated WebP threads aren't retained while browsing the Library.
+    pub fn clear_pictures(&mut self) {
+        self.generation += 1;
+        self.game = None;
+        self.art = None;
+        self.blur = None;
+        self.reload = false;
+    }
+
+    /// Prunes entries for uninstalled games after a full scan.
+    pub fn retain(&mut self, ids: &HashSet<&str>) {
+        self.fetched.retain(|id| ids.contains(id.as_str()));
+        if self.game.as_deref().is_some_and(|id| !ids.contains(id)) {
+            self.clear_pictures();
+        }
+    }
+
     /// What the game's band draws: its background (its own wide picture, else its cover or icon
     /// blurred) and logo, once decoded.
     pub fn shown(&self, id: &str) -> Shown<'_> {
@@ -121,7 +141,10 @@ impl PageArtState {
             };
         }
         let art = self.art.as_ref().map(|(art, _)| art);
-        let blur = self.blur.as_ref().and_then(|(_, picture)| picture.as_ref());
+        let blur = self
+            .blur
+            .as_ref()
+            .and_then(|(_, _, picture)| picture.as_ref());
         let (background, blurred) = match (art.and_then(|art| art.background.as_ref()), blur) {
             (Some(background), _) => (Some(background), false),
             (None, Some(blur)) => (Some(blur), true),
@@ -138,38 +161,74 @@ impl PageArtState {
         }
     }
 
-    /// A game's art arrived: kept for the game still shown, unless it is a first answer and the
-    /// last one is already here.
-    fn art_arrived(&mut self, id: &str, pictures: ArtPictures, last: bool) {
-        if self.game.as_deref() != Some(id)
+    /// A game's art arrived: kept for the current generation and game, unless it is a first answer
+    /// and the last one is already here. Returns whether the reply was accepted.
+    fn art_arrived(
+        &mut self,
+        id: &str,
+        generation: u64,
+        pictures: ArtPictures,
+        last: bool,
+    ) -> bool {
+        if generation != self.generation
+            || self.game.as_deref() != Some(id)
             || (!last && self.art.as_ref().is_some_and(|(_, done)| *done))
         {
-            return;
+            return false;
         }
         self.art = Some((pictures, last));
+        true
     }
 
-    /// The blur arrived: kept when it is the game's and made from the source asked for.
-    fn blur_arrived(&mut self, id: &str, source: BlurSource, picture: Option<Arc<Picture>>) {
-        if self.game.as_deref() != Some(id) {
-            return;
+    /// The blur arrived: kept when it matches the current generation, game, and source asked for.
+    /// Returns whether the reply was accepted.
+    fn blur_arrived(
+        &mut self,
+        id: &str,
+        generation: u64,
+        source: BlurSource,
+        picture: Option<Arc<Picture>>,
+    ) -> bool {
+        if generation != self.generation || self.game.as_deref() != Some(id) {
+            return false;
         }
-        if let Some((asked, kept)) = &mut self.blur
+        if let Some((asked, asked_gen, kept)) = &mut self.blur
             && *asked == source
+            && *asked_gen == generation
         {
             *kept = picture;
+            return true;
         }
+        false
     }
 
-    /// The game's own picture changed: its art is read again, and the answer taken even after a
-    /// last one.
+    /// The game's own picture changed: its art is read again, and any older in-flight replies are
+    /// invalidated.
     pub(crate) fn reload(&mut self, id: &str) {
         if self.game.as_deref() == Some(id) {
+            self.generation += 1;
             self.reload = true;
             if let Some((_, last)) = &mut self.art {
                 *last = false;
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_background_for_test(&mut self, id: &str, picture: Arc<Picture>) {
+        let generation = self.generation;
+        self.game = Some(id.to_owned());
+        self.art_arrived(
+            id,
+            generation,
+            ArtPictures {
+                background: Some(picture),
+                background_animation: None,
+                logo: None,
+                logo_animation: None,
+            },
+            true,
+        );
     }
 }
 
@@ -181,12 +240,17 @@ impl GameManager {
         if self.page != Page::Game {
             return;
         }
-        let Some(game) = self.selected_game().cloned() else {
+        let Some(id) = self.selected.as_deref() else {
             return;
         };
-        let state = &mut self.page_art;
-        let other_game = state.game.as_deref() != Some(game.id.as_str());
-        if other_game || state.reload {
+        let other_game = self.page_art.game.as_deref() != Some(id);
+        if other_game || self.page_art.reload {
+            let Some(game) = self.selected_game().cloned() else {
+                return;
+            };
+            let state = &mut self.page_art;
+            state.generation += 1;
+            let generation = state.generation;
             if other_game {
                 state.game = Some(game.id.clone());
                 state.art = None;
@@ -198,7 +262,10 @@ impl GameManager {
             context.spawn_stream(move |send| {
                 let (art, ask) = page_art::local(&game);
                 let last = !(ask && fetch);
-                send(PageArtMessage::Art(game.id.clone(), decode(&art, scale), last).into());
+                send(
+                    PageArtMessage::Art(game.id.clone(), generation, decode(&art, scale), last)
+                        .into(),
+                );
                 if last {
                     return;
                 }
@@ -207,40 +274,50 @@ impl GameManager {
                 if let Ok(found) = page_art::fetch(&game)
                     && found != art
                 {
-                    send(PageArtMessage::Art(game.id, decode(&found, scale), true).into());
+                    send(
+                        PageArtMessage::Art(game.id, generation, decode(&found, scale), true)
+                            .into(),
+                    );
                 }
             });
             return;
         }
         // The blur, while the art has no background of its own: the cover, else the icon.
-        let wants_blur = state
+        let wants_blur = self
+            .page_art
             .art
             .as_ref()
             .is_some_and(|(art, _)| art.background.is_none());
         if !wants_blur {
             return;
         }
-        let cover = self.covers.file(&game.id).map(PathBuf::from);
-        let icon = self.icons.bytes(&game.id).cloned();
-        let source = match (&cover, &icon) {
-            (Some(cover), _) => BlurSource::Cover(cover.clone()),
-            (None, Some(icon)) => BlurSource::Icon(Arc::as_ptr(icon) as usize),
+        let cover_entry = self.covers.file_with_gen(id);
+        let cover = cover_entry.map(|(path, _)| path.to_path_buf());
+        let icon_entry = self.icons.bytes_with_id(id);
+        let icon = icon_entry.map(|(bytes, _)| Arc::clone(bytes));
+        let source = match (cover_entry, icon_entry) {
+            (Some((path, cover_gen)), _) => BlurSource::Cover(path.to_path_buf(), cover_gen),
+            (None, Some((_, icon_id))) => BlurSource::Icon(icon_id),
             (None, None) => return,
         };
         let state = &mut self.page_art;
         if state
             .blur
             .as_ref()
-            .is_some_and(|(asked, _)| *asked == source)
+            .is_some_and(|(asked, asked_gen, picture)| {
+                *asked == source && (*asked_gen == state.generation || picture.is_some())
+            })
         {
             return;
         }
+        let generation = state.generation;
         // The blur shown stays until the new one is ready.
-        let shown = state.blur.take().and_then(|(_, picture)| picture);
-        state.blur = Some((source.clone(), shown));
+        let shown = state.blur.take().and_then(|(_, _, picture)| picture);
+        state.blur = Some((source.clone(), generation, shown));
+        let game_id = id.to_owned();
         context.spawn_background(move || {
             let picture = match (&source, cover, icon) {
-                (BlurSource::Cover(_), Some(cover), _) => std::fs::read(cover)
+                (BlurSource::Cover(..), Some(cover), _) => std::fs::read(cover)
                     .ok()
                     .and_then(|bytes| image::decode_blurred(&bytes, BLUR_SIZE)),
                 (BlurSource::Icon(_), _, Some(icon)) => {
@@ -248,18 +325,21 @@ impl GameManager {
                 }
                 _ => None,
             };
-            PageArtMessage::Blur(game.id, source, picture.map(Arc::new)).into()
+            PageArtMessage::Blur(game_id, generation, source, picture.map(Arc::new)).into()
         });
     }
 
-    pub(crate) fn handle_page_art(&mut self, message: PageArtMessage) {
-        match message {
-            PageArtMessage::Art(id, pictures, last) => {
-                self.page_art.art_arrived(&id, pictures, last);
+    pub(crate) fn handle_page_art(&mut self, message: PageArtMessage, context: &Ctx<Message>) {
+        let accepted = match message {
+            PageArtMessage::Art(id, generation, pictures, last) => {
+                self.page_art.art_arrived(&id, generation, pictures, last)
             }
-            PageArtMessage::Blur(id, source, picture) => {
-                self.page_art.blur_arrived(&id, source, picture);
+            PageArtMessage::Blur(id, generation, source, picture) => {
+                self.page_art.blur_arrived(&id, generation, source, picture)
             }
+        };
+        if !accepted {
+            context.quiet();
         }
     }
 }
@@ -339,6 +419,7 @@ mod tests {
         let logo = picture();
         state.art_arrived(
             "steam:220",
+            0,
             ArtPictures {
                 logo: Some(Arc::clone(&logo)),
                 ..ArtPictures::default()
@@ -347,15 +428,16 @@ mod tests {
         );
         assert!(state.shown("steam:220").background.is_none());
         let icon = BlurSource::Icon(7);
-        state.blur = Some((icon.clone(), None));
+        state.blur = Some((icon.clone(), 0, None));
         // A blur of another source (the cover came since) is not kept.
         state.blur_arrived(
             "steam:220",
-            BlurSource::Cover(PathBuf::from("old.jpg")),
+            0,
+            BlurSource::Cover(PathBuf::from("old.jpg"), 1),
             Some(picture()),
         );
         assert!(state.shown("steam:220").background.is_none());
-        state.blur_arrived("steam:220", icon, Some(picture()));
+        state.blur_arrived("steam:220", 0, icon, Some(picture()));
         let shown = state.shown("steam:220");
         assert!(shown.blurred && shown.background.is_some());
         assert!(shown.logo.is_some_and(|l| Arc::ptr_eq(l, &logo)));
@@ -363,6 +445,7 @@ mod tests {
         let background = picture();
         state.art_arrived(
             "steam:220",
+            0,
             with_background(Some(Arc::clone(&background))),
             true,
         );
@@ -381,9 +464,14 @@ mod tests {
     fn late_answers_never_replace_better_ones_but_a_reload_does() {
         let mut state = state("gog:1");
         let original = picture();
-        state.art_arrived("gog:1", with_background(Some(Arc::clone(&original))), true);
+        state.art_arrived(
+            "gog:1",
+            0,
+            with_background(Some(Arc::clone(&original))),
+            true,
+        );
         // A first answer of an older job (a stand-in) arriving after the stores' is dropped.
-        state.art_arrived("gog:1", with_background(Some(picture())), false);
+        state.art_arrived("gog:1", 0, with_background(Some(picture())), false);
         assert!(
             state
                 .shown("gog:1")
@@ -391,18 +479,142 @@ mod tests {
                 .is_some_and(|b| Arc::ptr_eq(b, &original))
         );
         // Another game's answers are dropped too.
-        state.art_arrived("gog:2", ArtPictures::default(), true);
+        state.art_arrived("gog:2", 0, ArtPictures::default(), true);
         assert!(state.shown("gog:1").background.is_some());
-        // The user chose their own: it is read again, and its first answer taken.
+        // The user chose their own: reload bumps generation so stale fetches are dropped.
         state.reload("gog:1");
         assert!(state.reload);
+        state.art_arrived("gog:1", 0, with_background(Some(picture())), true);
+        assert!(
+            state
+                .shown("gog:1")
+                .background
+                .is_some_and(|b| Arc::ptr_eq(b, &original))
+        );
         let mine = picture();
-        state.art_arrived("gog:1", with_background(Some(Arc::clone(&mine))), false);
+        let gen_now = state.generation;
+        state.art_arrived(
+            "gog:1",
+            gen_now,
+            with_background(Some(Arc::clone(&mine))),
+            false,
+        );
         assert!(
             state
                 .shown("gog:1")
                 .background
                 .is_some_and(|b| Arc::ptr_eq(b, &mine))
+        );
+    }
+
+    #[test]
+    fn reload_during_in_flight_blur_re_requests_blur_instead_of_leaving_it_missing() {
+        use crate::{GameManager, Store, test_game};
+
+        let ctx = Ctx::headless();
+        let mut app = GameManager::for_test();
+        let game = test_game("steam:220", "Half-Life 2", Store::Steam);
+        app.games = vec![game];
+        app.selected = Some("steam:220".into());
+        app.page = Page::Game;
+        app.add_cover(
+            "steam:220".into(),
+            gm_core::covers::Cover {
+                file: PathBuf::from("cover.jpg"),
+                stand_in: false,
+                own: true,
+            },
+        );
+
+        // Initial art arrives without a background; blur is requested at generation 1.
+        app.request_page_art(&ctx);
+        let gen1 = app.page_art.generation;
+        app.handle_page_art(
+            PageArtMessage::Art("steam:220".into(), gen1, ArtPictures::default(), true),
+            &ctx,
+        );
+        let _ = ctx.take_spawn_counts();
+        app.request_page_art(&ctx);
+        assert_eq!(ctx.take_spawn_counts().0, 1, "initial blur spawned");
+
+        // User changes logo (no background) while the blur is still decoding -> reload bumps gen.
+        app.page_art.reload("steam:220");
+        app.request_page_art(&ctx);
+        let gen2 = app.page_art.generation;
+        assert!(gen2 > gen1);
+
+        // Old gen1 blur arrives and is dropped as stale.
+        let cover_gen = app.covers.file_with_gen("steam:220").unwrap().1;
+        app.handle_page_art(
+            PageArtMessage::Blur(
+                "steam:220".into(),
+                gen1,
+                BlurSource::Cover(PathBuf::from("cover.jpg"), cover_gen),
+                Some(picture()),
+            ),
+            &ctx,
+        );
+        assert!(app.page_art.shown("steam:220").background.is_none());
+
+        // Reloaded art arrives still with no background -> blur MUST be requested again at gen2.
+        app.handle_page_art(
+            PageArtMessage::Art("steam:220".into(), gen2, ArtPictures::default(), true),
+            &ctx,
+        );
+        let _ = ctx.take_spawn_counts();
+        app.request_page_art(&ctx);
+        assert_eq!(ctx.take_spawn_counts().0, 1, "blur re-requested at gen2");
+
+        let fresh = picture();
+        app.handle_page_art(
+            PageArtMessage::Blur(
+                "steam:220".into(),
+                gen2,
+                BlurSource::Cover(PathBuf::from("cover.jpg"), cover_gen),
+                Some(Arc::clone(&fresh)),
+            ),
+            &ctx,
+        );
+        assert!(
+            app.page_art
+                .shown("steam:220")
+                .background
+                .is_some_and(|b| Arc::ptr_eq(b, &fresh))
+        );
+
+        // A logo-only reload after the blur already completed reuses the existing cover blur.
+        app.page_art.reload("steam:220");
+        app.request_page_art(&ctx);
+        let gen3 = app.page_art.generation;
+        app.handle_page_art(
+            PageArtMessage::Art("steam:220".into(), gen3, ArtPictures::default(), true),
+            &ctx,
+        );
+        let _ = ctx.take_spawn_counts();
+        app.request_page_art(&ctx);
+        assert_eq!(
+            ctx.take_spawn_counts().0,
+            0,
+            "completed blur for same cover generation must not be recomputed"
+        );
+
+        // Replacing the custom cover at the exact same path bumps cover generation -> re-blurs!
+        app.add_cover(
+            "steam:220".into(),
+            gm_core::covers::Cover {
+                file: PathBuf::from("cover.jpg"),
+                stand_in: false,
+                own: true,
+            },
+        );
+        let cover_gen2 = app.covers.file_with_gen("steam:220").unwrap().1;
+        assert!(cover_gen2 > cover_gen);
+        let _ = ctx.take_spawn_counts();
+        app.request_page_art(&ctx);
+        assert_eq!(
+            ctx.take_spawn_counts().0,
+            1,
+            "replacing custom cover at the same path must re-trigger blur"
         );
     }
 }

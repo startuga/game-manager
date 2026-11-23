@@ -345,12 +345,13 @@ pub fn ensure(catalog: &Catalog, pack: &ShaderPack, refresh: bool) -> Result<Pat
     let Some(root) = dir.parent() else {
         return Err(Error::NoModBuild(dir));
     };
-    let work = root.join("download");
-    let _ = fs::remove_dir_all(&work);
-    fs::create_dir_all(&work).map_err(Error::io(&work))?;
+    let Some(file_name) = super::safe_file_name(&file_name) else {
+        return Err(Error::NoModBuild(dir));
+    };
+    // Removed when this returns, however it ends, before the lock is let go.
+    let work = super::scratch(root.join("download"))?;
     let download = work.join(&file_name);
     if let Err(error) = http::download(&url, &download) {
-        let _ = fs::remove_dir_all(&work);
         return if cached.is_some() {
             Ok(dir)
         } else {
@@ -379,7 +380,6 @@ pub fn ensure(catalog: &Catalog, pack: &ShaderPack, refresh: bool) -> Result<Pat
         fs::remove_dir_all(&dir).map_err(Error::io(&dir))?;
     }
     fs::rename(&kept, &dir).map_err(Error::io(&dir))?;
-    let _ = fs::remove_dir_all(&work);
     Ok(dir)
 }
 
@@ -393,11 +393,11 @@ fn latest(pack: &ShaderPack) -> Result<(String, String, String)> {
             let tag = release["tag_name"].as_str().unwrap_or_default().to_owned();
             let found = release["assets"].as_array().and_then(|assets| {
                 assets.iter().find_map(|item| {
-                    let name = item["name"].as_str()?;
+                    let name = super::safe_file_name(item["name"].as_str()?)?;
                     let link = item["browser_download_url"].as_str()?;
                     name.to_ascii_lowercase()
                         .ends_with(&asset.to_ascii_lowercase())
-                        .then(|| (link.to_owned(), name.to_owned()))
+                        .then(|| (link.to_owned(), name))
                 })
             });
             let (link, name) = found.ok_or(Error::NoRelease { url })?;
@@ -502,45 +502,48 @@ fn single_top_folder(root: &Path) -> PathBuf {
     }
 }
 
+/// One export or import at a time: they share fixed staging folders under `%LOCALAPPDATA%`.
+static EXPORT_IMPORT_LOCK: Mutex<()> = Mutex::new(());
+
 /// Zips the shaders of `selection` (from the cache; packs not there are downloaded) as
 /// `%LOCALAPPDATA%\Game Manager\export\ReShade shaders.zip`, holding `reshade-shaders`, and
 /// returns it with what could not be had. Blocking.
 pub fn export(catalog: &Catalog, selection: &Selection) -> Result<(PathBuf, Vec<String>)> {
+    let _lock = EXPORT_IMPORT_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let dir = json_file::local_file("export")?;
-    let tree = dir.join("tree");
-    let _ = fs::remove_dir_all(&tree);
+    let tree = super::scratch(dir.join("tree"))?;
     let staged = stage(catalog, selection, &tree, false)?;
     let archive = dir.join("ReShade shaders.zip");
     seven_zip::zip_folder(&tree.join(super::reshade::SHADERS_FOLDER), &archive)?;
-    let _ = fs::remove_dir_all(&tree);
     Ok((archive, staged.failed))
 }
 
 /// Unpacks a ZIP of shaders (an export, or a pack) into the custom folder, below a folder named
 /// after it (`Shaders\<name>`, `Textures\<name>`), and returns how many files it gave. Blocking.
 pub fn import(archive: &Path) -> Result<usize> {
+    let _lock = EXPORT_IMPORT_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     import_into(archive, &custom_dir()?, &json_file::local_file("import")?)
 }
 
 /// `import` into the custom folder `custom`, unpacking in `work`.
 fn import_into(archive: &Path, custom: &Path, work: &Path) -> Result<usize> {
-    let name: String = archive
+    let cleaned: String = archive
         .file_stem()
         .map_or_default(|stem| stem.to_string_lossy().into_owned())
         .chars()
         .filter(|c| !r#"\/:*?"<>|"#.contains(*c))
         .collect();
-    let name = if name.trim().is_empty() {
-        "Imported".to_owned()
-    } else {
-        name
-    };
-    let _ = fs::remove_dir_all(work);
+    let name = super::safe_file_name(cleaned.trim_end_matches(['.', ' ']))
+        .unwrap_or_else(|| "Imported".to_owned());
+    let work = super::scratch(work.to_path_buf())?;
     let unpacked = work.join("unpacked");
     seven_zip::extract(archive, &unpacked)?;
     let kept = work.join("kept");
     if lay_out(&Catalog::default(), &unpacked, &kept)? == 0 {
-        let _ = fs::remove_dir_all(work);
         return Err(Error::NotInstallable(format!(
             "{} holds no ReShade effects.",
             archive.display()
@@ -560,7 +563,6 @@ fn import_into(archive: &Path, custom: &Path, work: &Path) -> Result<usize> {
             }
         }
     }
-    let _ = fs::remove_dir_all(work);
     Ok(copied)
 }
 
@@ -843,6 +845,24 @@ mod tests {
         assert!(out.join(r"Shaders\B.fx").exists() && out.join(r"Shaders\C.fxh").exists());
         assert!(!out.join(r"Shaders\C.fx").exists());
         assert_eq!(effects_in(&dir.join("second")).len(), 3);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn import_sanitizes_reserved_and_unsafe_archive_stems() {
+        // An archive stem like `...` or a Windows device name must fall back to "Imported".
+        let dir = temp_dir("shader-sanitize");
+        let source = dir.join("src");
+        fs::create_dir_all(source.join(r"reshade-shaders\Shaders")).unwrap();
+        fs::write(source.join(r"reshade-shaders\Shaders\Safe.fx"), b"fx").unwrap();
+        let dot_zip = dir.join("... .zip");
+        seven_zip::zip_folder(&source.join("reshade-shaders"), &dot_zip).unwrap();
+        let custom = dir.join("custom");
+        assert_eq!(
+            import_into(&dot_zip, &custom, &dir.join("work")).unwrap(),
+            1
+        );
+        assert!(custom.join(r"Shaders\Imported\Safe.fx").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }

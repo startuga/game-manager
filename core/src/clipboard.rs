@@ -70,11 +70,10 @@ pub fn text() -> Result<Option<String>> {
     let memory: HGLOBAL = data.cast();
     // SAFETY: a plain query of the clipboard's block.
     let size = unsafe { GlobalSize(memory) };
-    // SAFETY: locks the clipboard's block for reading, unlocked below.
-    let pointer = unsafe { GlobalLock(memory) }.cast::<u16>();
-    if pointer.is_null() {
+    let Some(lock) = GlobalLockGuard::lock(memory) else {
         return Ok(None);
-    }
+    };
+    let pointer = lock.ptr().cast::<u16>();
     // SAFETY: the locked block holds `size` bytes, so `size / 2` UTF-16 units.
     let units = unsafe { std::slice::from_raw_parts(pointer, size / 2) };
     let end = units
@@ -82,8 +81,6 @@ pub fn text() -> Result<Option<String>> {
         .position(|unit| *unit == 0)
         .unwrap_or(units.len());
     let text = String::from_utf16_lossy(&units[..end]);
-    // SAFETY: the block was locked above, once.
-    let _ = unsafe { GlobalUnlock(memory) };
     Ok(Some(text))
 }
 
@@ -101,15 +98,13 @@ fn put(format: u32, bytes: &[u8]) -> Result<()> {
         return Err(Error::windows(WHAT)(windows::core::Error::from_thread()));
     }
     let mut block = Global(memory);
-    // SAFETY: a live moveable block, unlocked below.
-    let pointer = unsafe { GlobalLock(memory) }.cast::<u8>();
-    if pointer.is_null() {
-        return Err(Error::windows(WHAT)(windows::core::Error::from_thread()));
+    {
+        let lock = GlobalLockGuard::lock(memory)
+            .ok_or_else(|| Error::windows(WHAT)(windows::core::Error::from_thread()))?;
+        let pointer = lock.ptr().cast::<u8>();
+        // SAFETY: the block holds at least `bytes.len()` bytes; the two do not overlap.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, bytes.len()) };
     }
-    // SAFETY: the block holds at least `bytes.len()` bytes; the two do not overlap.
-    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, bytes.len()) };
-    // SAFETY: the block was locked above, once.
-    let _ = unsafe { GlobalUnlock(memory) };
     // SAFETY: the clipboard is open and emptied by this thread; it owns the block once this
     // succeeds.
     let set = unsafe { SetClipboardData(format, Some(memory)) };
@@ -161,11 +156,26 @@ impl Drop for MessageWindow {
 struct OpenClipboardGuard;
 
 impl OpenClipboardGuard {
+    /// Retries briefly if another process (e.g. Clipboard History or RDP) momentarily holds the
+    /// clipboard.
     fn open(window: &MessageWindow) -> Result<Self> {
-        // SAFETY: a window this thread made, alive for the call.
-        let opened = unsafe { OpenClipboard(Some(window.0)) };
-        opened.ok().map_err(Error::windows(WHAT))?;
-        Ok(Self)
+        let mut last = None;
+        for attempt in 0..5 {
+            // SAFETY: a window this thread made, alive for the call.
+            let opened = unsafe { OpenClipboard(Some(window.0)) };
+            match opened.ok() {
+                Ok(()) => return Ok(Self),
+                Err(error) => {
+                    last = Some(error);
+                    if attempt < 4 {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+            }
+        }
+        Err(Error::windows(WHAT)(
+            last.unwrap_or_else(windows::core::Error::from_thread),
+        ))
     }
 }
 
@@ -173,6 +183,31 @@ impl Drop for OpenClipboardGuard {
     fn drop(&mut self) {
         // SAFETY: the clipboard was opened on this thread.
         let _ = unsafe { CloseClipboard() };
+    }
+}
+
+/// A locked `HGLOBAL` block; unlocked when dropped.
+struct GlobalLockGuard {
+    memory: HGLOBAL,
+    ptr: *mut std::ffi::c_void,
+}
+
+impl GlobalLockGuard {
+    fn lock(memory: HGLOBAL) -> Option<Self> {
+        // SAFETY: `memory` is a valid global memory handle owned or held by the clipboard.
+        let ptr = unsafe { GlobalLock(memory) };
+        (!ptr.is_null()).then_some(Self { memory, ptr })
+    }
+
+    fn ptr(&self) -> *mut std::ffi::c_void {
+        self.ptr
+    }
+}
+
+impl Drop for GlobalLockGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.memory` was locked once by `GlobalLock` in `Self::lock`.
+        let _ = unsafe { GlobalUnlock(self.memory) };
     }
 }
 

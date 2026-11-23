@@ -307,6 +307,18 @@ pub struct UiState {
     pub selecting: Option<u64>,
 }
 
+impl UiState {
+    /// Clears any in-progress pointer capture state when another window steals capture
+    /// (`WM_CAPTURECHANGED`). Returns `true` if any active state was cleared.
+    pub fn cancel_capture(&mut self) -> bool {
+        self.pressed.take().is_some()
+            | self.drag.take().is_some()
+            | self.held.take().is_some()
+            | self.sliding.take().is_some()
+            | self.selecting.take().is_some()
+    }
+}
+
 /// How long a hover fill takes to fade in or out, in seconds.
 pub const HOVER_FADE: f32 = 0.12;
 

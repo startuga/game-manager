@@ -17,7 +17,8 @@ samples in `crates/samples/`) instead of guessing.
   `WM_COPYDATA`, `shell::instance`, `App::command`).
 - **Views**:
   - `app_view.rs` (title bar, error bar, the sidebar's resize grip, layers: the game menu and
-    dialogs).
+    dialogs; `Modal` owns the mutually exclusive dialogs alongside `my_pc.trial` and `artwork`,
+    with shared priority order in `dialog_layer` and `dialog_escape`).
   - `game_menu.rs` (a game's menu from a right-click or the Menu key, which leaves the page as
     it is; `MenuAction`, `MenuMessage`; Pin to quick access, Hide, Artwork…, Create desktop
     shortcut (the notice bar, `widgets::notice_bar`, says where it went), and the Rename and
@@ -49,8 +50,9 @@ samples in `crates/samples/`) instead of guessing.
     one in the background (`OpenNexusMods`, then `NexusModsFound` opens it), as finding it reads
     the game's folder and may download Nexus's list. Saves and Config open the folders
     PCGamingWiki names (`gm_core::game_data`, `request_game_folders`, `GameFoldersLoaded`), looked
-    up again whenever the game is selected or a scan ends; when the folder isn't there they are
-    disabled and their tooltip says why. The game menu has all four too.
+    up only while the game page shows (and again when the game is re-selected or a scan ends);
+    when the folder isn't there they are disabled and their tooltip says why. The game menu has
+    all four too (looking up a folder on demand when picked from Library).
   - `settings_page.rs` (Settings: Appearance, how the window looks: theme, background, accent,
     and when animated covers play (Automatic, Always, When hovered, Never); saved in
     `game-settings.json`, read before the window opens, following Windows' changes; and
@@ -78,19 +80,23 @@ samples in `crates/samples/`) instead of guessing.
     Apply does), Shaders drops its draft (as Discard changes does).
   - `open_reshade_view` (from `update`) opens the view's panel when it shows without one, after a
     Deploy has finished; a list that fails to load sends the view back to ReShade.
-  - Escape closes the menu, then the Sort and filters flyout, then a dialog, then leaves My PC,
-    or Shaders and Add-ons for ReShade.
+  - Escape closes the topmost modal dialog (`dialog_escape`), then the game menu popup, then the
+    Sort and filters flyout, then leaves My PC or Settings, or Shaders and Add-ons for ReShade.
 - **UI-free logic**, unit-tested: `edit.rs` (the Game settings draft), `library.rs` (search,
-  the view's filters, collections and sort, the lists' sections, selection). Put logic there,
-  not in views: the sidebar and the Library page both list `library::sections`.
+  pre-lowercased `search_index`, the view's filters, collections and sort, the lists' sections,
+  selection, virtualized row selection), `async_cache.rs` (generation-guarded `AsyncMap` and
+  `AsyncSlot` caches shared across probes). Put logic there, not in views: the sidebar and the
+  Library page both list `library::sections`.
 - `ui/` – the toolkit:
-  - `el.rs` (the element tree views return; builders), `layout.rs` (a small flexbox, tested),
+  - `el.rs` (the element tree views return; builders), `layout.rs` (a small flexbox including
+    `wrap_row` / `Axis::Wrap`, tested),
     `input.rs` (hit-testing, hover, focus, keys, scroll, drop-downs; `UiState`; tested),
-    `render.rs` (drawing; text and bitmap caches), `uia.rs` (UI Automation), `theme.rs` (design
+    `render.rs` (drawing; text and bitmap caches), `uia.rs` (UI Automation, lazy until a client
+    connects), `theme.rs` (design
     tokens), `widgets.rs` (controls), `image.rs` (icons at the pixels they take and covers at
     full size, decoded in pure Rust through `gm_core::picture`; the PNG capture), `animation.rs`
-    (animated WebP pictures playing: a thread each, one frame decoded ahead), `text_edit.rs` (a
-    text box's editing: caret, selection, words, undo; tested).
+    (animated WebP pictures playing: a shared bounded 2–4 thread worker pool, one frame decoded
+    ahead), `text_edit.rs` (a text box's editing: caret, selection, words, undo; tested).
 - `shell/` – the window: `mod.rs` (`App`, `run`, messages → toolkit), `window.rs` (title bar,
   frame, DPI), `text_input.rs` (text boxes' keys, characters, clicks, clipboard, caret blink,
   menu and IME), `ctx.rs` (background work, effects), `dialogs.rs` (Open dialog, start error),
@@ -164,8 +170,8 @@ samples in `crates/samples/`) instead of guessing.
     selected; a dialog whose first control is a text box opens with it focused and selected.
   - **The text box menu** (right-click, or the Menu key at the caret): Cut, Copy, Paste and
     Select all, a toolkit popup (`input::EditMenu`) like the drop-down's list.
-- **Search** (`widgets::search_box`, `library::matches`, tested): the matching rules are in
-  `library.rs`'s `//!` doc.
+- **Search** (`widgets::search_box`, `library::search_index` / `shown_indexed`, tested): the
+  matching rules are in `library.rs`'s `//!` doc.
 - **Tooltips** (`.tooltip`) show after `TOOLTIP_DELAY_MS` on controls, disabled ones too (the
   tooltip can say why), never through a dialog or menu (`Frame::tooltip_at`).
 - **Layers** (menus, dialogs): a `modal` element stops hit-testing and scopes Tab to its layer;
@@ -213,24 +219,26 @@ samples in `crates/samples/`) instead of guessing.
     (`input::near_keys`); the shell lays out the app's answer before the frame is drawn.
     `covers.rs` keeps only each cover's file and decodes the covers of those tiles, dropping the
     others' pixels: off the Library none are held.
-  - **Long lists** (over `library::VIRTUAL_FROM`, 200 games shown): the sidebar and the Library
-    build only the rows near the screen (`library::rows_to_build`, `GameManager::near_rows`),
-    the others placeholders of a row's exact height with the row's key, watched too, so one is
-    built as it comes near and the scroll position never moves. UI Automation and Tab reach only
-    the built rows there.
+  - **Long lists** (over `library::VIRTUAL_FROM`, 200 games shown): the sidebar (`rows_to_build`)
+    and the Library (`grid_rows_to_build`, retaining viewport keys across column resizes and page
+    switches, cleared on search/filter changes) build only the rows near the screen
+    (`GameManager::near_rows`), the others placeholders of a row's exact height with the row's key,
+    watched too, so one is built as it comes near and the scroll position never moves. UI
+    Automation and Tab reach only the built rows there.
   - **Small elements**: an `El` holds its click message (`on_click`) and a text box's Enter
-    message behind a `Box` (the app's `Message` is 312 bytes): 400 bytes an element instead of
-    1,008 (`el::tests::elements_stay_small`).
+    message behind a `Box`, keeping elements compact (`el::tests::elements_stay_small`); only the
+    largest wrappers (`Artwork`, `MyPc`, `Upscalers`, `CustomGameAdded`) are boxed inside `Message`.
   - A tile's `hover_overlay` tints over its children (a picture hides a hover fill).
   - **Animated** (`El::animate`, `ui::animation`): an animated WebP (the user's own cover or page
     art) shows its first frame, and plays as Settings ▸ Appearance ▸ Animated covers says:
     `Play::Limited` (Automatic: the first `animation::automatic_limit` drawn, and the one under
     the pointer), `Play::Always`, `Play::OnHover`, or not at all (Never; the page's band plays
     unless it is Never). Only while the window is in front and Windows shows animations.
-    Frames are read from the file (no bytes held) and decoded one ahead on the animation's own
-    thread, never all at once, and go into the same bitmap (`CopyFromMemory`) without
-    rebuilding the view. The shell draws again when the next is due (`Drawn::next_frame`, said
-    on a shared 60 Hz clock; a timer, then `DwmFlush`). A capture shows the still pictures.
+    Frames are read from the file (no bytes held) and decoded one ahead on a shared bounded 2–4
+    thread worker pool (`Pool`), never all at once, and go into the same bitmap (`CopyFromMemory`)
+    without rebuilding the view. The shell draws again when the next is due (`Drawn::next_frame`,
+    said on a shared 60 Hz clock; a timer, then `DwmFlush` with timer fallback on error). A capture
+    shows the still pictures.
     Measured with an optimized build: a 600 × 900, 32 MB animation took about 12% of one core.
 - **Dragging**: `on_drag` sends the pointer's movement while the button is held (the sidebar's
   `resize_grip`, which also shows the resize cursor).
@@ -276,13 +284,14 @@ lists what can't be checked here and the rules (My PC's registry, the clipboard,
   - In the Bitness and Graphics API drop-downs, item 0 is "As detected: …".
 - **Mods**:
   - One job runs at a time: every job starts through `begin_mod_job`, which refuses while one
-    runs (the views disable the buttons too). A deploy asked for meanwhile (leaving the Add-ons
-    view) is queued (`queued_deploy`) and runs when the job ends. `mods.json` is replaced by what
-    each job returns.
+    runs (the views disable the buttons too). Deploys asked for meanwhile (leaving the Add-ons
+    view) coalesce into one pending deploy (`queued_deploy`, latest settings and target) that runs
+    when the job ends. `mods.json` is replaced by what each job returns.
     After a failed job it is read again, since a job may have saved part of its work.
   - **DXVK settings' NVIDIA section** (for every variant): opening the dialog reads the game's
-    driver profile in the background (`NvidiaLoaded`, matched to the selected game; hidden when
-    there is no NVIDIA driver). The Present Method and flags start with "Original: …" (the
+    driver profile in the background (`NvidiaLoaded`, guarded by `nvidia_profile_gen` and the open
+    `ModDialog::Settings { game_id, .. }`; hidden when there is no NVIDIA driver). The Present
+    Method and flags start with "Original: …" (the
     recorded original, else what the profile holds now); Reset to original sets both back; Save
     applies them through `dxvk::save_settings`; uninstalling DXVK leaves them.
   - **Update notices**: while the ReShade or DXVK & LAA tab shows, the latest build of the

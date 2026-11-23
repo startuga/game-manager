@@ -92,7 +92,7 @@ pub(crate) enum MyPcMessage {
 
 impl From<MyPcMessage> for Message {
     fn from(message: MyPcMessage) -> Self {
-        Message::MyPc(message)
+        Message::MyPc(Box::new(message))
     }
 }
 

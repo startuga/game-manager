@@ -1,11 +1,13 @@
 //! UI Automation for a window whose controls are drawn: screen readers, and the PowerShell checks
 //! `CLAUDE.md` describes, see buttons, rows, tabs, check boxes and drop-downs by name.
 //!
-//! After every frame, `snapshot` turns the element tree into an `AccessTree`: elements with a role,
-//! every interactive one, and static text outside interactive ones, nested as they are on screen
-//! (plain layout boxes are skipped). The window answers `WM_GETOBJECT` with a fragment root
+//! Lazily activated on the first `WM_GETOBJECT` root request (seeded via `Uia::seed` without
+//! raising re-entrant events), and disconnected on `WM_DESTROY` (`Uia::disconnect`). After every
+//! frame while active, `snapshot` turns the element tree into an `AccessTree`: elements with a
+//! role, every interactive one, and static text outside interactive ones, nested as they are on
+//! screen (plain layout boxes are skipped). The window answers `WM_GETOBJECT` with a fragment root
 //! (`Root`) whose children are `Node` fragments, looked up by element id in the latest snapshot,
-//! so they never hold a stale element.
+//! so they never hold a stale element; actions reject stale or disabled nodes before posting.
 //!
 //! Patterns: Invoke (buttons), SelectionItem (rows, nav items, tabs), Toggle (check boxes,
 //! switches), ExpandCollapse and Value (drop-downs), Value (text boxes), RangeValue (sliders).
@@ -21,6 +23,7 @@
     reason = "Windows' own names for the property, pattern and direction ids, matched as patterns"
 )]
 
+use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 use windows::Win32::{
     ExpandCollapseState, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
@@ -33,19 +36,19 @@ use windows::Win32::{
     NavigateDirection_FirstChild, NavigateDirection_LastChild, NavigateDirection_NextSibling,
     NavigateDirection_Parent, NavigateDirection_PreviousSibling, PATTERNID, PROPERTYID,
     PostMessageW, ProviderOptions, ProviderOptions_ServerSideProvider,
-    ProviderOptions_UseComThreading, SAFEARRAY, SafeArrayCreateVector, SafeArrayPutElement,
-    ToggleState, ToggleState_Off, ToggleState_On, UIA_AutomationFocusChangedEventId,
-    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
-    UIA_ControlTypePropertyId, UIA_EditControlTypeId, UIA_ExpandCollapsePatternId,
-    UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId,
-    UIA_InvokePatternId, UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId,
-    UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId,
-    UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
-    UIA_RangeValuePatternId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId, UIA_ValuePatternId,
-    UiaAppendRuntimeId, UiaHostProviderFromHwnd, UiaRaiseAutomationEvent, UiaRect,
-    UiaReturnRawElementProvider, UiaRootObjectId, VARENUM, VARIANT, VT_BOOL, VT_BSTR, VT_I4,
-    WM_APP, tagVARIANT_0, tagVARIANT_0_0, tagVARIANT_0_0_0,
+    ProviderOptions_UseComThreading, SAFEARRAY, SafeArrayCreateVector, SafeArrayDestroy,
+    SafeArrayPutElement, ToggleState, ToggleState_Off, ToggleState_On,
+    UIA_AutomationFocusChangedEventId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_EditControlTypeId,
+    UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId,
+    UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsContentElementPropertyId,
+    UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId,
+    UIA_IsOffscreenPropertyId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_NamePropertyId, UIA_RangeValuePatternId, UIA_SelectionItemPatternId,
+    UIA_SliderControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
+    UIA_ValuePatternId, UiaAppendRuntimeId, UiaHostProviderFromHwnd, UiaRaiseAutomationEvent,
+    UiaRect, UiaReturnRawElementProvider, UiaRootObjectId, VARENUM, VARIANT, VT_BOOL, VT_BSTR,
+    VT_I4, WM_APP, tagVARIANT_0, tagVARIANT_0_0, tagVARIANT_0_0_0,
 };
 use windows::core::{
     BOOL, BSTR, ComObjectInterface, Error, HRESULT, IUnknown, Interface, PCWSTR, Result, implement,
@@ -152,13 +155,24 @@ pub struct AccessNode {
 }
 
 /// The accessible elements of the last frame. Node 0 is the window itself.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AccessTree {
     pub nodes: Vec<AccessNode>,
     pub focus: Option<u64>,
     /// Pixels per DIP, and the client area's origin on the screen, in pixels.
     pub scale: f32,
     pub origin: (f32, f32),
+}
+
+impl Default for AccessTree {
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            focus: None,
+            scale: 1.0,
+            origin: (0.0, 0.0),
+        }
+    }
 }
 
 impl AccessTree {
@@ -328,6 +342,9 @@ impl Shared {
 pub struct Uia {
     shared: Arc<Shared>,
     root: IRawElementProviderSimple,
+    /// True once a UIA client has queried the window via `WM_GETOBJECT`; before that, `layout()`
+    /// skips snapshotting the element tree on every frame.
+    active: Cell<bool>,
 }
 
 impl Uia {
@@ -341,7 +358,37 @@ impl Uia {
             shared: Arc::clone(&shared),
         }
         .into();
-        Self { shared, root }
+        Self {
+            shared,
+            root,
+            active: Cell::new(false),
+        }
+    }
+
+    /// Whether a UIA client has requested the window's provider.
+    pub fn is_active(&self) -> bool {
+        self.active.get()
+    }
+
+    /// Marks UIA as active (called when `WM_GETOBJECT` arrives for `UiaRootObjectId`).
+    pub fn activate(&self) {
+        self.active.set(true);
+    }
+
+    /// Disconnects all UIA providers for `hwnd` during window teardown (`WM_DESTROY`) so
+    /// out-of-process clients cannot invoke callbacks on a destroyed or recycled handle.
+    pub fn disconnect(&self, hwnd: isize) {
+        self.active.set(false);
+        {
+            let mut current = match self.shared.tree.lock() {
+                Ok(current) => current,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *current = AccessTree::default();
+        }
+        // SAFETY: passing wParam=0, lParam=0, el=None is Microsoft's documented teardown call for
+        // disconnecting server-side UIA providers when `hwnd` is destroyed.
+        let _ = unsafe { UiaReturnRawElementProvider(hwnd as HWND, 0, 0, None) };
     }
 
     /// The text SetValue gave text box `id` (`Action::SetText`), taken once.
@@ -354,6 +401,15 @@ impl Uia {
         let (_, text) = texts.remove(at);
         texts.retain(|(of, _)| *of != id);
         Some(text)
+    }
+
+    /// Stores an initial snapshot without raising automation events (safe inside `WM_GETOBJECT`).
+    pub fn seed(&self, tree: AccessTree) {
+        let mut current = match self.shared.tree.lock() {
+            Ok(current) => current,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *current = tree;
     }
 
     /// Replaces the snapshot; raises a focus event when the keyboard focus moved.
@@ -380,13 +436,38 @@ impl Uia {
 
     /// Answers `WM_GETOBJECT` for the window's root, else `None` (default processing).
     pub fn get_object(&self, hwnd: isize, wparam: usize, lparam: isize) -> Option<isize> {
-        if lparam as i32 != UiaRootObjectId {
+        if !Self::is_root_request(lparam) {
             return None;
         }
         // SAFETY: the window's own handle and the message's parameters, with a live provider.
         let result =
             unsafe { UiaReturnRawElementProvider(hwnd as HWND, wparam, lparam, &self.root) };
         Some(result)
+    }
+
+    /// Whether a `WM_GETOBJECT` `lparam` asks for the UI Automation fragment root.
+    pub fn is_root_request(lparam: isize) -> bool {
+        lparam as i32 == UiaRootObjectId
+    }
+}
+
+/// Frees an allocated `SAFEARRAY` if populating it fails before handing ownership to UIA.
+struct SafeArrayGuard(*mut SAFEARRAY);
+
+impl SafeArrayGuard {
+    fn into_raw(mut self) -> *mut SAFEARRAY {
+        let raw = self.0;
+        self.0 = std::ptr::null_mut();
+        raw
+    }
+}
+
+impl Drop for SafeArrayGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` came from `SafeArrayCreateVector` and ownership was not transferred.
+            let _ = unsafe { SafeArrayDestroy(self.0) };
+        }
     }
 }
 
@@ -463,8 +544,9 @@ impl IRawElementProviderFragment_Impl for Root_Impl {
 impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
     fn ElementProviderFromPoint(&self, x: f64, y: f64) -> Result<IRawElementProviderFragment> {
         let found = self.shared.with(|tree| {
-            let px = (x as f32 - tree.origin.0) / tree.scale;
-            let py = (y as f32 - tree.origin.1) / tree.scale;
+            let scale = if tree.scale > 0.0 { tree.scale } else { 1.0 };
+            let px = (x as f32 - tree.origin.0) / scale;
+            let py = (y as f32 - tree.origin.1) / scale;
             // The last node containing the point is the innermost and topmost.
             tree.nodes
                 .iter()
@@ -615,17 +697,20 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
 
     fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
         let parts = [UiaAppendRuntimeId, self.id as i32, (self.id >> 32) as i32];
-        // SAFETY: a one-dimensional array of 3 four-byte integers; UI Automation frees it.
+        // SAFETY: a one-dimensional array of 3 four-byte integers; freed by `guard` on error or by
+        // UI Automation once returned.
         let array = unsafe { SafeArrayCreateVector(VT_I4 as u16, 0, parts.len() as u32) };
         if array.is_null() {
             return Err(Error::from_hresult(HRESULT(0x8007_000E_u32 as i32)));
         }
+        let guard = SafeArrayGuard(array);
         for (index, part) in parts.iter().enumerate() {
             let index = index as i32;
             // SAFETY: `index` is inside the array just created, which holds 4-byte integers.
-            unsafe { SafeArrayPutElement(array, &index, std::ptr::from_ref(part).cast()) }.ok()?;
+            unsafe { SafeArrayPutElement(guard.0, &index, std::ptr::from_ref(part).cast()) }
+                .ok()?;
         }
-        Ok(array)
+        Ok(guard.into_raw())
     }
 
     fn get_BoundingRectangle(&self) -> Result<UiaRect> {
@@ -641,8 +726,14 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
     }
 
     fn SetFocus(&self) -> HRESULT {
-        self.shared.post(Action::Focus, self.id);
-        HRESULT(0)
+        match self.node() {
+            Ok(node) if node.enabled => {
+                self.shared.post(Action::Focus, self.id);
+                HRESULT(0)
+            }
+            Ok(_) => HRESULT(0x8004_0200_u32 as i32),
+            Err(error) => error.code(),
+        }
     }
 
     fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
@@ -699,12 +790,23 @@ impl IToggleProvider_Impl for Node_Impl {
 
 impl IExpandCollapseProvider_Impl for Node_Impl {
     fn Expand(&self) -> HRESULT {
-        self.shared.post(Action::Expand, self.id);
-        HRESULT(0)
+        match self.node() {
+            Ok(node) if node.enabled => {
+                self.shared.post(Action::Expand, self.id);
+                HRESULT(0)
+            }
+            Ok(_) => HRESULT(0x8004_0200_u32 as i32),
+            Err(error) => error.code(),
+        }
     }
     fn Collapse(&self) -> HRESULT {
-        self.shared.post(Action::Collapse, self.id);
-        HRESULT(0)
+        match self.node() {
+            Ok(_) => {
+                self.shared.post(Action::Collapse, self.id);
+                HRESULT(0)
+            }
+            Err(error) => error.code(),
+        }
     }
     fn ExpandCollapseState(&self) -> Result<ExpandCollapseState> {
         let node = self.node()?;

@@ -60,8 +60,10 @@ fn pick(owner: isize, picker: &FilePicker) -> windows::core::Result<Option<PathB
             )
         };
         if let (Ok(()), Some(item)) = (made.ok(), item) {
+            // Best-effort initial folder: a non-directory path must never prevent the dialog from
+            // opening.
             // SAFETY: `item` is a live shell item.
-            unsafe { dialog.SetFolder(&item) }.ok()?;
+            let _ = unsafe { dialog.SetFolder(&item) };
         }
     }
     let mut options = 0;

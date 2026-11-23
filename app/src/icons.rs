@@ -42,8 +42,8 @@ type Kept = (Arc<Vec<u8>>, Arc<Picture>);
 
 #[derive(Clone)]
 pub(crate) enum IconMessage {
-    /// Games' icons read anew at a scaling (its bits): their `SMALL` pictures.
-    Loaded(u32, Vec<(String, Arc<Picture>)>),
+    /// Games' icons read anew at a scaling (its bits) and DPI generation: their `SMALL` pictures.
+    Loaded(u32, u64, Vec<(String, Arc<Picture>)>),
     /// Wanted games' icons read for the icons' generation: each one's bytes and `LARGE` picture,
     /// or `None` when it has none that can be read.
     Kept(u64, Vec<(String, Option<Kept>)>),
@@ -55,13 +55,21 @@ impl From<IconMessage> for Message {
     }
 }
 
+/// A wanted game's icon kept whole in `IconState`: its bytes, `LARGE` picture, and a monotonic
+/// revision id (avoids `Arc::as_ptr` ABA in `page_art`).
+struct KeptIcon {
+    bytes: Arc<Vec<u8>>,
+    large: Arc<Picture>,
+    rev: u64,
+}
+
 /// The games' icons, by game id (see the module's doc).
 #[derive(Default)]
 pub(crate) struct IconState {
     /// Every game's icon at `SMALL`.
     small: HashMap<String, Arc<Picture>>,
-    /// The wanted games' icons, whole.
-    kept: HashMap<String, Kept>,
+    /// The wanted games' icons, whole: bytes, `LARGE` picture, and a monotonic revision id.
+    kept: HashMap<String, KeptIcon>,
     /// Kept icons read anew since: shown until their new read arrives.
     stale: HashSet<String>,
     /// Wanted games whose icon is being read.
@@ -70,6 +78,10 @@ pub(crate) struct IconState {
     unreadable: HashSet<String>,
     /// Counts the times icons were read anew or rescaled: a read asked for before is dropped.
     generation: u64,
+    /// Counts DPI rescales so a slow `Loaded` batch from an older DPI never overwrites `small`.
+    dpi_generation: u64,
+    /// Monotonic id assigned whenever a kept icon's bytes change (avoids `Arc::as_ptr` ABA).
+    next_icon_id: u64,
 }
 
 impl IconState {
@@ -77,7 +89,12 @@ impl IconState {
     /// the screen makes a capsule of them, the page's band blurs them, the Artwork dialog shows
     /// them).
     pub fn bytes(&self, id: &str) -> Option<&Arc<Vec<u8>>> {
-        self.kept.get(id).map(|(bytes, _)| bytes)
+        self.kept.get(id).map(|icon| &icon.bytes)
+    }
+
+    /// The bytes of a game's icon together with its monotonic revision id (for `page_art`).
+    pub fn bytes_with_id(&self, id: &str) -> Option<(&Arc<Vec<u8>>, u64)> {
+        self.kept.get(id).map(|icon| (&icon.bytes, icon.rev))
     }
 
     /// A game that is gone.
@@ -86,6 +103,15 @@ impl IconState {
         self.kept.remove(id);
         self.stale.remove(id);
         self.unreadable.remove(id);
+    }
+
+    /// Keeps only icons belonging to `ids` (after a full scan drops uninstalled games).
+    pub fn retain(&mut self, ids: &HashSet<&str>) {
+        self.small.retain(|id, _| ids.contains(id.as_str()));
+        self.kept.retain(|id, _| ids.contains(id.as_str()));
+        self.stale.retain(|id| ids.contains(id.as_str()));
+        self.reading.retain(|id| ids.contains(id.as_str()));
+        self.unreadable.retain(|id| ids.contains(id.as_str()));
     }
 
     /// Icons read anew: their `SMALL` pictures replace the old, and what is kept for those games
@@ -105,6 +131,7 @@ impl IconState {
     /// are dropped.
     fn rescaled(&mut self) {
         self.generation += 1;
+        self.dpi_generation += 1;
         self.kept.clear();
         self.stale.clear();
     }
@@ -146,11 +173,14 @@ impl IconState {
                 self.unreadable.insert(id);
                 continue;
             };
-            let bytes = match self.kept.get(&id) {
-                Some((old, _)) if **old == *bytes => Arc::clone(old),
-                _ => bytes,
+            let (bytes, rev) = match self.kept.get(&id) {
+                Some(old) if *old.bytes == *bytes => (Arc::clone(&old.bytes), old.rev),
+                _ => {
+                    self.next_icon_id += 1;
+                    (bytes, self.next_icon_id)
+                }
             };
-            self.kept.insert(id, (bytes, large));
+            self.kept.insert(id, KeptIcon { bytes, large, rev });
             any = true;
         }
         any
@@ -162,7 +192,7 @@ impl IconState {
         let kept = large
             .then(|| self.kept.get(id))
             .flatten()
-            .map(|(_, picture)| (picture, true));
+            .map(|icon| (&icon.large, true));
         kept.or_else(|| self.small.get(id).map(|picture| (picture, false)))
     }
 }
@@ -176,8 +206,9 @@ impl GameManager {
     /// Reads `games`' icons after the list is shown, so a large library appears without waiting,
     /// and decodes their `SMALL` pictures there. `prune` (full library only) also drops cached
     /// icons no game uses any more.
-    pub(crate) fn load_icons(games: Vec<Game>, prune: bool, context: &Ctx<Message>) {
+    pub(crate) fn load_icons(&self, games: Vec<Game>, prune: bool, context: &Ctx<Message>) {
         let scale = context.scale();
+        let dpi_generation = self.icons.dpi_generation;
         let [size, _] = pixel_sizes(scale);
         context.spawn_background(move || {
             let mut small = Vec::new();
@@ -186,7 +217,7 @@ impl GameManager {
                     small.push((id, Arc::new(picture)));
                 }
             });
-            IconMessage::Loaded(scale.to_bits(), small).into()
+            IconMessage::Loaded(scale.to_bits(), dpi_generation, small).into()
         });
     }
 
@@ -194,7 +225,7 @@ impl GameManager {
     /// pictures shown meanwhile.
     pub(crate) fn rescale_icons(&mut self, context: &Ctx<Message>) {
         self.icons.rescaled();
-        Self::load_icons(self.games.clone(), false, context);
+        self.load_icons(self.games.clone(), false, context);
     }
 
     /// Keeps the wanted games' icons whole (see the module's doc): the tiles near the screen, the
@@ -233,19 +264,34 @@ impl GameManager {
 
     pub(crate) fn handle_icon(&mut self, message: IconMessage, context: &Ctx<Message>) {
         match message {
-            IconMessage::Loaded(scale, icons) => {
-                let ids: HashSet<String> = icons.iter().map(|(id, _)| id.clone()).collect();
-                self.icons.loaded(icons);
-                // The scaling changed while they were read: they are read again for this one.
+            IconMessage::Loaded(scale, dpi_generation, icons) => {
+                // Drop stale batches decoded for an older DPI so they never overwrite newer icons.
+                if dpi_generation != self.icons.dpi_generation {
+                    context.quiet();
+                    return;
+                }
                 if scale != context.scale().to_bits() {
+                    let ids: HashSet<String> = icons.into_iter().map(|(id, _)| id).collect();
                     let games = self
                         .games
                         .iter()
                         .filter(|game| ids.contains(&game.id))
                         .cloned()
                         .collect();
-                    Self::load_icons(games, false, context);
+                    self.load_icons(games, false, context);
+                    context.quiet();
+                    return;
                 }
+                let known: HashSet<&str> = self.games.iter().map(|game| game.id.as_str()).collect();
+                let icons: Vec<_> = icons
+                    .into_iter()
+                    .filter(|(id, _)| known.contains(id.as_str()))
+                    .collect();
+                if icons.is_empty() {
+                    context.quiet();
+                    return;
+                }
+                self.icons.loaded(icons);
             }
             IconMessage::Kept(generation, icons) => {
                 if self.icons.kept_read(generation, icons) {
@@ -253,6 +299,8 @@ impl GameManager {
                     // them.
                     self.decode_near_covers(context);
                     self.request_previews(context);
+                } else {
+                    context.quiet();
                 }
             }
         }

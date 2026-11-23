@@ -11,7 +11,17 @@
 //!
 //! Only a signature embedded in the file counts; a file signed only through a Windows catalog reads
 //! as unsigned here, which suits vendor DLLs, all signed in the file.
+//!
+//! ReShade's files and its add-ons (`reject_broken`) are mostly not signed by a publisher Windows
+//! trusts: the Addon and development builds and most add-ons carry no signature, and the No Addons
+//! build is signed with ReShade's own self-signed certificate (`CN=ReShade`), which Windows answers
+//! with `CERT_E_UNTRUSTEDROOT`. Such a file is refused only when its signature is broken: the file
+//! changed after it was signed (`TRUST_E_BAD_DIGEST`), a certificate's own signature doesn't
+//! verify, or Windows distrusts the certificate (its Disallowed store). A signature Windows merely
+//! doesn't trust (self-signed, expired, an issuer it doesn't know) is worth what none is, since
+//! anyone can remove one, so it passes as an unsigned file does.
 
+use crate::{Error, Result};
 use std::path::Path;
 use windows::Win32::{
     CERT_NAME_SIMPLE_DISPLAY_TYPE, CertGetNameStringW, HANDLE, WINTRUST_DATA, WINTRUST_DATA_0,
@@ -23,10 +33,36 @@ use windows::core::{GUID, HSTRING, PCWSTR, PWSTR};
 
 /// `WINTRUST_ACTION_GENERIC_VERIFY_V2` (softpub.h): Authenticode's own policy.
 const GENERIC_VERIFY_V2: GUID = GUID::from_u128(0x00aac56b_cd44_11d0_8cc2_00c04fc295ee);
+/// `TRUST_E_BAD_DIGEST` (winerror.h): the file changed after it was signed.
+const TRUST_E_BAD_DIGEST: i32 = 0x8009_6010_u32 as i32;
+/// `TRUST_E_CERT_SIGNATURE` (winerror.h): a certificate's signature doesn't verify (forged).
+const TRUST_E_CERT_SIGNATURE: i32 = 0x8009_6004_u32 as i32;
+/// `TRUST_E_EXPLICIT_DISTRUST` (winerror.h): the certificate is in Windows' Disallowed store.
+const TRUST_E_EXPLICIT_DISTRUST: i32 = 0x800B_0111_u32 as i32;
 
-/// The name `file`'s signer goes by, when it is validly signed; `None` when it is not, or the
-/// name can't be read. Blocking: reads the whole file to check its hash.
-pub(crate) fn signer(file: &Path) -> Option<String> {
+/// What an offline Authenticode verification (`verify`) found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Verification {
+    /// A valid signature by a publisher Windows trusts, with its signer's name when it can be read.
+    Trusted(Option<String>),
+    /// No signature Windows trusts, and none showing a change either: unsigned, or signed by a
+    /// certificate Windows doesn't trust (self-signed, expired, an unknown issuer).
+    Untrusted,
+    /// A broken signature (`is_broken`), with Windows' answer.
+    Broken(i32),
+}
+
+/// Whether Windows' answer means the signature itself is broken, not merely untrusted: the file
+/// changed after it was signed, a certificate is forged, or Windows distrusts it.
+fn is_broken(status: i32) -> bool {
+    matches!(
+        status,
+        TRUST_E_BAD_DIGEST | TRUST_E_CERT_SIGNATURE | TRUST_E_EXPLICIT_DISTRUST
+    )
+}
+
+/// Checks `file`'s embedded Authenticode signature offline. Blocking: reads the whole file.
+pub(crate) fn verify(file: &Path) -> Verification {
     let path = HSTRING::from(file.as_os_str());
     let mut info = WINTRUST_FILE_INFO {
         cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
@@ -48,15 +84,36 @@ pub(crate) fn signer(file: &Path) -> Option<String> {
     // points to) outlives both calls; no window is passed, as no UI is asked for.
     let status = unsafe { WinVerifyTrustEx(std::ptr::null_mut(), &mut action, &mut data) };
     // Read while the verification's state is kept, before it is closed.
-    let name = if status == 0 {
-        signer_name(data.hWVTStateData)
-    } else {
-        None
+    let outcome = match status {
+        0 => Verification::Trusted(signer_name(data.hWVTStateData)),
+        status if is_broken(status) => Verification::Broken(status),
+        _ => Verification::Untrusted,
     };
     data.dwStateAction = WTD_STATEACTION_CLOSE as u32;
     // SAFETY: the same data, now asking to free the state the first call left in it.
     let _ = unsafe { WinVerifyTrustEx(std::ptr::null_mut(), &mut action, &mut data) };
-    name
+    outcome
+}
+
+/// Refuses `file` when its signature is broken (see the module's doc); a trusted, untrusted or
+/// missing signature passes. Blocking: reads the whole file to check its hash.
+pub(crate) fn reject_broken(file: &Path) -> Result<()> {
+    match verify(file) {
+        Verification::Trusted(_) | Verification::Untrusted => Ok(()),
+        Verification::Broken(code) => Err(Error::BrokenSignature {
+            path: file.to_path_buf(),
+            code: code as u32,
+        }),
+    }
+}
+
+/// The name `file`'s signer goes by, when it is validly signed; `None` when it is not, or the
+/// name can't be read. Blocking: reads the whole file to check its hash.
+pub(crate) fn signer(file: &Path) -> Option<String> {
+    match verify(file) {
+        Verification::Trusted(name) => name,
+        Verification::Untrusted | Verification::Broken(_) => None,
+    }
 }
 
 /// The first signer's certificate's simple name, from the state a successful verification left.
@@ -130,6 +187,51 @@ mod tests {
         }
         let name = signer(&runtime).unwrap();
         assert!(name.starts_with("Microsoft"), "{name}");
+        assert!(reject_broken(&runtime).is_ok());
+
+        // A byte changed in the middle of a signed PE breaks its digest: refused.
+        let tampered = std::env::temp_dir().join(format!("GM-tampered-{}.dll", std::process::id()));
+        let mut bytes = std::fs::read(&runtime).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xFF;
+        std::fs::write(&tampered, &bytes).unwrap();
+        assert_eq!(verify(&tampered), Verification::Broken(TRUST_E_BAD_DIGEST));
+        assert!(matches!(
+            reject_broken(&tampered),
+            Err(Error::BrokenSignature { .. })
+        ));
+        let _ = std::fs::remove_file(&tampered);
+    }
+
+    #[test]
+    fn only_a_broken_signature_is_refused() {
+        let file = std::env::temp_dir().join(format!("GM-no-signature-{}.dll", std::process::id()));
+        std::fs::write(&file, b"MZ not really a DLL").unwrap();
+        assert_eq!(verify(&file), Verification::Untrusted);
+        assert!(reject_broken(&file).is_ok());
+        std::fs::remove_file(&file).unwrap();
+
+        // Answers for a signature Windows doesn't trust, though the file is as it was signed.
+        const TRUST_E_NOSIGNATURE: i32 = 0x800B_0100_u32 as i32;
+        const CERT_E_EXPIRED: i32 = 0x800B_0101_u32 as i32;
+        // ReShade's No Addons build, signed with its own self-signed certificate.
+        const CERT_E_UNTRUSTEDROOT: i32 = 0x800B_0109_u32 as i32;
+        const CERT_E_CHAINING: i32 = 0x800B_010A_u32 as i32;
+        for untrusted in [
+            TRUST_E_NOSIGNATURE,
+            CERT_E_EXPIRED,
+            CERT_E_UNTRUSTEDROOT,
+            CERT_E_CHAINING,
+        ] {
+            assert!(!is_broken(untrusted), "0x{:08X}", untrusted as u32);
+        }
+        for broken in [
+            TRUST_E_BAD_DIGEST,
+            TRUST_E_CERT_SIGNATURE,
+            TRUST_E_EXPLICIT_DISTRUST,
+        ] {
+            assert!(is_broken(broken), "0x{:08X}", broken as u32);
+        }
     }
 
     #[test]

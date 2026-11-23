@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use windows::Win32::{
     FreeLibrary, GetProcAddress, HMODULE, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
@@ -686,9 +687,28 @@ impl Drop for Library {
     }
 }
 
+/// Serializes NVAPI initialization, DRS sessions, `NvAPI_Unload`, and `FreeLibrary` across
+/// threads so two callers never tear down the DLL under each other.
+static NVAPI_LOCK: Mutex<()> = Mutex::new(());
+
+/// Calls `NvAPI_Unload` on drop, before `_library` frees `nvapi64.dll` and `_lock` releases.
+struct InitGuard {
+    unload: NoArgs,
+    // Dropped after `Drop::drop` runs `NvAPI_Unload`, before `_lock` releases.
+    _library: Library,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl Drop for InitGuard {
+    fn drop(&mut self) {
+        // SAFETY: NVAPI was initialized before `InitGuard` was created, all sessions borrow
+        // `Nvapi` (so they drop first), and `NVAPI_LOCK` serializes all process uses.
+        let _ = unsafe { (self.unload)() };
+    }
+}
+
 /// The NVAPI functions Game Manager uses. NVAPI is unloaded and the library freed when dropped.
 struct Nvapi {
-    unload: NoArgs,
     create_session: CreateSession,
     destroy_session: SessionCall,
     load_settings: SessionCall,
@@ -702,8 +722,8 @@ struct Nvapi {
     delete_setting: ProfileSettingCall,
     delete_profile: ProfileCall,
     driver_version: GetDriverVersion,
-    // Last, so it is freed after `Drop::drop` unloaded NVAPI.
-    _library: Library,
+    // Last, so it unloads NVAPI and frees the library after all borrows end.
+    _guard: InitGuard,
 }
 
 /// The function `id` from `nvapi_QueryInterface`.
@@ -727,6 +747,7 @@ unsafe fn function<F: Copy>(query: QueryInterface, id: u32) -> Result<F> {
 impl Nvapi {
     /// NVAPI, or `None` without an NVIDIA driver.
     fn load() -> Result<Option<Self>> {
+        let lock = NVAPI_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: a constant wide string; the search is limited to System32, where the driver
         // installs the library, so no other folder can supply it.
         let module =
@@ -743,16 +764,23 @@ impl Nvapi {
         let query: QueryInterface = unsafe { std::mem::transmute(query) };
         // SAFETY: NvAPI_Initialize takes nothing and returns a status (0x0150E828).
         let initialize: NoArgs = unsafe { function(query, 0x0150_E828) }?;
-        // SAFETY: the function just found, with its signature; called once per load.
+        // Resolve `NvAPI_Unload` before initializing so any subsequent lookup failure still
+        // unloads NVAPI cleanly via `InitGuard`.
+        // SAFETY: NvAPI_Unload takes nothing and returns a status (0xD22BDD7E).
+        let unload: NoArgs = unsafe { function(query, 0xD22B_DD7E) }?;
+        // SAFETY: the function just found, with its signature; serialized by `NVAPI_LOCK`.
         match unsafe { initialize() } {
             NVIDIA_DEVICE_NOT_FOUND => return Ok(None),
             status => check(status, "start NVAPI")?,
         }
+        let guard = InitGuard {
+            unload,
+            _library: library,
+            _lock: lock,
+        };
         // SAFETY (each): the type is the one nvapi.h gives the function with this id
         // (nvapi_interface.h).
         Ok(Some(Self {
-            // SAFETY: NvAPI_Unload.
-            unload: unsafe { function(query, 0xD22B_DD7E) }?,
             // SAFETY: NvAPI_DRS_CreateSession.
             create_session: unsafe { function(query, 0x0694_D52E) }?,
             // SAFETY: NvAPI_DRS_DestroySession.
@@ -779,7 +807,7 @@ impl Nvapi {
             delete_profile: unsafe { function(query, 0x1709_3206) }?,
             // SAFETY: NvAPI_SYS_GetDriverAndBranchVersion.
             driver_version: unsafe { function(query, 0x2926_AAAD) }?,
-            _library: library,
+            _guard: guard,
         }))
     }
 
@@ -794,13 +822,6 @@ impl Nvapi {
         let status = unsafe { (self.load_settings)(session.handle) };
         check(status, "load the driver settings")?;
         Ok(session)
-    }
-}
-
-impl Drop for Nvapi {
-    fn drop(&mut self) {
-        // SAFETY: NVAPI was initialized by `load`, and every session is gone (they borrow `self`).
-        let _ = unsafe { (self.unload)() };
     }
 }
 

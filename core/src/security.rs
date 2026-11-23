@@ -13,23 +13,28 @@
 //! junction only when its owner is Administrators, SYSTEM or TrustedInstaller. A standard user
 //! owns what they create, so this tells apart what they could have put in place (a folder in
 //! `%ProgramData%`, a junction) from what an administrator or Windows made. The owner read is the
-//! path's own: a junction or symbolic link is opened, not followed.
+//! path's own: a junction or symbolic link is opened, not followed. Handle-based DACL helpers
+//! (`grant_with_backup`, `reject_link_handle`) reject symlink and mount-point reparse tags while
+//! still allowing non-link reparse points such as CompactOS/WOF and OneDrive cloud files.
 
 use crate::elevate::OwnedHandle;
 use crate::{Error, Result};
 use std::fs;
+use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use windows::Win32::{
     ConvertSidToStringSidW, ConvertStringSidToSidW, DACL_SECURITY_INFORMATION, DELETE,
-    EXPLICIT_ACCESS_W, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, GRANT_ACCESS, GetCurrentProcess,
-    GetNamedSecurityInfoW, GetSecurityInfo, GetTokenInformation, HANDLE, HLOCAL, LocalFree,
-    OWNER_SECURITY_INFORMATION, OpenProcessToken, PACL, PSECURITY_DESCRIPTOR, PSID, READ_CONTROL,
-    SE_FILE_OBJECT, SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetEntriesInAclW, SetNamedSecurityInfoW,
-    TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
-    TokenElevation, TokenUser,
+    ERROR_REPARSE_POINT_ENCOUNTERED, EXPLICIT_ACCESS_W, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FileAttributeTagInfo, GRANT_ACCESS, GetCurrentProcess, GetFileInformationByHandleEx,
+    GetSecurityInfo, GetTokenInformation, HANDLE, HLOCAL, IO_REPARSE_TAG_MOUNT_POINT,
+    IO_REPARSE_TAG_SYMLINK, LocalFree, OWNER_SECURITY_INFORMATION, OpenProcessToken, PACL,
+    PSECURITY_DESCRIPTOR, PSID, READ_CONTROL, SE_FILE_OBJECT, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    SetEntriesInAclW, SetSecurityInfo, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TRUSTEE_IS_SID,
+    TRUSTEE_IS_UNKNOWN, TRUSTEE_W, TokenElevation, TokenUser, WRITE_DAC,
 };
 use windows::core::{HSTRING, PWSTR, WIN32_ERROR};
 
@@ -55,8 +60,9 @@ pub(crate) fn current_user_sid() -> Result<String> {
     let mut size = 0u32;
     // SAFETY: asks only for the size; `size` is a valid out-pointer. It fails by design.
     let _ = unsafe { GetTokenInformation(token.0, TokenUser, None, 0, &mut size) };
-    // u64 storage keeps the TOKEN_USER at the start of the buffer aligned.
-    let mut buffer = vec![0u64; (size as usize).div_ceil(8).max(1)];
+    // u64 storage keeps the TOKEN_USER at the start of the buffer aligned and large enough.
+    let min_words = size_of::<TOKEN_USER>().div_ceil(8);
+    let mut buffer = vec![0u64; (size as usize).div_ceil(8).max(min_words)];
     // SAFETY: `buffer` holds at least `size` bytes, and `size` is a valid out-pointer.
     let filled = unsafe {
         GetTokenInformation(
@@ -162,9 +168,53 @@ fn process_token() -> Result<OwnedHandle> {
     Ok(OwnedHandle(token))
 }
 
+/// A file's previous DACL, kept in memory so a failed mod operation can restore it.
+pub(crate) struct DaclBackup {
+    /// Points into `_descriptor`, or null when the file had a NULL DACL.
+    dacl: PACL,
+    _descriptor: Local,
+}
+
+/// Refuses an already-open handle when it is a symbolic link or NTFS mount point (junction),
+/// returning its Win32 file attributes otherwise. Benign non-link reparse points such as
+/// CompactOS/WOF (`IO_REPARSE_TAG_WOF`) or OneDrive cloud files are allowed.
+pub(crate) fn reject_link_handle(file: &fs::File, path: &Path) -> Result<u32> {
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: `file` is an open handle and `info` is a properly sized `FILE_ATTRIBUTE_TAG_INFO`.
+    unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileAttributeTagInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    }
+    .ok()
+    .map_err(Error::windows(format!(
+        "the attributes of {}",
+        path.display()
+    )))?;
+    let is_reparse = info.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT as u32) != 0;
+    let is_link_tag =
+        info.ReparseTag == IO_REPARSE_TAG_SYMLINK || info.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT;
+    if is_reparse && is_link_tag {
+        return Err(Error::io(path)(io::Error::from_raw_os_error(
+            ERROR_REPARSE_POINT_ENCOUNTERED,
+        )));
+    }
+    Ok(info.FileAttributes)
+}
+
 /// Adds an entry granting `rights` to `sid` on `path` (a file, or a folder whose files and
-/// subfolders inherit it), keeping the entries already there.
+/// subfolders inherit it), keeping the entries already there. Opens the target once without
+/// following reparse points and modifies the DACL on that handle to prevent symlink TOCTOU swaps.
 pub(crate) fn grant(path: &Path, sid: &str, rights: u32) -> Result<()> {
+    grant_with_backup(path, sid, rights).map(|_| ())
+}
+
+/// Like `grant`, returning the target's previous DACL so a rollback can restore it with
+/// `restore_dacl`.
+pub(crate) fn grant_with_backup(path: &Path, sid: &str, rights: u32) -> Result<DaclBackup> {
     let context = || format!("the permissions of {}", path.display());
     let check = |code: u32| match code {
         0 => Ok(()),
@@ -173,7 +223,13 @@ pub(crate) fn grant(path: &Path, sid: &str, rights: u32) -> Result<()> {
             source: WIN32_ERROR(code).to_hresult().into(),
         }),
     };
-    let name = HSTRING::from(path.as_os_str());
+    let file = fs::OpenOptions::new()
+        .access_mode((READ_CONTROL | WRITE_DAC) as u32)
+        .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS) as u32)
+        .open(path)
+        .map_err(Error::io(path))?;
+    let attributes = reject_link_handle(&file, path)?;
+
     let mut sid_ptr: PSID = std::ptr::null_mut();
     // SAFETY: `HSTRING` is null-terminated; `sid_ptr` is a valid out-pointer, freed by `_sid`.
     let converted = unsafe { ConvertStringSidToSidW(&HSTRING::from(sid), &mut sid_ptr) };
@@ -182,24 +238,27 @@ pub(crate) fn grant(path: &Path, sid: &str, rights: u32) -> Result<()> {
 
     let mut dacl: PACL = std::ptr::null_mut();
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-    // SAFETY: the out-pointers are valid; `dacl` points into `descriptor`, freed by `_descriptor`
-    // after its last use below.
+    // SAFETY: `file` is open with READ_CONTROL | WRITE_DAC and outlives the call; `dacl` points
+    // into `descriptor`, owned by `backup` below until dropped.
     let code = unsafe {
-        GetNamedSecurityInfoW(
-            &name,
+        GetSecurityInfo(
+            file.as_raw_handle(),
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION as u32,
             None,
             None,
             Some(&mut dacl),
             None,
-            &mut descriptor,
+            Some(&mut descriptor),
         )
     };
-    let _descriptor = Local(descriptor);
+    let backup = DaclBackup {
+        dacl,
+        _descriptor: Local(descriptor),
+    };
     check(code)?;
 
-    let inheritance = if path.is_dir() {
+    let inheritance = if attributes & (FILE_ATTRIBUTE_DIRECTORY as u32) != 0 {
         SUB_CONTAINERS_AND_OBJECTS_INHERIT as u32
     } else {
         0
@@ -216,15 +275,17 @@ pub(crate) fn grant(path: &Path, sid: &str, rights: u32) -> Result<()> {
         },
     };
     let mut new_dacl: PACL = std::ptr::null_mut();
-    // SAFETY: a list of one entry, `entry`, which names the live SID; `dacl` is the file's list,
-    // alive with `_descriptor`; `new_dacl` is a valid out-pointer, freed by `_new_dacl`.
-    let code = unsafe { SetEntriesInAclW(1, Some(&raw mut entry), Some(dacl), &mut new_dacl) };
+    // SAFETY: a list of one entry, `entry`, which names the live SID; `backup.dacl` is the file's
+    // list, alive with `backup._descriptor`; `new_dacl` is a valid out-pointer, freed by
+    // `_new_dacl`.
+    let code =
+        unsafe { SetEntriesInAclW(1, Some(&raw mut entry), Some(backup.dacl), &mut new_dacl) };
     let _new_dacl = Local(new_dacl.cast());
     check(code)?;
-    // SAFETY: `name` is null-terminated and `new_dacl` a valid list until `_new_dacl` drops.
+    // SAFETY: `file` is open with WRITE_DAC and `new_dacl` is valid until `_new_dacl` drops.
     let code = unsafe {
-        SetNamedSecurityInfoW(
-            &name,
+        SetSecurityInfo(
+            file.as_raw_handle(),
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION as u32,
             None,
@@ -233,7 +294,41 @@ pub(crate) fn grant(path: &Path, sid: &str, rights: u32) -> Result<()> {
             None,
         )
     };
-    check(code)
+    check(code)?;
+    Ok(backup)
+}
+
+/// Restores a DACL previously captured by `grant_with_backup` on `path`, without following
+/// reparse points.
+pub(crate) fn restore_dacl(path: &Path, backup: &DaclBackup) -> Result<()> {
+    let context = || format!("restoring permissions of {}", path.display());
+    let file = fs::OpenOptions::new()
+        .access_mode((READ_CONTROL | WRITE_DAC) as u32)
+        .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS) as u32)
+        .open(path)
+        .map_err(Error::io(path))?;
+    let _ = reject_link_handle(&file, path)?;
+    let dacl = (!backup.dacl.is_null()).then_some(backup.dacl);
+    // SAFETY: `file` is open with WRITE_DAC; `backup.dacl`, if non-null, points into the live
+    // security descriptor owned by `backup`.
+    let code = unsafe {
+        SetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION as u32,
+            None,
+            None,
+            dacl,
+            None,
+        )
+    };
+    match code {
+        0 => Ok(()),
+        code => Err(Error::Windows {
+            context: context(),
+            source: WIN32_ERROR(code).to_hresult().into(),
+        }),
+    }
 }
 
 /// Memory Windows allocated with `LocalAlloc` (a SID, security descriptor, access list or
@@ -279,14 +374,34 @@ mod tests {
         let file = dir.join("ReShade.ini");
         fs::write(&file, b"").unwrap();
 
-        grant(&file, ALL_APPLICATION_PACKAGES, READ_EXECUTE).unwrap();
+        let backup = grant_with_backup(&file, ALL_APPLICATION_PACKAGES, READ_EXECUTE).unwrap();
         grant(&file, &sid, MODIFY).unwrap();
         // icacls lists the new entries: ALL APPLICATION PACKAGES' by name.
         let listing = Command::new("icacls").arg(&file).output().unwrap();
         let listing = String::from_utf8_lossy(&listing.stdout).to_ascii_uppercase();
         assert!(listing.contains("APPLICATION PACKAGE"), "{listing}");
+        // Restoring the saved DACL removes the granted explicit ACEs.
+        restore_dacl(&file, &backup).unwrap();
+        let restored = Command::new("icacls").arg(&file).output().unwrap();
+        let restored = String::from_utf8_lossy(&restored.stdout).to_ascii_uppercase();
+        assert!(!restored.contains("APPLICATION PACKAGE"), "{restored}");
         assert!(grant(&dir.join("missing"), &sid, MODIFY).is_err());
         assert!(grant(&file, "not a SID", MODIFY).is_err());
+        // A junction must be refused rather than having its target's DACL modified.
+        let target = dir.join("target");
+        fs::create_dir(&target).unwrap();
+        let link = dir.join("link");
+        junction(&link, &target);
+        let err = grant(&link, &sid, MODIFY).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Io { ref source, .. }
+                    if source.raw_os_error() == Some(ERROR_REPARSE_POINT_ENCOUNTERED)
+            ),
+            "{err}"
+        );
+        fs::remove_dir(&link).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 

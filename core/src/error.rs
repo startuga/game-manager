@@ -38,6 +38,8 @@ pub enum Error {
     ResponseTooLarge { url: String },
     /// An address that is not `https://host/…`.
     InvalidUrl(String),
+    /// A launch URI whose scheme is not one Game Manager allows handing to the Windows shell.
+    UnsupportedUri(String),
     /// A program that ships next to Game Manager is missing.
     ToolMissing(PathBuf),
     /// 7-Zip could not unpack an archive; `code` is its exit code.
@@ -88,6 +90,31 @@ pub enum Error {
     EmptyFolder(PathBuf),
     /// A folder to back up is larger than the limit.
     FolderTooLarge { folder: PathBuf, limit_gb: u64 },
+    /// A folder refused by save backups because it is a drive root, shared/system folder, or
+    /// overlaps Game Manager's own backups folder.
+    UnsafeBackupFolder(PathBuf),
+    /// A saves folder is itself a symbolic link or junction and cannot be replaced by restore.
+    SymlinkBackupFolder(PathBuf),
+    /// Restoring a save backup failed and rolling back the previous saves folder also failed.
+    RestoreRollbackFailed {
+        saves: PathBuf,
+        previous: PathBuf,
+        error: String,
+        rollback_error: String,
+    },
+    /// An archive filter starts with `@`, which 7-Zip would read as a listfile.
+    UnsafeArchiveFilter(String),
+    /// A downloaded binary whose signature is broken: changed after it was signed, or its
+    /// certificate forged or distrusted by Windows (`signature::reject_broken`).
+    BrokenSignature { path: PathBuf, code: u32 },
+    /// A restore put the backup in place, but links the saves folder held (`links`, relative to
+    /// it; none listed when it couldn't be read) couldn't be moved back into it: the previous
+    /// saves, those links among them, are still in `previous`.
+    LinksNotPutBack {
+        saves: PathBuf,
+        previous: PathBuf,
+        links: Vec<PathBuf>,
+    },
     /// Something an earlier step left is where Game Manager must put a folder.
     InTheWay(PathBuf),
     /// A release list or build list answered with nothing to download.
@@ -99,10 +126,18 @@ pub enum Error {
     DigestMismatch { url: String },
     /// A downloaded mod has no build for Windows in it.
     NoModBuild(PathBuf),
+    /// A downloaded mod archive or release held none of the expected DLLs.
+    EmptyModArchive(String),
+    /// A downloaded mod binary is corrupt or has the wrong PE architecture.
+    InvalidModBinary(String),
     /// The mod cannot be installed in this game; the text says why.
     NotInstallable(String),
     /// A job did and saved its work, but left some of it out; the text names what.
     Incomplete(String),
+    /// An HTTP request header was rejected (contains control characters or lacks `Name: value`).
+    InvalidHeader,
+    /// A SteamGridDB API key contained line breaks or control characters.
+    InvalidApiKey,
     /// An NVIDIA driver settings call failed; `status` is NVAPI's.
     Nvapi { action: &'static str, status: i32 },
     /// The folder for the app's files is unknown: this environment variable is not set.
@@ -144,6 +179,7 @@ impl fmt::Display for Error {
             Self::WebJson { url, source } => write!(f, "{url}: {source}"),
             Self::ResponseTooLarge { url } => write!(f, "{url}: the answer is too large"),
             Self::InvalidUrl(url) => write!(f, "{url} is not an https address"),
+            Self::UnsupportedUri(uri) => write!(f, "{uri} is not a supported launch address"),
             Self::ToolMissing(path) => write!(
                 f,
                 "{} is missing: it ships in Game Manager's folder",
@@ -220,6 +256,61 @@ impl fmt::Display for Error {
                 "{} is larger than {limit_gb} GB, too large to back up.",
                 folder.display()
             ),
+            Self::UnsafeBackupFolder(path) => write!(
+                f,
+                "{} cannot be backed up or replaced as a saves folder.",
+                path.display()
+            ),
+            Self::SymlinkBackupFolder(path) => write!(
+                f,
+                "{} is a symbolic link or junction and cannot be replaced by restore.",
+                path.display()
+            ),
+            Self::RestoreRollbackFailed {
+                saves,
+                previous,
+                error,
+                rollback_error,
+            } => write!(
+                f,
+                "Could not put the restored saves into {} ({error}), and could not put the previous saves back ({rollback_error}). Your previous saves are still in {}.",
+                saves.display(),
+                previous.display()
+            ),
+            Self::UnsafeArchiveFilter(filter) => {
+                write!(f, "Refused archive filter starting with '@': {filter}")
+            }
+            Self::BrokenSignature { path, code } => write!(
+                f,
+                "{}'s signature is broken (0x{code:08X}): it changed after it was signed, or Windows \
+                 distrusts its certificate. It was not kept.",
+                path.file_name().map_or_else(
+                    || path.display().to_string(),
+                    |n| n.to_string_lossy().into_owned()
+                )
+            ),
+            Self::LinksNotPutBack {
+                saves,
+                previous,
+                links,
+            } => {
+                let names: Vec<String> = links
+                    .iter()
+                    .map(|link| link.display().to_string())
+                    .collect();
+                let which = if names.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", names.join(", "))
+                };
+                write!(
+                    f,
+                    "The backup was restored into {}, but links the saves folder had{which} \
+                     couldn't be put back into it: they are still in {}, with the saves it replaced.",
+                    saves.display(),
+                    previous.display()
+                )
+            }
             Self::InTheWay(path) => write!(
                 f,
                 "{} is in the way: move or delete it, then try again.",
@@ -236,7 +327,14 @@ impl fmt::Display for Error {
             Self::NoModBuild(path) => {
                 write!(f, "{} holds no 32 or 64-bit Windows build", path.display())
             }
-            Self::NotInstallable(message) | Self::Incomplete(message) => f.write_str(message),
+            Self::EmptyModArchive(message)
+            | Self::InvalidModBinary(message)
+            | Self::NotInstallable(message)
+            | Self::Incomplete(message) => f.write_str(message),
+            Self::InvalidHeader => f.write_str("Invalid HTTP request header."),
+            Self::InvalidApiKey => f.write_str(
+                "The SteamGridDB API key cannot contain line breaks or control characters.",
+            ),
             Self::Nvapi { action, status } => write!(
                 f,
                 "NVIDIA driver settings: could not {action}: {} (NVAPI {status})",

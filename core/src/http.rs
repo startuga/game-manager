@@ -1,7 +1,8 @@
 //! Minimal HTTPS `GET`s over WinHTTP, Windows' own HTTP client: it uses the system's proxy
 //! settings and certificate store, and follows redirects, with no extra crates. `get` reads small
-//! answers into memory (`get_with` sends request headers too, as an API key; they never go into a
-//! URL or an error), `download` streams a file to disk, `etag` asks only for the headers.
+//! answers into memory (`get_with` sends request headers too, as an API key, with HTTP redirects
+//! disabled so auth headers never leak cross-origin; headers never go into a URL or an error),
+//! `download` streams a file to disk, `etag` asks only for the headers.
 //! Blocking: call them off the UI thread.
 //!
 //! The process has one WinHTTP session (`session`), opened by the first request and kept, with
@@ -16,9 +17,10 @@ use std::path::Path;
 use std::sync::OnceLock;
 use windows::Win32::{
     HINTERNET, INTERNET_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_QUERY_ETAG, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle,
-    WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData,
-    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_ETAG,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
+    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -93,14 +95,39 @@ fn download_to(url: &str, file: &Path) -> Result<()> {
     out.flush().map_err(Error::io(file))
 }
 
-/// `https://host/path?query` as `("host", "/path?query")`.
+/// `https://host/path?query` as `("host", "/path?query")`, rejecting control characters, embedded
+/// credentials, explicit ports, or malformed hosts.
 fn split_url(url: &str) -> Option<(&str, &str)> {
+    if url.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return None;
+    }
     let rest = url.strip_prefix("https://")?;
+    // Fragments are never sent over HTTP.
+    let rest = rest.split_once('#').map_or(rest, |(before, _)| before);
     let (host, path) = match rest.find('/') {
         Some(slash) => rest.split_at(slash),
         None => (rest, "/"),
     };
-    (!host.is_empty()).then_some((host, path))
+    if host.is_empty()
+        || host
+            .bytes()
+            .any(|b| matches!(b, b'@' | b':' | b'\\' | b' ' | b'?'))
+    {
+        return None;
+    }
+    Some((host, path))
+}
+
+/// Validates a single `"Name: value"` request header line, blocking CRLF / control-byte injection.
+fn valid_header(header: &str) -> bool {
+    let Some((name, _value)) = header.split_once(':') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && !header.bytes().any(|b| b < 0x20 || b == 0x7F)
 }
 
 /// The process's WinHTTP session (see the module's doc). When two threads open one at once, the
@@ -158,6 +185,9 @@ impl Response {
 
     fn request(url: &str, method: PCWSTR, headers: &[String]) -> Result<Self> {
         let (host, path) = split_url(url).ok_or_else(|| Error::InvalidUrl(url.to_owned()))?;
+        if !headers.iter().all(|header| valid_header(header)) {
+            return Err(Error::InvalidHeader);
+        }
         let session = session().map_err(Error::windows(url))?;
         let host_name = HSTRING::from(host);
         // SAFETY: the process's session handle, never closed, and a valid wide string.
@@ -179,6 +209,23 @@ impl Response {
             )
         })
         .map_err(Error::windows(url))?;
+        // Never follow redirects when custom headers (such as `Authorization: Bearer`) are set,
+        // so credentials cannot leak to another origin.
+        if !headers.is_empty() {
+            let mut policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER as u32;
+            // SAFETY: `request` is a live request handle; `policy` is a u32 option value of its
+            // size.
+            unsafe {
+                WinHttpSetOption(
+                    Some(request.0),
+                    WINHTTP_OPTION_REDIRECT_POLICY as u32,
+                    (&raw mut policy).cast(),
+                    size_of::<u32>() as u32,
+                )
+            }
+            .ok()
+            .map_err(Error::windows(url))?;
+        }
         // Extra headers, one a line; a length of -1 means the string ends at its null.
         let headers = (!headers.is_empty()).then(|| HSTRING::from(headers.join("\r\n")));
         let headers_length = if headers.is_some() { u32::MAX } else { 0 };
@@ -327,8 +374,33 @@ mod tests {
             Some(("nightly.link", "/a/b.zip?x=1"))
         );
         assert_eq!(split_url("https://example.com"), Some(("example.com", "/")));
+        assert_eq!(
+            split_url("https://example.com/page#section"),
+            Some(("example.com", "/page"))
+        );
         assert_eq!(split_url("http://example.com/"), None);
         assert_eq!(split_url("https:///path"), None);
+        assert_eq!(split_url("https://user@example.com/"), None);
+        assert_eq!(split_url("https://example.com:8443/"), None);
+        assert_eq!(split_url("https://example.com?q=1"), None);
+        assert_eq!(split_url("https://example.com/a\r\nb"), None);
+    }
+
+    #[test]
+    fn rejects_injected_headers() {
+        assert!(valid_header("Authorization: Bearer abc123"));
+        assert!(!valid_header("Authorization: Bearer abc\r\nX-Evil: 1"));
+        assert!(!valid_header("Authorization: Bearer abc\n"));
+        assert!(!valid_header("Authorization: Bearer abc\0"));
+        assert!(!valid_header("no-colon"));
+        assert!(!valid_header(": missing-name"));
+        assert!(matches!(
+            get_with(
+                "https://example.com/api",
+                &["Authorization: Bearer bad\r\nHost: evil".into()]
+            ),
+            Err(Error::InvalidHeader)
+        ));
     }
 
     #[test]

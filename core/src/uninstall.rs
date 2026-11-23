@@ -136,7 +136,8 @@ pub(crate) fn route_in(game: &Game, entries: &[Entry]) -> Option<Route> {
 }
 
 /// An `UninstallString` as program and arguments: a quoted program, else everything up to the
-/// first `.exe`, else the first word. `None` when it is empty.
+/// first `.exe` ending at whitespace or end-of-string, else the first word. `None` when it is
+/// empty.
 pub(crate) fn split_command(command: &str) -> Option<(PathBuf, String)> {
     let command = command.trim();
     if command.is_empty() {
@@ -145,13 +146,28 @@ pub(crate) fn split_command(command: &str) -> Option<(PathBuf, String)> {
     let (program, args) = if let Some(rest) = command.strip_prefix('"') {
         let end = rest.find('"').unwrap_or(rest.len());
         (&rest[..end], rest.get(end + 1..).unwrap_or_default())
-    } else if let Some(at) = command.to_ascii_lowercase().find(".exe") {
-        command.split_at(at + 4)
+    } else if let Some(end) = unquoted_exe_end(command) {
+        command.split_at(end)
     } else {
         command.split_once(' ').unwrap_or((command, ""))
     };
     let program = program.trim();
     (!program.is_empty()).then(|| (PathBuf::from(program), args.trim().to_owned()))
+}
+
+/// Byte offset immediately after the first `.exe` (ASCII case-insensitive) that ends at
+/// whitespace or end-of-string, so folder names containing `.exe` are not split mid-path.
+fn unquoted_exe_end(command: &str) -> Option<usize> {
+    for (start, window) in command.as_bytes().windows(4).enumerate() {
+        if window.eq_ignore_ascii_case(b".exe") {
+            let end = start + 4;
+            let after = command.get(end..).unwrap_or_default();
+            if after.is_empty() || after.starts_with(char::is_whitespace) {
+                return Some(end);
+            }
+        }
+    }
+    None
 }
 
 /// The Uninstall entries of this machine and user that name a folder and a command.
@@ -247,6 +263,21 @@ mod tests {
                     r"C:\Program Files (x86)\Common Files\EAInstaller\Syndicate\Cleanup.exe"
                 ),
                 "uninstall_game".to_owned()
+            ))
+        );
+        // Folder names containing `.exe` must not split mid-path.
+        assert_eq!(
+            split_command(r"C:\Games\My.exe.Game\unins000.exe /SILENT"),
+            Some((
+                PathBuf::from(r"C:\Games\My.exe.Game\unins000.exe"),
+                "/SILENT".to_owned()
+            ))
+        );
+        assert_eq!(
+            split_command(r"C:\Games\Game.exe\unins000.exe"),
+            Some((
+                PathBuf::from(r"C:\Games\Game.exe\unins000.exe"),
+                String::new()
             ))
         );
         assert_eq!(split_command("   "), None);

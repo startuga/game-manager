@@ -28,12 +28,14 @@ holds the rules and facts that span them.
   - `sizes.rs` (each game's install folder measured, links not followed, kept a day in
     `cache\sizes.json`) and `watch.rs` (new installs: the folders and `HKLM` keys the store
     scanners read, each scanner's `watched_folders` or `WATCHED_KEYS`, waited on together with
-    change notifications; Xbox and custom games aren't watched).
+    change notifications and a manual-reset `Stop` cancellation event; Xbox and custom games
+    aren't watched).
   - `unreal.rs` (an Unreal Engine game's root launcher names the program the game runs as, where
     mods go: its resource `RCDATA 201`).
 - **Around games**:
   - `launcher.rs` (`launch`, `open_folder`; both on the UI thread, whose COM apartment the Shell
-    needs).
+    needs; `launch` restricts URI schemes to `ALLOWED_URI_SCHEMES`, `shell:` to
+    `shell:AppsFolder\`, and rejects control characters).
   - `uninstall.rs` (how a game is uninstalled: `route` reads the registry, `run` hands over
     through `launch`; nothing is deleted here).
   - `icon.rs` (the user's own icon first (`set_own`, `%APPDATA%\Game Manager\icons`), else icons
@@ -65,8 +67,8 @@ holds the rules and facts that span them.
     changed, by hand, and Restore, which backs up the saves it replaces first).
   - `nexus_mods.rs` (a game's Nexus Mods page: its domain from `games.json`'s `nexusMods`, else
     by name in Nexus's public list of games, cached a week; else Nexus's games search).
-  - `http.rs` (WinHTTP `get`/`get_with` (request headers, an API key)/`download`/`etag`, on one
-    session for the process).
+  - `http.rs` (WinHTTP `get`/`get_with` (request headers, an API key, with HTTP redirects disabled
+    so auth headers never leak cross-origin)/`download`/`etag`, on one session for the process).
   - `steamgriddb.rs` (SteamGridDB's API v2 with the user's own key: a game by Steam app id or by
     name, its covers, heroes, logos and icons a page at a time, thumbnails cached, a picture
     chosen downloaded; which was chosen, in `steamgriddb.json`) and `credentials.rs` (secrets in
@@ -89,11 +91,14 @@ holds the rules and facts that span them.
   - `mods/upscalers.rs` (DLSS, Streamline, FSR 3.1+, XeSS DLLs: the shipped
     `config/upscalers.json`, the vendors' versions, the cache, `scan`, `swap`, `restore`; swaps
     are recorded in `mods.json` under `upscalers`; `update_for`, a swapped DLL's newer version)
-    and `signature.rs` (`WinVerifyTrust`, and the signer's name, which must be the kind's vendor).
+    and `signature.rs` (`WinVerifyTrust`, and the signer's name, which must be the kind's vendor;
+    ReShade's files and add-ons are refused only for a broken signature, `reject_broken`).
   - `mods/updates.rs` (update notices: the installed ReShade or DXVK line, `Line`, its latest
     build kept a day in `cache\mod-latest.json` (failures an hour), installs `remember` theirs,
     `newer` by version, HDR-mod's two parts or commit).
-  - `seven_zip.rs` (the shipped 7-Zip: names after `--`, stopped after ten minutes).
+  - `seven_zip.rs` (the shipped 7-Zip: names after `--`, `@`-prefixed paths prefixed with `.\`,
+    stopped after ten minutes; extractions accept exit code 1 warnings while packing requires exit
+    code 0 and supports excluding skipped links).
   - `elevate.rs` (`runas` + `--file-ops` / `--reshade-ops` / `--nvidia-ops` /
     `--gpu-scheduling`; long work in a file checked by its SHA-256; `check_paths`, where work
     as administrator may go).
@@ -113,8 +118,13 @@ holds the rules and facts that span them.
   - `error.rs` (`Error`, `Result`, `ScanError`).
   - `crash.rs` (the crash log: a panic hook writes `crash.log`, the next start takes it once).
   - `crypto.rs` (SHA-256 and random bytes from Windows' CNG).
-  - `json_file.rs` (where files live, JSON load/save) and `whole_file.rs` (files written whole,
-    through a temporary file of their own; leftovers pruned after ten minutes).
+  - `json_file.rs` (where files live, JSON load with sharing-violation retry, `save` synced for
+    roaming `%APPDATA%` files, `save_cache` unsynced for `%LOCALAPPDATA%` caches, and `FileLock`
+    cross-process & cross-thread locking through session-scoped Windows named mutexes
+    (`CreateMutexW` under `Local\`) keyed by canonical path, leaving no `.lock` files on disk) and
+    `whole_file.rs` (files written whole through a temporary file of their own with PID-reuse and
+    rename retries, `read_with_retry`, flushed to the disk first only for the user's own files,
+    `write_synced`, not caches; leftovers pruned after ten minutes).
   - `bytes.rs` (little-endian numbers in file data, `None` past the end).
   - `picture_cache.rs` (a folder of downloaded pictures kept byte for byte, with week-long
     misses, for covers and page art).
@@ -122,7 +132,9 @@ holds the rules and facts that span them.
     and when animated covers play (`AnimatedCovers`), saved by `config::save_appearance` under
     `appearance`; Windows' light or dark apps,
     transparency effects, accent palette and whether it has Mica, read from the registry).
-  - `security.rs` (the user's SID, whether elevated, granting file rights, `owner_is_admin`).
+  - `security.rs` (the user's SID, whether elevated, handle-based granting and rollback DACL
+    restoration rejecting symlink/mount-point reparse tags via `reject_link_handle` while allowing
+    CompactOS/OneDrive files, `owner_is_admin`).
   - `clipboard.rs` (a file (`CF_HDROP`) or text (`CF_UNICODETEXT`) put on the clipboard, and its
     text read back, through a message-only window).
   - `version_info.rs` (a file's `ProductName`/`ProductVersion`, and its fixed file version).
@@ -137,8 +149,9 @@ holds the rules and facts that span them.
 
 ## Scanning
 - `scan_all` runs these steps in order:
-  1. The store scanners (`SCANNERS` in `lib.rs`, in priority order: when two stores report one
-     install folder, the earlier keeps the game).
+  1. The store scanners (`SCANNERS` in `lib.rs`, running concurrently in `std::thread::scope` while
+     local config and custom games load on the calling thread, then merged in priority order: when
+     two stores report one install folder, the earlier keeps the game).
   2. `config::apply`.
   3. `default_program`.
   4. `dedupe_install_dirs` (a dropped duplicate gives its program to the kept game).
@@ -165,7 +178,9 @@ holds the rules and facts that span them.
   game's backups folder name and its After each session switch). The SteamGridDB key is in
   Credential Manager, not in a file.
   - They are loaded before saving, so an unreadable file is never overwritten, and unknown fields
-    are kept.
+    are kept. Each read-modify-write acquires a session-scoped Windows named mutex keyed by the
+    file's path (`json_file::lock`), serializing threads and separate `app.exe` processes without
+    leaving `.lock` files in `%APPDATA%\Game Manager`.
 - `json_file::local_file` → `%LOCALAPPDATA%\Game Manager`: caches, safe to delete
   (`cache\sizes.json` among them: each game's size and when it was measured).
 - `Documents\Game Manager\Save backups\<game>\<YYYY-MM-DD HH-MM-SS>.zip` (`save_backups.rs`):
@@ -334,11 +349,12 @@ holds the rules and facts that span them.
     characters: Deploy to many protected games), so the elevated copy uses nothing another
     program changed. Game Manager deletes that file afterwards, never the elevated copy.
   - **The elevated copy checks the work before any of it runs** (`mods::vet`,
-    `elevate::check_paths`): whole local paths, none in `%SystemRoot%`, no junction or symbolic
-    link a standard user made on the way (an administrator's is followed), none inside a
-    `CopyTree`'s source, and `Writable` only for ReShade's saved files. Otherwise nothing runs,
-    and the exit code says why (`ERROR_BAD_PATHNAME`, `ERROR_REPARSE_POINT_ENCOUNTERED`,
-    `ERROR_NOT_SUPPORTED`, `ERROR_DATA_CHECKSUM_ERROR`).
+    `elevate::check_paths`): whole local paths without NTFS `:` streams, none in the Windows
+    directory (`GetWindowsDirectoryW` + `GetLongPathNameW`, failing closed if unreadable), no
+    junction or symbolic link a standard user made on the way (an administrator's is followed),
+    none inside a `CopyTree`'s source, and `Writable` only for ReShade's saved files. Otherwise
+    nothing runs, and the exit code says why (`ERROR_BAD_PATHNAME`,
+    `ERROR_REPARSE_POINT_ENCOUNTERED`, `ERROR_NOT_SUPPORTED`, `ERROR_DATA_CHECKSUM_ERROR`).
   - **What it copies is what was planned** (`mods::SourceHashes`): every source (the caches and
     staging in `%LOCALAPPDATA%`, the Vulkan layer's DLLs too) travels with its SHA-256, read
     before the UAC prompt. As administrator a source is read once and written from those bytes
@@ -379,6 +395,10 @@ holds the rules and facts that span them.
     central directory minus the offset the directory states (`appended_zip`).
   - **Add-ons**: the CI's `Release` configuration is `RESHADE_ADDON=2` (full, like `_Addon`); the
     official no-add-on build is `Release Signed`, `=1`. CI artifacts expire after 90 days.
+  - **Signatures**: the No Addons build's `ReShade32/64.dll` are signed with ReShade's own
+    self-signed certificate (`CN=ReShade, E=info@reshade.me`), which Windows answers with
+    `CERT_E_UNTRUSTEDROOT`; the Addon and CI builds' DLLs are unsigned (6.8.0). So only a broken
+    signature refuses a ReShade file (`signature::reject_broken`), never an untrusted one.
   - **As its setup does**: `d3d9.dll` (D3D9), `dxgi.dll` (D3D10–12), `opengl32.dll`; Direct3D 8
     needs d3d8to9 or DXVK; a DLL whose ProductName is "DXVK" means the Vulkan layer. Default
     effects are the `Enabled=1`/`Required=1` packages of `EffectPackages.ini`. In a protected

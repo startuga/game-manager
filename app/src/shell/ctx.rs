@@ -16,6 +16,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 use windows::Win32::{HWND, PostMessageW, WM_APP};
@@ -107,24 +109,65 @@ pub enum Effect<M> {
 }
 
 pub struct Ctx<M> {
-    hwnd: Cell<isize>,
+    /// Shared with background tasks so tasks spawned before `set_window` (during startup, and the
+    /// long-lived store watcher) observe the real HWND once the window is created.
+    hwnd: Arc<AtomicIsize>,
     /// The window's display scaling (1.0 at 96 DPI), kept current by the shell.
     scale: Cell<f32>,
     sender: Sender<M>,
     effects: RefCell<Vec<Effect<M>>>,
     /// The message being handled changed nothing shown (`quiet`).
     quiet: Cell<bool>,
+    /// When `true` (test harness `Ctx::headless`), background tasks are recorded instead of
+    /// spawned on the Windows thread pool or OS threads.
+    #[cfg(test)]
+    headless: bool,
+    #[cfg(test)]
+    background_spawns: Cell<usize>,
+    #[cfg(test)]
+    stream_spawns: Cell<usize>,
+    #[cfg(test)]
+    thread_spawns: Cell<usize>,
 }
 
 impl<M: Send + 'static> Ctx<M> {
     pub fn new(sender: Sender<M>) -> Self {
         Self {
-            hwnd: Cell::new(0),
+            hwnd: Arc::new(AtomicIsize::new(0)),
             scale: Cell::new(1.0),
             sender,
             effects: RefCell::new(Vec::new()),
             quiet: Cell::new(false),
+            #[cfg(test)]
+            headless: false,
+            #[cfg(test)]
+            background_spawns: Cell::new(0),
+            #[cfg(test)]
+            stream_spawns: Cell::new(0),
+            #[cfg(test)]
+            thread_spawns: Cell::new(0),
         }
+    }
+
+    /// Creates a deterministic test context that records background spawns and effects without
+    /// launching OS/pool threads or posting to a Win32 `HWND`.
+    #[cfg(test)]
+    pub fn headless() -> Self {
+        let (sender, _rx) = std::sync::mpsc::channel();
+        Self {
+            headless: true,
+            ..Self::new(sender)
+        }
+    }
+
+    /// Returns `(background, stream, thread)` spawns recorded since the last call, resetting them.
+    #[cfg(test)]
+    pub fn take_spawn_counts(&self) -> (usize, usize, usize) {
+        (
+            self.background_spawns.replace(0),
+            self.stream_spawns.replace(0),
+            self.thread_spawns.replace(0),
+        )
     }
 
     /// The window's display scaling: 1.0 at 96 DPI, 1.5 at 150%. Pictures made for the window
@@ -137,9 +180,17 @@ impl<M: Send + 'static> Ctx<M> {
         self.scale.set(scale);
     }
 
-    /// The window that background work wakes.
+    /// The window that background work wakes. Also wakes it once immediately so messages sent
+    /// while `hwnd` was still `0` are drained right away.
     pub fn set_window(&self, hwnd: isize) {
-        self.hwnd.set(hwnd);
+        self.hwnd.store(hwnd, Ordering::Release);
+        wake(hwnd);
+    }
+
+    /// Clears the stored HWND when the window is destroyed (`WM_DESTROY`) so background workers
+    /// never post `WM_WAKE` to a destroyed or recycled handle.
+    pub fn clear_window(&self) {
+        self.hwnd.store(0, Ordering::Release);
     }
 
     /// Runs `work` on the thread pool; its message comes back to `update` on the UI thread.
@@ -147,11 +198,17 @@ impl<M: Send + 'static> Ctx<M> {
     where
         F: FnOnce() -> M + Send + 'static,
     {
+        #[cfg(test)]
+        if self.headless {
+            self.background_spawns.set(self.background_spawns.get() + 1);
+            drop(work);
+            return;
+        }
         let sender = self.sender.clone();
-        let hwnd = self.hwnd.get();
+        let hwnd = Arc::clone(&self.hwnd);
         windows_threading::submit(move || {
             if sender.send(work()).is_ok() {
-                wake(hwnd);
+                wake(hwnd.load(Ordering::Acquire));
             }
         });
     }
@@ -163,12 +220,18 @@ impl<M: Send + 'static> Ctx<M> {
     where
         F: FnOnce(&dyn Fn(M)) + Send + 'static,
     {
+        #[cfg(test)]
+        if self.headless {
+            self.stream_spawns.set(self.stream_spawns.get() + 1);
+            drop(work);
+            return;
+        }
         let sender = self.sender.clone();
-        let hwnd = self.hwnd.get();
+        let hwnd = Arc::clone(&self.hwnd);
         windows_threading::submit(move || {
             work(&|message| {
                 if sender.send(message).is_ok() {
-                    wake(hwnd);
+                    wake(hwnd.load(Ordering::Acquire));
                 }
             });
         });
@@ -181,15 +244,21 @@ impl<M: Send + 'static> Ctx<M> {
     where
         F: FnOnce(&dyn Fn(M) -> bool) + Send + 'static,
     {
+        #[cfg(test)]
+        if self.headless {
+            self.thread_spawns.set(self.thread_spawns.get() + 1);
+            drop(work);
+            return;
+        }
         let sender = self.sender.clone();
-        let hwnd = self.hwnd.get();
+        let hwnd = Arc::clone(&self.hwnd);
         let _ = std::thread::Builder::new()
             .name(name.to_owned())
             .spawn(move || {
                 work(&|message| {
                     let sent = sender.send(message).is_ok();
                     if sent {
-                        wake(hwnd);
+                        wake(hwnd.load(Ordering::Acquire));
                     }
                     sent
                 });
@@ -233,4 +302,28 @@ pub fn wake(hwnd: isize) {
     }
     // SAFETY: posting to a window handle; if the window is gone the call fails harmlessly.
     let _ = unsafe { PostMessageW(Some(hwnd as HWND), WM_WAKE as u32, 0, 0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn tasks_spawned_before_set_window_see_the_updated_handle() {
+        let (tx, rx) = mpsc::channel();
+        let ctx = Ctx::new(tx);
+        let shared = Arc::clone(&ctx.hwnd);
+        assert_eq!(shared.load(Ordering::Acquire), 0);
+        // Spawn before `set_window`: the task still sends and sees the updated handle once set.
+        let (ready_tx, ready_rx) = mpsc::channel();
+        ctx.spawn_thread("test-wake", move |send| {
+            let _ = ready_rx.recv();
+            let _ = send(42u32);
+        });
+        ctx.set_window(0x1234);
+        assert_eq!(shared.load(Ordering::Acquire), 0x1234);
+        ready_tx.send(()).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(42));
+    }
 }

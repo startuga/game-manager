@@ -30,7 +30,6 @@ use crate::{Result, json_file};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
 
 const HISTORY_FILE: &str = "play-history.json";
 /// A session shorter than this, in seconds, doesn't count.
@@ -131,9 +130,6 @@ pub fn add(games: &mut BTreeMap<String, GamePlay>, finished: &Finished) -> bool 
     true
 }
 
-/// One reader or writer of the file at a time.
-static FILE_LOCK: Mutex<()> = Mutex::new(());
-
 /// The history; empty when there is none yet, an error when it can't be read (and it is then
 /// never overwritten). Blocking.
 pub fn load() -> Result<History> {
@@ -141,16 +137,17 @@ pub fn load() -> Result<History> {
 }
 
 fn load_in(file: &Path) -> Result<History> {
-    let _lock = FILE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     json_file::load(file)
 }
 
-/// What `save` writes: the open sessions, the finished ones to add, and the display changes to
-/// put back.
+/// What `save` writes: the open sessions, the finished ones to add, the display changes to
+/// put back, and the game ids currently inside `display::apply` (whose on-disk HDR crash-recovery
+/// records must be preserved until `apply` finishes).
 pub struct Changes<'a> {
     pub open: &'a BTreeMap<String, OpenSession>,
     pub finished: &'a [Finished],
     pub displays: &'a BTreeMap<String, DisplayRestore>,
+    pub applying: &'a HashSet<String>,
 }
 
 /// Saves the open sessions and the display changes and adds the finished sessions, the file read
@@ -161,15 +158,43 @@ pub fn save(changes: &Changes) -> Result<History> {
 }
 
 fn save_in(file: &Path, changes: &Changes) -> Result<History> {
-    let _lock = FILE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let _file_lock = json_file::lock(file)?;
     let mut history: History = json_file::load(file)?;
     for session in changes.finished {
         add(&mut history.games, session);
     }
     history.open.clone_from(changes.open);
+    let preserved: Vec<(String, DisplayRestore)> = history
+        .displays
+        .iter()
+        .filter(|(id, _)| {
+            changes.applying.contains(id.as_str()) && !changes.displays.contains_key(id.as_str())
+        })
+        .map(|(id, restore)| (id.clone(), restore.clone()))
+        .collect();
     history.displays.clone_from(changes.displays);
+    for (id, restore) in preserved {
+        history.displays.insert(id, restore);
+    }
     json_file::save(file, &history)?;
     Ok(history)
+}
+
+/// Persists (or clears) a single game's pending `DisplayRestore` inside `play-history.json`,
+/// called before mutating persistent HDR so a crash mid-switch still restores HDR on next start.
+pub(crate) fn record_display(game: &str, restore: Option<&DisplayRestore>) -> Result<()> {
+    let file = json_file::user_file(HISTORY_FILE)?;
+    let _file_lock = json_file::lock(&file)?;
+    let mut history: History = json_file::load(&file)?;
+    match restore {
+        Some(restore) => {
+            history.displays.insert(game.to_owned(), restore.clone());
+        }
+        None => {
+            history.displays.remove(game);
+        }
+    }
+    json_file::save(&file, &history)
 }
 
 /// The sessions going on, followed from one look at the running processes to the next.
@@ -445,10 +470,12 @@ mod tests {
                 mode: None,
             },
         )]);
+        let no_applying = HashSet::new();
         let changes = Changes {
             open: tracker.open(),
             finished: &[finished],
             displays: &displays,
+            applying: &no_applying,
         };
         let saved = save_in(&file, &changes).unwrap();
         assert_eq!(saved, load_in(&file).unwrap());
@@ -461,11 +488,21 @@ mod tests {
             text.contains("\"rating\": 5") && text.contains("\"version\": 3"),
             "{text}"
         );
+        // A save while `custom:1` is still in `applying` preserves its on-disk HDR restore.
+        let still_applying = HashSet::from(["custom:1".to_owned()]);
+        let during_apply = Changes {
+            open: tracker.open(),
+            finished: &[],
+            displays: &BTreeMap::new(),
+            applying: &still_applying,
+        };
+        assert_eq!(save_in(&file, &during_apply).unwrap().displays, displays);
         // Once put back, the display changes leave the file.
         let none = Changes {
             open: tracker.open(),
             finished: &[],
             displays: &BTreeMap::new(),
+            applying: &no_applying,
         };
         assert!(save_in(&file, &none).unwrap().displays.is_empty());
         assert!(!fs::read_to_string(&file).unwrap().contains("displays"));

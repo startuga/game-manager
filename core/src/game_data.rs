@@ -182,7 +182,7 @@ fn write_entry(file: &Path, id: &str, entry: Entry) {
     let _lock = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     let mut entries: BTreeMap<String, Entry> = json_file::load(file).unwrap_or_default();
     entries.insert(id.to_owned(), entry);
-    let _ = json_file::save(file, &entries);
+    let _ = json_file::save_cache(file, &entries);
 }
 
 fn unix_seconds() -> u64 {
@@ -211,7 +211,7 @@ pub(crate) struct Places {
 }
 
 impl Places {
-    fn of_this_pc() -> Self {
+    pub(crate) fn of_this_pc() -> Self {
         let var = |name: &str| env::var_os(name).map(PathBuf::from);
         Self {
             user_profile: var("USERPROFILE"),
@@ -230,11 +230,6 @@ impl Places {
             ubisoft: ubisoft::Launcher::folder(),
         }
     }
-}
-
-/// The user's Documents folder, wherever they moved it (OneDrive).
-pub(crate) fn documents() -> Option<PathBuf> {
-    known_folder(&FOLDERID_Documents)
 }
 
 /// The user's desktop folder, wherever they moved it (OneDrive).
@@ -415,16 +410,14 @@ fn known_folders(text: &str, places: &Places) -> String {
     ];
     for (name, folder) in moved {
         let written = format!(r"{profile}\{name}");
-        let starts = text
-            .get(..written.len())
-            .is_some_and(|start| start.eq_ignore_ascii_case(&written));
-        let whole_name = text[written.len().min(text.len())..].is_empty()
-            || text[written.len().min(text.len())..].starts_with('\\');
+        let Some((head, tail)) = text.split_at_checked(written.len()) else {
+            continue;
+        };
         if let Some(folder) = folder
-            && starts
-            && whole_name
+            && head.eq_ignore_ascii_case(&written)
+            && (tail.is_empty() || tail.starts_with('\\'))
         {
-            return format!("{}{}", folder.display(), &text[written.len()..]);
+            return format!("{}{tail}", folder.display());
         }
     }
     text.to_owned()
@@ -596,15 +589,26 @@ fn matching(folder: &Path, pattern: &str) -> Vec<PathBuf> {
 fn glob(pattern: &str, name: &str) -> bool {
     let pattern: Vec<char> = pattern.chars().collect();
     let name: Vec<char> = name.chars().collect();
-    fn matches(pattern: &[char], name: &[char]) -> bool {
-        match pattern.split_first() {
-            None => name.is_empty(),
-            Some(('*', rest)) => (1..=name.len()).any(|taken| matches(rest, &name[taken..])),
-            Some(('?', rest)) => !name.is_empty() && matches(rest, &name[1..]),
-            Some((c, rest)) => name.first() == Some(c) && matches(rest, &name[1..]),
+    let (mut pi, mut ni) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ni < name.len() {
+        if pi < pattern.len() && (pattern[pi] == '?' || pattern[pi] == name[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < pattern.len() && pattern[pi] == '*' {
+            // `*` matches at least one character: consume one now, allow backtracking for more.
+            pi += 1;
+            ni += 1;
+            star = Some((pi, ni));
+        } else if let Some((sp, sn)) = star {
+            pi = sp;
+            ni = sn + 1;
+            star = Some((sp, ni));
+        } else {
+            return false;
         }
     }
-    matches(&pattern, &name)
+    pi == pattern.len()
 }
 
 /// A name with an extension of one to five letters or digits (`settings.cfg`, `savegame.dat`).
@@ -874,10 +878,36 @@ mod tests {
     fn patterns_match_folder_names() {
         assert!(glob("*", "1638"));
         assert!(!glob("*", ""));
+        assert!(!glob("**", "a"));
+        assert!(glob("**", "ab"));
         assert!(glob("profile_*", "profile_main"));
+        assert!(!glob("profile_*", "profile_"));
+        assert!(glob("*a", "aa"));
+        assert!(glob("*a", "aaa"));
+        assert!(!glob("*a", "a"));
+        assert!(!glob("*a", "aab"));
+        assert!(glob("*ab*c", "xayabzc"));
         assert!(glob("save?", "save1"));
         assert!(!glob("save?", "save12"));
         assert!(glob("abc", "abc") && !glob("abc", "abd"));
+        // Adversarial pattern with many wildcards finishes in linear time, not exponential.
+        let long = "a".repeat(60);
+        assert!(!glob("*a*a*a*a*a*a*a*a*b", &long));
+        assert!(glob("*a*a*a*a*a*a*a*a*a", &long));
+    }
+
+    #[test]
+    fn known_folders_handles_multibyte_utf8_at_prefix_boundary() {
+        let root = Path::new(r"C:\Test");
+        let places = places(root);
+        // `written` is `C:\Test\User\Documents` (22 bytes). Put a 3-byte `™` straddling byte 22.
+        let path = r"C:\Test\User\Documen™\Game";
+        assert_eq!(known_folders(path, &places), path);
+        // Multi-byte UTF-8 inside the tail after `Documents\` is preserved intact.
+        assert_eq!(
+            known_folders(r"C:\Test\User\Documents\Pokémon™\Saves", &places),
+            r"C:\Test\OneDrive\Documents\Pokémon™\Saves"
+        );
     }
 
     #[test]

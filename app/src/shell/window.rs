@@ -130,7 +130,7 @@ fn frame_thickness(dpi: u32) -> i32 {
 
 /// `WM_NCCALCSIZE` with `wparam` set: the standard frame, minus the caption.
 pub fn nc_calc_size(window: isize, wparam: usize, lparam: isize) -> Option<isize> {
-    if wparam == 0 {
+    if wparam == 0 || lparam == 0 {
         return None;
     }
     let params = lparam as *mut NCCALCSIZE_PARAMS;
@@ -206,9 +206,12 @@ pub fn client_origin(window: isize) -> (i32, i32) {
 
 /// `WM_GETMINMAXINFO`: the smallest size, given in DIPs.
 pub fn min_size(window: isize, lparam: isize, min: (f32, f32)) {
+    if lparam == 0 {
+        return;
+    }
     let scale = dpi(window) as f32 / 96.0;
     let info = lparam as *mut MINMAXINFO;
-    // SAFETY: lparam points to this message's MINMAXINFO.
+    // SAFETY: non-null `lparam` points to this message's MINMAXINFO.
     unsafe {
         (*info).ptMinTrackSize = POINT {
             x: (min.0 * scale) as i32,
@@ -219,7 +222,10 @@ pub fn min_size(window: isize, lparam: isize, min: (f32, f32)) {
 
 /// `WM_DPICHANGED`: moves the window to the rectangle Windows suggests for the new DPI.
 pub fn dpi_changed(window: isize, lparam: isize) {
-    // SAFETY: lparam points to this message's suggested RECT.
+    if lparam == 0 {
+        return;
+    }
+    // SAFETY: non-null `lparam` points to this message's suggested RECT.
     let rect = unsafe { *(lparam as *const RECT) };
     let flags = SWP_NOZORDER | SWP_NOACTIVATE;
     // SAFETY: a plain move and resize of our own window.

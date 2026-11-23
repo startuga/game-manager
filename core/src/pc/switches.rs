@@ -14,8 +14,12 @@
 //!   - DirectX reads them when a game starts.
 
 use crate::{Error, Result, elevate, security};
+use std::sync::{Mutex, PoisonError};
 use windows::core::WIN32_ERROR;
 use windows_registry::{CURRENT_USER, LOCAL_MACHINE};
+
+/// Serializes read-modify-write updates to `DirectXUserGlobalSettings`.
+static DIRECTX_LOCK: Mutex<()> = Mutex::new(());
 
 /// The argument that makes `app.exe` set GPU scheduling (`on` or `off`) instead of its window.
 pub const GPU_SCHEDULING_ARG: &str = "--gpu-scheduling";
@@ -110,6 +114,7 @@ fn directx_settings() -> String {
 }
 
 fn set_directx_flag(name: &str, on: bool) -> Result<()> {
+    let _lock = DIRECTX_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let settings = with_flag(&directx_settings(), name, on);
     CURRENT_USER
         .create(DIRECTX_KEY)

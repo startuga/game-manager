@@ -181,6 +181,7 @@ fn add_to(file: &Path, new: &NewGame, now: u128) -> Result<CustomGame> {
     if name.is_empty() {
         return Err(Error::MissingName);
     }
+    let _file_lock = json_file::lock(file)?;
     // Loading first also means a file that cannot be read is never overwritten.
     let mut games = load(file)?;
     let game = CustomGame {
@@ -196,6 +197,7 @@ fn add_to(file: &Path, new: &NewGame, now: u128) -> Result<CustomGame> {
 }
 
 fn remove_from(file: &Path, id: &str) -> Result<()> {
+    let _file_lock = json_file::lock(file)?;
     let mut games = load(file)?;
     games.retain(|game| game.id != id);
     save(file, games)
@@ -403,5 +405,51 @@ mod tests {
             suggested_name(Path::new(r"C:\does\not\exist\Some Game.exe")),
             "Some Game"
         );
+    }
+
+    #[test]
+    fn concurrent_adds_and_removes_do_not_lose_entries() {
+        let file = temp_library("race");
+        let workers: Vec<_> = (0..8u128)
+            .map(|i| {
+                let file = file.clone();
+                std::thread::spawn(move || {
+                    let kept = add_to(
+                        &file,
+                        &NewGame {
+                            name: format!("Kept {i}"),
+                            program: PathBuf::from(format!(r"C:\Games\K{i}\game.exe")),
+                            args: String::new(),
+                            icon: None,
+                        },
+                        1_000 + i,
+                    )
+                    .unwrap();
+                    let temp = add_to(
+                        &file,
+                        &NewGame {
+                            name: format!("Temp {i}"),
+                            program: PathBuf::from(format!(r"C:\Games\T{i}\game.exe")),
+                            args: String::new(),
+                            icon: None,
+                        },
+                        2_000 + i,
+                    )
+                    .unwrap();
+                    remove_from(&file, &temp.id).unwrap();
+                    kept.id
+                })
+            })
+            .collect();
+        let kept_ids: Vec<String> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        let saved = load(&file).unwrap();
+        assert_eq!(saved.len(), 8);
+        for id in kept_ids {
+            assert!(
+                saved.iter().any(|game| game.id == id),
+                "missing concurrently added game {id}"
+            );
+        }
+        fs::remove_dir_all(file.parent().unwrap()).unwrap();
     }
 }

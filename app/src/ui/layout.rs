@@ -164,6 +164,7 @@ impl<'a, T: Measure> Layout<'a, T> {
                     .fold((0.0f32, 0.0f32), |(w, h), (cw, ch)| (w + cw, h.max(ch)));
                 (w + gaps, h)
             }
+            Axis::Wrap => self.wrap_measure(el, inner),
             Axis::Layers => el
                 .children
                 .iter()
@@ -242,6 +243,7 @@ impl<'a, T: Measure> Layout<'a, T> {
         let rects = match el.axis {
             Axis::Column => self.distribute(el, inner, false),
             Axis::Row => self.distribute(el, inner, true),
+            Axis::Wrap => self.wrap_layout(el, inner),
             Axis::Layers => el
                 .children
                 .iter()
@@ -422,6 +424,118 @@ impl<'a, T: Measure> Layout<'a, T> {
         }
         rects
     }
+
+    /// Measures wrapped children inside `max_width` without allocating line or rect vectors.
+    fn wrap_measure<M>(&self, el: &El<M>, max_width: f32) -> (f32, f32) {
+        if el.children.is_empty() {
+            return (0.0, 0.0);
+        }
+        let mut max_w = 0.0f32;
+        let mut total_h = 0.0f32;
+        let mut line_w = 0.0f32;
+        let mut line_h = 0.0f32;
+        let mut line_count = 0usize;
+        let mut line_has_items = false;
+        for child in &el.children {
+            let (cw, ch) = self.measure(child, max_width);
+            let next_w = if line_has_items {
+                line_w + el.gap + cw
+            } else {
+                cw
+            };
+            if line_has_items && next_w > max_width + 0.01 {
+                max_w = max_w.max(line_w);
+                total_h += line_h;
+                line_count += 1;
+                line_w = cw;
+                line_h = ch;
+            } else {
+                line_w = next_w;
+                line_h = line_h.max(ch);
+                line_has_items = true;
+            }
+        }
+        if line_has_items {
+            max_w = max_w.max(line_w);
+            total_h += line_h;
+            line_count += 1;
+        }
+        total_h += el.gap * line_count.saturating_sub(1) as f32;
+        (max_w, total_h)
+    }
+
+    /// Packs children left to right across as many lines as needed inside `inner.w`, separated by
+    /// `el.gap` both along and between lines.
+    fn wrap_layout<M>(&self, el: &El<M>, inner: Rect) -> Vec<Rect> {
+        if el.children.is_empty() {
+            return Vec::new();
+        }
+        struct WrapLine {
+            items: Vec<(usize, f32, f32)>,
+            width: f32,
+            height: f32,
+        }
+        let mut lines: Vec<WrapLine> = Vec::new();
+        let mut current = Vec::new();
+        let mut line_w = 0.0f32;
+        let mut line_h = 0.0f32;
+        for (i, child) in el.children.iter().enumerate() {
+            let (cw, ch) = self.measure(child, inner.w);
+            let next_w = if current.is_empty() {
+                cw
+            } else {
+                line_w + el.gap + cw
+            };
+            if !current.is_empty() && next_w > inner.w + 0.01 {
+                lines.push(WrapLine {
+                    items: std::mem::take(&mut current),
+                    width: line_w,
+                    height: line_h,
+                });
+                line_w = cw;
+                line_h = ch;
+            } else {
+                line_w = next_w;
+                line_h = line_h.max(ch);
+            }
+            current.push((i, cw, ch));
+        }
+        if !current.is_empty() {
+            lines.push(WrapLine {
+                items: current,
+                width: line_w,
+                height: line_h,
+            });
+        }
+        let mut rects = vec![Rect::default(); el.children.len()];
+        let mut y = inner.y;
+        for line in lines {
+            let mut x = inner.x
+                + match el.justify {
+                    Align::Center => ((inner.w - line.width) / 2.0).max(0.0),
+                    Align::End => (inner.w - line.width).max(0.0),
+                    Align::Start | Align::Stretch => 0.0,
+                };
+            for (i, cw, ch) in line.items {
+                let child = &el.children[i];
+                let item_h =
+                    if child.valign == Align::Stretch || matches!(child.height, Size::Fill(_)) {
+                        line.height
+                    } else {
+                        ch
+                    };
+                rects[i] = Rect::new(
+                    x,
+                    align_in(y, line.height, item_h, child.valign),
+                    cw,
+                    item_h,
+                );
+                x += cw + el.gap;
+            }
+            y += line.height + el.gap;
+        }
+        rects
+    }
 }
 
 /// Where something `size` long starts in `space` from `start`.
@@ -449,7 +563,7 @@ pub fn item_spec(text: &str) -> TextSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::el::{col, layers, row, scroll, spacer, text};
+    use crate::ui::el::{col, layers, row, scroll, spacer, text, wrap_row};
 
     /// Text is 7 DIPs a character and 16 high; wrapped text breaks at the width.
     struct Fixed;
@@ -590,5 +704,36 @@ mod tests {
             .halign(Align::Center)]);
         let placed = place(&root, 400.0, 100.0);
         assert_eq!(placed.children[0].rect, Rect::new(140.0, 0.0, 120.0, 10.0));
+    }
+
+    #[test]
+    fn a_wrap_row_moves_overflowing_children_to_the_next_line_and_grows_its_parent() {
+        // Three 120-wide buttons with 8px gaps need 376 DIPs on one line.
+        let buttons = || {
+            wrap_row([
+                col([]).size(120.0, 32.0),
+                col([]).size(120.0, 32.0),
+                col([]).size(120.0, 32.0),
+            ])
+            .gap(8.0)
+        };
+        // Wide container (400 DIPs): all three sit on one row.
+        let wide: El<()> = col([buttons()]);
+        let placed_wide = place(&wide, 400.0, 200.0);
+        assert_eq!(placed_wide.children[0].rect.h, 32.0);
+        assert_eq!(
+            placed_wide.children[0].children[2].rect,
+            Rect::new(256.0, 0.0, 120.0, 32.0)
+        );
+        // Narrow container (300 DIPs): first two fit (248 DIPs), third wraps to line 2 inside 300.
+        let narrow: El<()> = col([buttons(), text("below")]);
+        let placed_narrow = place(&narrow, 300.0, 200.0);
+        let bar = &placed_narrow.children[0];
+        assert_eq!(bar.rect.h, 72.0); // 32 + 8 + 32
+        assert_eq!(bar.children[0].rect, Rect::new(0.0, 0.0, 120.0, 32.0));
+        assert_eq!(bar.children[1].rect, Rect::new(128.0, 0.0, 120.0, 32.0));
+        assert_eq!(bar.children[2].rect, Rect::new(0.0, 40.0, 120.0, 32.0));
+        assert!(bar.children[2].rect.right() <= 300.0);
+        assert_eq!(placed_narrow.children[1].rect.y, 72.0);
     }
 }

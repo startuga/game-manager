@@ -18,11 +18,11 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use windows::Win32::{
-    CreateToolhelp32Snapshot, FILETIME, GetProcessTimes, INVALID_HANDLE_VALUE, OpenProcess,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-    QueryFullProcessImageNameW, TH32CS_SNAPPROCESS,
+    CreateToolhelp32Snapshot, ERROR_NO_MORE_FILES, FILETIME, GetProcessTimes, INVALID_HANDLE_VALUE,
+    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESSENTRY32W, Process32FirstW,
+    Process32NextW, QueryFullProcessImageNameW, TH32CS_SNAPPROCESS,
 };
-use windows::core::PWSTR;
+use windows::core::{PWSTR, WIN32_ERROR};
 
 use super::OpenSession;
 
@@ -42,9 +42,22 @@ pub struct Seen {
 struct Target {
     game: String,
     program: PathBuf,
-    program_key: String,
-    /// The game's folder: the program's file name anywhere in it counts.
-    dir_key: Option<String>,
+    /// Raw and canonicalized (junction-resolved) keys for `program`, so Xbox/junctioned installs
+    /// match the real path `QueryFullProcessImageNameW` returns.
+    program_keys: Vec<String>,
+    /// Raw and canonicalized keys for the game's folder.
+    dir_keys: Vec<String>,
+}
+
+/// Raw and canonicalized (junction-resolved) keys for `path`, deduplicated.
+fn path_keys(path: &Path) -> Vec<String> {
+    let raw = folder_key(path);
+    let canonical = folder_key(&crate::on_disk_case(path));
+    if canonical != raw {
+        vec![raw, canonical]
+    } else {
+        vec![raw]
+    }
 }
 
 /// The games' programs, by lower-case file name.
@@ -84,8 +97,8 @@ impl Watchlist {
         self.by_name.entry(name).or_default().push(Target {
             game: game.to_owned(),
             program: program.to_path_buf(),
-            program_key: folder_key(program),
-            dir_key: dir.map(folder_key),
+            program_keys: path_keys(program),
+            dir_keys: dir.map_or_default(path_keys),
         });
     }
 
@@ -121,6 +134,12 @@ pub fn running(watch: &Watchlist) -> Result<Vec<Seen>> {
     let mut seen = Vec::new();
     // SAFETY: the snapshot's handle and an entry whose size is set.
     let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) }.as_bool();
+    if !more {
+        let error = windows::core::Error::from_thread();
+        if WIN32_ERROR::from_error(&error) != Some(WIN32_ERROR(ERROR_NO_MORE_FILES as u32)) {
+            return Err(Error::windows("The running programs")(error));
+        }
+    }
     while more {
         let pid = entry.th32ProcessID;
         // 0 and 4 are the idle process and the system.
@@ -158,7 +177,7 @@ fn matches<'a>(targets: &'a [Target], path: Option<&Path>) -> Vec<&'a Target> {
     let key = folder_key(path);
     let exact: Vec<&Target> = targets
         .iter()
-        .filter(|target| target.program_key == key)
+        .filter(|target| target.program_keys.iter().any(|p| p == &key))
         .collect();
     if !exact.is_empty() {
         return exact;
@@ -166,11 +185,10 @@ fn matches<'a>(targets: &'a [Target], path: Option<&Path>) -> Vec<&'a Target> {
     targets
         .iter()
         .filter(|target| {
-            target
-                .dir_key
-                .as_deref()
-                .and_then(|dir| key.strip_prefix(dir))
-                .is_some_and(|rest| rest.starts_with('\\'))
+            target.dir_keys.iter().any(|dir| {
+                key.strip_prefix(dir.as_str())
+                    .is_some_and(|rest| rest.starts_with('\\'))
+            })
         })
         .collect()
 }
@@ -322,5 +340,32 @@ mod tests {
             dwHighDateTime: (steps >> 32) as u32,
         };
         assert_eq!(unix_seconds(time), 1_795_000_000);
+    }
+
+    #[test]
+    fn junctioned_game_folders_match_canonical_process_paths() {
+        let dir = std::env::temp_dir().join(format!("GM-Play-Junction-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let real_dir = dir.join(r"XboxGames\Sample\Content");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real_exe = real_dir.join("game.exe");
+        std::fs::write(&real_exe, b"").unwrap();
+        let link_dir = dir.join("WindowsAppsLink");
+        crate::security::junction(&link_dir, &real_dir);
+
+        let games = [game(
+            "xbox:sample",
+            Some(&link_dir.join("game.exe").to_string_lossy()),
+            Some(&link_dir.to_string_lossy()),
+        )];
+        let watch = Watchlist::new(&games, &BTreeMap::new());
+        let targets = &watch.by_name["game.exe"];
+        // Process running from the canonical target path matches the junctioned game.
+        let found = matches(targets, Some(&crate::on_disk_case(&real_exe)));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].game, "xbox:sample");
+
+        std::fs::remove_dir(&link_dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

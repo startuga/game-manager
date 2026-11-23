@@ -138,49 +138,73 @@ fn now() -> u64 {
 /// The line's latest build: kept a day, asked again after a failure only an hour later (the last
 /// answer meanwhile); `None` when none is known. Blocking: a few web requests at most.
 pub fn latest(line: Line) -> Result<Option<Latest>> {
-    latest_in(&cache_file()?, line, now(), Line::fetch)
+    latest_in(&cache_file()?, line, now, Line::fetch)
 }
 
 fn latest_in(
     file: &Path,
     line: Line,
-    now: u64,
+    clock: impl Fn() -> u64,
     fetch: impl FnOnce(Line) -> Result<Build>,
 ) -> Result<Option<Latest>> {
+    let key = line.key();
+    let started = clock();
+    let known = {
+        let _lock = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        let cache: BTreeMap<String, Cached> = json_file::load(file).unwrap_or_default();
+        let known = cache.get(&key).cloned().unwrap_or_default();
+        let fresh = !known.version.is_empty() && started.saturating_sub(known.fetched) < KEEP;
+        let waiting = known
+            .failed
+            .is_some_and(|failed| started.saturating_sub(failed) < RETRY);
+        if fresh || waiting {
+            return Ok(known.latest());
+        }
+        known
+    };
+    let fetched = fetch(line);
+    let finished = clock();
     let _lock = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     let mut cache: BTreeMap<String, Cached> = json_file::load(file).unwrap_or_default();
-    let key = line.key();
-    let known = cache.get(&key).cloned().unwrap_or_default();
-    let fresh = !known.version.is_empty() && now.saturating_sub(known.fetched) < KEEP;
-    let waiting = known
-        .failed
-        .is_some_and(|failed| now.saturating_sub(failed) < RETRY);
-    if fresh || waiting {
-        return Ok(known.latest());
-    }
-    match fetch(line) {
+    match fetched {
         Ok(build) => {
+            // If `remember()` recorded a fresher build while HTTP was in flight, keep it.
+            if let Some(existing) = cache.get(&key)
+                && !existing.version.is_empty()
+                && existing.fetched > finished
+            {
+                return Ok(existing.latest());
+            }
             let cached = Cached {
                 version: build.version,
                 page: build.page,
-                fetched: now,
+                fetched: finished,
                 failed: None,
             };
             let latest = cached.latest();
             cache.insert(key, cached);
-            json_file::save(file, &cache)?;
+            json_file::save_cache(file, &cache)?;
             Ok(latest)
         }
         Err(error) => {
-            let had = known.latest();
+            let latest_known = cache.get(&key).cloned().unwrap_or(known);
+            // If another thread installed/remembered a fresh build while our fetch ran, do not
+            // stamp `failed` onto it.
+            if !latest_known.version.is_empty()
+                && latest_known.fetched >= started
+                && latest_known.failed.is_none()
+            {
+                return Ok(latest_known.latest());
+            }
+            let had = latest_known.latest();
             cache.insert(
                 key,
                 Cached {
-                    failed: Some(now),
-                    ..known
+                    failed: Some(finished),
+                    ..latest_known
                 },
             );
-            json_file::save(file, &cache)?;
+            json_file::save_cache(file, &cache)?;
             match had {
                 Some(latest) => Ok(Some(latest)),
                 None => Err(error),
@@ -209,7 +233,7 @@ fn remember_in(file: &Path, line: Line, build: &Build, now: u64) {
             failed: None,
         },
     );
-    let _ = json_file::save(file, &cache);
+    let _ = json_file::save_cache(file, &cache);
 }
 
 /// Whether `latest` is newer than the `installed` version of `line`.
@@ -366,11 +390,11 @@ mod tests {
         let start = 1_795_000_000;
 
         // Nothing known and the web unreachable: the error, and not asked again for an hour.
-        assert!(latest_in(&file, line, start, fail).is_err());
-        assert_eq!(latest_in(&file, line, start + 60, fail).unwrap(), None);
+        assert!(latest_in(&file, line, || start, fail).is_err());
+        assert_eq!(latest_in(&file, line, || start + 60, fail).unwrap(), None);
         assert_eq!(asked.get(), 1);
 
-        let got = latest_in(&file, line, start + RETRY, answer("2.7"))
+        let got = latest_in(&file, line, || start + RETRY, answer("2.7"))
             .unwrap()
             .unwrap();
         assert_eq!(got.version, "2.7");
@@ -378,7 +402,7 @@ mod tests {
         // Kept for a day.
         let later = start + RETRY + KEEP - 1;
         assert_eq!(
-            latest_in(&file, line, later, answer("2.8"))
+            latest_in(&file, line, || later, answer("2.8"))
                 .unwrap()
                 .unwrap()
                 .version,
@@ -388,14 +412,14 @@ mod tests {
         // A day later, asked again; a failure keeps the last answer for an hour.
         let next_day = start + RETRY + KEEP;
         assert_eq!(
-            latest_in(&file, line, next_day, fail)
+            latest_in(&file, line, || next_day, fail)
                 .unwrap()
                 .unwrap()
                 .version,
             "2.7"
         );
         assert_eq!(
-            latest_in(&file, line, next_day + 60, answer("2.8"))
+            latest_in(&file, line, || next_day + 60, answer("2.8"))
                 .unwrap()
                 .unwrap()
                 .version,
@@ -405,17 +429,33 @@ mod tests {
         // An install's build is remembered, at no cost.
         remember_in(&file, line, &build("2.8"), next_day + 120);
         assert_eq!(
-            latest_in(&file, line, next_day + 180, fail)
+            latest_in(&file, line, || next_day + 180, fail)
                 .unwrap()
                 .unwrap()
                 .version,
             "2.8"
         );
         assert_eq!(asked.get(), 3);
+        // A slow failing fetch does not stamp `failed` over a fresher `remember()` written mid-HTTP.
+        let day3 = next_day + 120 + KEEP;
+        let remembered_during_fetch = latest_in(
+            &file,
+            line,
+            || day3,
+            |l| {
+                remember_in(&file, l, &build("2.9"), day3 + 5);
+                Err(Error::NoRelease { url: "x".into() })
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(remembered_during_fetch.version, "2.9");
+        let saved: BTreeMap<String, Cached> = json_file::load(&file).unwrap();
+        assert_eq!(saved[&line.key()].failed, None);
         // Each line apart.
         let other = Line::Reshade(ReshadeVariant::Stable);
         assert_eq!(
-            latest_in(&file, other, next_day + 180, answer("6.7.0"))
+            latest_in(&file, other, || next_day + 180, answer("6.7.0"))
                 .unwrap()
                 .unwrap()
                 .version,

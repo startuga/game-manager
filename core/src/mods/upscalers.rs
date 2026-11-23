@@ -141,6 +141,11 @@ impl Layout {
 }
 
 impl Kind {
+    /// The typed GPU vendor for this upscaler (`NVIDIA`, `AMD`, `Intel`, or `Other`).
+    pub fn gpu_vendor(&self) -> crate::pc::GpuVendor {
+        crate::pc::GpuVendor::from_name(&self.vendor)
+    }
+
     /// The file looked for in games.
     pub fn anchor(&self) -> &str {
         self.files.first().map_or("", String::as_str)
@@ -428,7 +433,7 @@ pub fn versions(
         }
     }
     if listed_any && let Ok(file) = &file {
-        let _ = json_file::save(file, &listings);
+        let _ = json_file::save_cache(file, &listings);
     }
     let versions = catalog
         .kinds
@@ -619,6 +624,7 @@ pub fn delete_download(kind: &str, version: &str) -> Result<()> {
             version: version.to_owned(),
         });
     }
+    let _lock = DOWNLOAD_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let folder = cache_folder()?.join(kind).join(version);
     if folder.is_dir() {
         fs::remove_dir_all(&folder).map_err(Error::io(&folder))?;
@@ -687,9 +693,8 @@ fn ensure(kind: &Kind, available: &Available, names: &[String]) -> Result<PathBu
             kind.name, available.version
         ))
     })?;
-    let work = root.join(WORK_FOLDER);
-    let _ = fs::remove_dir_all(&work);
-    fs::create_dir_all(&work).map_err(Error::io(&work))?;
+    // Removed when this returns, however it ends, before `DOWNLOAD_LOCK` is released.
+    let work = super::scratch(root.join(WORK_FOLDER))?;
     let checked = work.join("checked");
     fs::create_dir_all(&checked).map_err(Error::io(&checked))?;
     match kind.source {
@@ -697,8 +702,10 @@ fn ensure(kind: &Kind, available: &Available, names: &[String]) -> Result<PathBu
             for name in missing {
                 let name = name.to_ascii_lowercase();
                 let url = format!(
-                    "https://raw.githubusercontent.com/{}/{}/{folder}/{name}",
-                    kind.repo, available.tag
+                    "https://raw.githubusercontent.com/{}/{}/{folder}/{}",
+                    kind.repo,
+                    available.tag,
+                    crate::text::percent_encode(&name)
                 );
                 let file = checked.join(&name);
                 http::download(&url, &file).map_err(|error| match error {
@@ -728,6 +735,12 @@ fn ensure(kind: &Kind, available: &Available, names: &[String]) -> Result<PathBu
     }
     // Every DLL is checked before any goes into the cache.
     let files = dlls_in(&checked);
+    if files.is_empty() {
+        return Err(Error::EmptyModArchive(format!(
+            "{} {} held no DLLs.",
+            kind.name, available.version
+        )));
+    }
     for file in &files {
         check(&checked.join(file), kind, available)?;
     }
@@ -742,7 +755,6 @@ fn ensure(kind: &Kind, available: &Available, names: &[String]) -> Result<PathBu
     let source = dir.join(SOURCE_FILE);
     fs::write(&source, format!("{}\n{}\n", kind.repo, available.tag))
         .map_err(Error::io(&source))?;
-    let _ = fs::remove_dir_all(&work);
     Ok(dir)
 }
 
@@ -751,7 +763,7 @@ fn check(file: &Path, kind: &Kind, available: &Available) -> Result<()> {
     let name = name_of(file);
     let from = || format!("{name} of {} {}", kind.name, available.version);
     if pe::architecture(file) != Some(Arch::X64) {
-        return Err(Error::NotInstallable(format!(
+        return Err(Error::InvalidModBinary(format!(
             "{} is not a 64-bit Windows DLL, so it was not kept.",
             from()
         )));

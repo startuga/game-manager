@@ -233,11 +233,18 @@ fn registry_launch(entry: &RegistryEntry) -> Option<Launch> {
 }
 
 fn galaxy_launch(client: &Path, game_id: &str, game_dir: &str) -> Launch {
-    // A trailing backslash would escape the closing quote of /path="...".
-    let game_dir = game_dir.trim_end_matches(['\\', '/']);
+    // Strip trailing slashes except for a bare drive root (`D:\`), and escape quotes or trailing
+    // backslashes so they cannot break out of `/path="..."`.
+    let trimmed = game_dir.trim_end_matches(['\\', '/']);
+    let kept = if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        format!("{trimmed}\\")
+    } else {
+        trimmed.to_owned()
+    };
+    let quoted = crate::shortcut::quote_arg(&kept);
     Launch::Exe {
         path: client.to_path_buf(),
-        args: format!(r#"/command=runGame /gameId={game_id} /path="{game_dir}""#),
+        args: format!(r#"/command=runGame /gameId={game_id} /path="{quoted}""#),
         working_dir: client.parent().map(Path::to_path_buf),
     }
 }
@@ -495,6 +502,15 @@ mod tests {
                     working_dir: Some(PathBuf::from(r"C:\Program Files (x86)\GOG Galaxy")),
                 },
             }]
+        );
+        // A drive root keeps its backslash, escaped for CommandLineToArgvW.
+        assert_eq!(
+            galaxy_launch(client, "1207659042", r"D:\"),
+            Launch::Exe {
+                path: client.to_path_buf(),
+                args: r#"/command=runGame /gameId=1207659042 /path="D:\\""#.into(),
+                working_dir: Some(PathBuf::from(r"C:\Program Files (x86)\GOG Galaxy")),
+            }
         );
     }
 

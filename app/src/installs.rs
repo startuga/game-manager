@@ -39,6 +39,16 @@ pub(crate) struct InstallsState {
     pub last_scan: Option<Instant>,
     /// The scan running was started by the stores' changes.
     pub auto_scan: bool,
+    /// Shutdown signal for the background store watcher thread.
+    watcher_stop: Option<watch::Stop>,
+}
+
+impl Drop for InstallsState {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.watcher_stop {
+            stop.signal();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -72,16 +82,26 @@ fn rescan_wait(scanning: bool, since_last_scan: Option<Duration>) -> Option<Dura
 
 impl GameManager {
     /// At start: the sizes known from before, and the stores' watcher.
-    pub(crate) fn start_installs(context: &Ctx<Message>) {
+    pub(crate) fn start_installs(&mut self, context: &Ctx<Message>) {
         context.spawn_background(|| InstallsMessage::SizesLoaded(sizes::cached()).into());
-        context.spawn_thread("store watcher", |send| {
+        let stop = watch::Stop::new();
+        self.installs.watcher_stop = stop.clone();
+        context.spawn_thread("store watcher", move |send| {
             loop {
                 let places = watch::places();
-                if watch::wait(&places, RECHECK) == watch::Woke::Changed {
-                    if !send(InstallsMessage::StoresChanged.into()) {
-                        return;
+                match watch::wait_until(&places, RECHECK, stop.as_ref()) {
+                    watch::Woke::Stopped => return,
+                    watch::Woke::TimedOut => {}
+                    watch::Woke::Changed => {
+                        if !send(InstallsMessage::StoresChanged.into()) {
+                            return;
+                        }
+                        match &stop {
+                            Some(stop) if stop.wait_timeout(SETTLE) => return,
+                            Some(_) => {}
+                            None => std::thread::sleep(SETTLE),
+                        }
                     }
-                    std::thread::sleep(SETTLE);
                 }
             }
         });

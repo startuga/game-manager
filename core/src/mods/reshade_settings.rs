@@ -194,6 +194,17 @@ pub fn save(settings: &ReshadeSettings) -> Result<()> {
     save_to(&file()?, settings)
 }
 
+/// Applies a change to `reshade-settings.json` inside a cross-process read-modify-write lock so
+/// concurrent profile edits and shader/add-on saves never overwrite each other. Blocking.
+pub fn update(change: impl FnOnce(&mut ReshadeSettings)) -> Result<ReshadeSettings> {
+    let path = file()?;
+    let _file_lock = json_file::lock(&path)?;
+    let mut settings: ReshadeSettings = json_file::load(&path)?;
+    change(&mut settings);
+    json_file::save(&path, &settings)?;
+    Ok(settings)
+}
+
 fn save_to(file: &Path, settings: &ReshadeSettings) -> Result<()> {
     json_file::save(file, settings)
 }

@@ -59,6 +59,18 @@ impl GpuVendor {
             GpuVendor::Other => "Other",
         }
     }
+
+    pub fn from_name(name: &str) -> Self {
+        if name.eq_ignore_ascii_case("NVIDIA") {
+            Self::Nvidia
+        } else if name.eq_ignore_ascii_case("AMD") {
+            Self::Amd
+        } else if name.eq_ignore_ascii_case("Intel") {
+            Self::Intel
+        } else {
+            Self::Other
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -18,9 +18,10 @@
 //! **As administrator** (`--file-ops`, and ReShade's `--reshade-ops`), the operations are
 //! checked before any runs (`vet`): every path they read or change, the files a `CopyTree`
 //! writes and each `DeleteFiles` name too, must be one work may reach (`elevate::check_paths`:
-//! a whole local path, outside `%SystemRoot%`, through no junction a standard user made); a
-//! `CopyTree`'s source may hold no junction or symbolic link; and `Writable` opens only
-//! ReShade's own saved files (`ReShade.ini`, `ReShadePreset.ini`, `ReShade.log`) to the user.
+//! a whole local path without NTFS `:` streams, outside the Windows directory, through no junction
+//! a standard user made); a `CopyTree`'s source may hold no junction or symbolic link; file copies
+//! open targets with `FILE_FLAG_OPEN_REPARSE_POINT` (never following links); and `Writable` opens
+//! only ReShade's own saved files (`ReShade.ini`, `ReShadePreset.ini`, `ReShade.log`) to the user.
 //! Anything else and nothing runs: the exit code says why.
 //!
 //! **What it copies** is what Game Manager planned: the sources (the caches and staging in
@@ -47,13 +48,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::mem::DropGuard;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
 use windows::Win32::{
     E_FAIL, E_INVALIDARG, ERROR_ALREADY_EXISTS, ERROR_DATA_CHECKSUM_ERROR, ERROR_NOT_SUPPORTED,
-    ERROR_REPARSE_POINT_ENCOUNTERED,
+    ERROR_REPARSE_POINT_ENCOUNTERED, FILE_FLAG_OPEN_REPARSE_POINT,
 };
 use windows::core::WIN32_ERROR;
 
@@ -62,8 +63,6 @@ const MODS_FILE: &str = "mods.json";
 const BACKUP_SUFFIX: &str = ".gm-backup";
 /// A file being deleted is first set aside under this suffix, so a later failure can put it back.
 const ASIDE_SUFFIX: &str = ".gm-delete";
-/// One change of `mods.json` at a time, so none loses another's.
-static FILE_LOCK: Mutex<()> = Mutex::new(());
 
 /// `mods.json`: each game's mods, by game id. Fields this version does not know are kept.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -230,6 +229,57 @@ fn run_artifact(
         })
 }
 
+/// Validates a remote or untrusted file name as a single Windows file name (no path separators,
+/// drive prefixes, traversal segments, query/fragment suffixes, control characters, trailing dots
+/// or spaces, or Windows reserved device names).
+pub(crate) fn safe_file_name(raw: &str) -> Option<String> {
+    let name = raw.split(['?', '#']).next().unwrap_or("").trim();
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.ends_with('.')
+        || name.bytes().any(|b| b < 0x20 || b == 0x7F)
+        || name.chars().any(|c| r#"\/:*?"<>|"#.contains(c))
+    {
+        return None;
+    }
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let upper = stem.to_ascii_uppercase();
+    let reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if reserved {
+        return None;
+    }
+    let mut components = Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Some(name.to_owned()),
+        _ => None,
+    }
+}
+
 /// Refuses a downloaded `file` that is not the one `build` names: a development build whose
 /// SHA-256 isn't the one GitHub lists. Releases come from their projects' own servers over HTTPS.
 /// Blocking: reads the file.
@@ -280,7 +330,7 @@ fn update(id: &str, change: impl FnOnce(&mut GameMods)) -> Result<ModsFile> {
 }
 
 fn update_in(file: &Path, id: &str, change: impl FnOnce(&mut GameMods)) -> Result<ModsFile> {
-    let _lock = FILE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let _file_lock = json_file::lock(file)?;
     // Loading first also means a file that cannot be read is never overwritten.
     let mut mods: ModsFile = json_file::load(file)?;
     let entry = mods.games.entry(id.to_owned()).or_default();
@@ -499,26 +549,56 @@ impl SourceHashes {
         Ok(())
     }
 
-    /// Writes `from`'s bytes as `to` (replacing it), read once and only when they have the
-    /// SHA-256 noted for `from`. A source not noted, or changed since, is refused with
-    /// `ERROR_DATA_CHECKSUM_ERROR` and nothing is written.
-    fn copy(&self, from: &Path, to: &Path) -> Result<()> {
+    /// Writes `from`'s bytes to `to`, read once and only when they have the SHA-256 noted for
+    /// `from`. Never follows a symlink/junction at `to`. When `create_new` is true, refuses to
+    /// overwrite an existing file (closing TOCTOU races after `free(to)`).
+    fn copy(&self, from: &Path, to: &Path, create_new: bool) -> Result<()> {
         let changed = || Error::io(from)(io::Error::from_raw_os_error(ERROR_DATA_CHECKSUM_ERROR));
         let expected = self.0.get(from).ok_or_else(changed)?;
         let bytes = fs::read(from).map_err(Error::io(from))?;
         if crypto::hex(&crypto::sha256(&bytes)?) != *expected {
             return Err(changed());
         }
-        fs::write(to, &bytes).map_err(Error::io(to))
+        write_verified_target(to, &bytes, create_new)
     }
 }
 
-/// Copies `from` to `to`, replacing it: as it is, or with `sources` (as administrator) only when
-/// it still has the SHA-256 noted for it.
+/// Writes `bytes` to `to` without following symlinks/junctions at `to`.
+fn write_verified_target(to: &Path, bytes: &[u8], create_new: bool) -> Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options
+        .write(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT as u32);
+    if create_new {
+        options.create_new(true);
+    } else {
+        options.create(true);
+    }
+    let mut out = options.open(to).map_err(Error::io(to))?;
+    if !create_new {
+        security::reject_link_handle(&out, to)?;
+        out.set_len(0).map_err(Error::io(to))?;
+    }
+    out.write_all(bytes).map_err(Error::io(to))
+}
+
+/// Copies `from` to `to`, replacing an existing file (never following symlinks when `sources` is
+/// set, and verifying SHA-256 against `sources`).
 pub(crate) fn copy_file(from: &Path, to: &Path, sources: Option<&SourceHashes>) -> Result<()> {
     match sources {
-        Some(sources) => sources.copy(from, to),
+        Some(sources) => sources.copy(from, to, false),
         None => fs::copy(from, to).map(drop).map_err(Error::io(to)),
+    }
+}
+
+/// Copies `from` to a fresh destination `to` (`create_new`, never following symlinks).
+fn copy_new_file(from: &Path, to: &Path, sources: Option<&SourceHashes>) -> Result<()> {
+    match sources {
+        Some(sources) => sources.copy(from, to, true),
+        None => {
+            let bytes = fs::read(from).map_err(Error::io(to))?;
+            write_verified_target(to, &bytes, true)
+        }
     }
 }
 
@@ -672,10 +752,11 @@ enum Done {
         folder: PathBuf,
         files: Vec<(PathBuf, PathBuf)>,
     },
-    /// A `Writable` file, and whether it was created.
+    /// A `Writable` file, whether it was created, and its previous DACL when it already existed.
     MadeWritable {
         path: PathBuf,
         created: bool,
+        previous_dacl: Option<security::DaclBackup>,
     },
 }
 
@@ -764,14 +845,20 @@ fn free(path: &Path) -> Result<()> {
     }
 }
 
-/// Every file under `folder`, with its path relative to it.
+/// Every regular file under `folder`, with its path relative to it. Symbolic links and directory
+/// junctions are never followed (so an untrusted archive cannot escape its staging folder).
 fn files_under(folder: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     let mut folders = vec![folder.to_path_buf()];
     while let Some(current) = folders.pop() {
         for entry in fs::read_dir(&current).map_err(Error::io(&current))? {
-            let path = entry.map_err(Error::io(&current))?.path();
-            if path.is_dir() {
+            let entry = entry.map_err(Error::io(&current))?;
+            let file_type = entry.file_type().map_err(Error::io(&current))?;
+            if file_type.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if file_type.is_dir() {
                 folders.push(path);
             } else if let Ok(relative) = path.strip_prefix(folder) {
                 files.push(relative.to_path_buf());
@@ -803,7 +890,7 @@ fn copy_tree(from: &Path, to: &Path, sources: Option<&SourceHashes>) -> Result<D
             let source = from.join(&relative);
             // Noted first: it didn't exist, so a copy that fails half way is removed on undo.
             files.push(target.clone());
-            copy_file(&source, &target, sources)?;
+            copy_new_file(&source, &target, sources)?;
         }
         Ok(())
     };
@@ -858,20 +945,33 @@ fn set_aside(path: &Path) -> Result<PathBuf> {
 }
 
 fn make_writable(path: &Path, sid: &str) -> Result<Done> {
-    let created = !path.exists();
-    if created {
-        fs::File::create(path).map_err(Error::io(path))?;
-    }
-    let done = Done::MadeWritable {
-        path: path.to_path_buf(),
-        created,
-    };
-    match security::grant(path, sid, security::MODIFY) {
-        Ok(()) => Ok(done),
-        Err(error) => {
-            undo(&done);
-            Err(error)
+    // Atomically create only if missing without following reparse points (no exists/create TOCTOU).
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT as u32)
+        .open(path)
+    {
+        Ok(_file) => match security::grant(path, sid, security::MODIFY) {
+            Ok(()) => Ok(Done::MadeWritable {
+                path: path.to_path_buf(),
+                created: true,
+                previous_dacl: None,
+            }),
+            Err(error) => {
+                let _ = fs::remove_file(path);
+                Err(error)
+            }
+        },
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let backup = security::grant_with_backup(path, sid, security::MODIFY)?;
+            Ok(Done::MadeWritable {
+                path: path.to_path_buf(),
+                created: false,
+                previous_dacl: Some(backup),
+            })
         }
+        Err(error) => Err(Error::io(path)(error)),
     }
 }
 
@@ -879,9 +979,13 @@ fn step(op: &FileOp, sources: Option<&SourceHashes>) -> Result<Done> {
     match op {
         FileOp::Copy { from, to } => {
             free(to)?;
-            if let Err(error) = copy_file(from, to, sources) {
-                // It didn't exist: what a failed copy left goes.
-                let _ = fs::remove_file(to);
+            if let Err(error) = copy_new_file(from, to, sources) {
+                // Only remove if it did not already exist (create_new failed due to a race leaves
+                // the pre-existing file untouched).
+                if !matches!(&error, Error::Io { source, .. } if source.kind() == io::ErrorKind::AlreadyExists)
+                {
+                    let _ = fs::remove_file(to);
+                }
                 return Err(error);
             }
             Ok(Done::Copied(to.clone()))
@@ -929,9 +1033,15 @@ fn undo(step: &Done) {
                 let _ = fs::rename(aside, path);
             }
         }
-        Done::MadeWritable { path, created } => {
+        Done::MadeWritable {
+            path,
+            created,
+            previous_dacl,
+        } => {
             if *created {
                 let _ = fs::remove_file(path);
+            } else if let Some(backup) = previous_dacl {
+                let _ = security::restore_dacl(path, backup);
             }
         }
     }
@@ -1000,6 +1110,35 @@ mod tests {
         );
         assert!(!dir.join("old.txt").exists());
         assert!(!dir.join("old.txt.gm-delete").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_run_restores_previous_dacl_on_existing_writable_file() {
+        let dir = temp_dir("dacl-undo");
+        let existing = dir.join("ReShade.ini");
+        fs::write(&existing, b"[GENERAL]\n").unwrap();
+        let ops = [
+            FileOp::Writable {
+                path: existing.clone(),
+                sid: security::ALL_APPLICATION_PACKAGES.to_owned(),
+            },
+            FileOp::Copy {
+                from: dir.join("missing.dll"),
+                to: dir.join("dxgi.dll"),
+            },
+        ];
+        assert!(run(&ops).is_err());
+        assert_eq!(fs::read(&existing).unwrap(), b"[GENERAL]\n");
+        let listing = std::process::Command::new("icacls")
+            .arg(&existing)
+            .output()
+            .unwrap();
+        let listing = String::from_utf8_lossy(&listing.stdout).to_ascii_uppercase();
+        assert!(
+            !listing.contains("APPLICATION PACKAGE"),
+            "DACL should be rolled back on failure: {listing}"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1479,5 +1618,60 @@ mod tests {
             fs::remove_dir(&link).unwrap();
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn safe_file_name_rejects_traversal_and_reserved_names() {
+        assert_eq!(
+            safe_file_name("renodx-dlssfix.addon64?v=1"),
+            Some("renodx-dlssfix.addon64".into())
+        );
+        assert_eq!(
+            safe_file_name("dxvk-2.4.tar.gz#hash"),
+            Some("dxvk-2.4.tar.gz".into())
+        );
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            r"..\evil.dll",
+            "../evil.dll",
+            r"C:\evil.dll",
+            "sub/file.dll",
+            r"sub\file.dll",
+            "file.dll.",
+            "CON",
+            "con.addon64",
+            "CON .addon64",
+            "NUL.zip",
+            "NUL .zip",
+            "COM1.txt",
+            "LPT9",
+            "bad\0name.dll",
+            "bad\r\nname.dll",
+            "a*b.zip",
+        ] {
+            assert_eq!(safe_file_name(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn files_under_skips_directory_junctions() {
+        let dir = temp_dir("files-under-junction");
+        let staged = dir.join("staged");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&staged).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(staged.join("ok.fx"), b"ok").unwrap();
+        fs::write(outside.join("secret.txt"), b"secret").unwrap();
+        let link = staged.join("linked");
+        security::junction(&link, &outside);
+
+        let files = files_under(&staged).unwrap();
+        assert_eq!(files, vec![PathBuf::from("ok.fx")]);
+
+        fs::remove_dir(&link).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

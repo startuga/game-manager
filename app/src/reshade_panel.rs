@@ -293,6 +293,7 @@ impl GameManager {
         if addons {
             self.apply_addons(context);
         } else {
+            self.reshade_panel_gen += 1;
             self.reshade_panel = None;
         }
     }
@@ -303,14 +304,20 @@ impl GameManager {
         let game = self
             .selected_game()
             .map(|game| (game.id.clone(), game.name.clone()));
+        self.reshade_panel_gen += 1;
+        let generation = self.reshade_panel_gen;
         match key {
             "shaders" => {
                 self.reshade_panel = Some(ReshadePanel::new(game, PanelKind::Shaders(None)));
-                context.spawn_background(|| Message::ShaderLibraryLoaded(load_library()));
+                context.spawn_background(move || {
+                    Message::ShaderLibraryLoaded(generation, load_library())
+                });
             }
             "addons" => {
                 self.reshade_panel = Some(ReshadePanel::new(game, PanelKind::Addons(None)));
-                context.spawn_background(|| Message::AddonLibraryLoaded(load_addons()));
+                context.spawn_background(move || {
+                    Message::AddonLibraryLoaded(generation, load_addons())
+                });
             }
             _ => {}
         }
@@ -384,12 +391,14 @@ impl GameManager {
         if let Some(Ok(library)) = &mut self.addon_library {
             library.settings = settings.clone();
         }
+        self.reshade_panel_gen += 1;
         self.reshade_panel = None;
         let id = match &to {
             DeployTo::Game(id) => id.clone(),
             DeployTo::Sharing(_) => String::new(),
         };
-        // Another job runs (left the Add-ons view meanwhile): this one follows it.
+        // Another job runs (e.g. leaving the Add-ons view while an install runs): hold the one
+        // pending deploy until `ModJobDone` (the UI keeps the panel closed until it finishes).
         if !self.begin_mod_job(&id, ModKind::Deploy) {
             self.queued_deploy = Some((settings, to));
             return;
@@ -405,7 +414,11 @@ impl GameManager {
     /// The Addons panel's messages.
     pub(crate) fn handle_addons(&mut self, message: Message, context: &Ctx<Message>) {
         match message {
-            Message::AddonLibraryLoaded(loaded) => {
+            Message::AddonLibraryLoaded(generation, loaded) => {
+                if generation != self.reshade_panel_gen {
+                    context.quiet();
+                    return;
+                }
                 match (&loaded, &mut self.reshade_panel) {
                     (Ok(library), Some(panel)) if matches!(panel.kind, PanelKind::Addons(None)) => {
                         panel.kind = PanelKind::Addons(Some(shown_addons(
@@ -415,6 +428,7 @@ impl GameManager {
                     }
                     (Err(error), _) => {
                         self.error = Some(format!("ReShade add-ons: {error}"));
+                        self.reshade_panel_gen += 1;
                         self.reshade_panel = None;
                         // Not opened again until asked.
                         self.reshade_view = ReshadeView::Install;
@@ -449,6 +463,7 @@ impl GameManager {
 
     /// Closes the Addons panel; a changed choice is saved and deployed to the games it applies to.
     fn apply_addons(&mut self, context: &Ctx<Message>) {
+        self.reshade_panel_gen += 1;
         let panel = self.reshade_panel.take();
         let (Some(panel), Some(Ok(library))) = (panel, &self.addon_library) else {
             return;
@@ -486,7 +501,11 @@ impl GameManager {
             .as_mut()
             .and_then(ReshadePanel::shaders_draft);
         match message {
-            Message::ShaderLibraryLoaded(loaded) => {
+            Message::ShaderLibraryLoaded(generation, loaded) => {
+                if generation != self.reshade_panel_gen {
+                    context.quiet();
+                    return;
+                }
                 if let (Ok(library), Some(panel)) = (&loaded, &mut self.reshade_panel)
                     && matches!(panel.kind, PanelKind::Shaders(None))
                 {
@@ -497,6 +516,7 @@ impl GameManager {
                 }
                 if let Err(error) = &loaded {
                     self.error = Some(format!("ReShade shaders: {error}"));
+                    self.reshade_panel_gen += 1;
                     self.reshade_panel = None;
                     // Not opened again until asked.
                     self.reshade_view = ReshadeView::Install;
@@ -720,7 +740,10 @@ impl GameManager {
             {
                 self.apply_addons(context);
             }
-            Message::CloseReshadePanel => self.reshade_panel = None,
+            Message::CloseReshadePanel => {
+                self.reshade_panel_gen += 1;
+                self.reshade_panel = None;
+            }
             _ => {}
         }
     }
@@ -741,9 +764,16 @@ impl GameManager {
             return;
         };
         change(&mut library.settings, draft);
-        let settings = library.settings.clone();
+        let profiles = library.settings.profiles.clone();
+        let profile = library.settings.profile.clone();
         context.spawn_background(move || {
-            Message::ProfilesSaved(reshade_settings::save(&settings).map_err(|e| e.to_string()))
+            let saved = reshade_settings::update(|settings| {
+                settings.profiles = profiles;
+                settings.profile = profile;
+            })
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+            Message::ProfilesSaved(saved)
         });
     }
 
@@ -1305,4 +1335,168 @@ fn addon_row(addon: &Addon, on: bool, library: &AddonLibrary) -> El<Message> {
         &description,
         Some(row(control).gap(theme::space::M)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::App;
+    use crate::test_game;
+    use crate::{GameTab, Page};
+    use gm_core::Store;
+    use gm_core::mods::ModsFile;
+
+    #[test]
+    fn shaders_draft_tracks_pack_and_effect_tristate_selection() {
+        let effects = vec![
+            r"Shaders\Bloom.fx".to_owned(),
+            r"Shaders\Curves.fx".to_owned(),
+        ];
+        let mut draft = ShadersDraft::default();
+        assert_eq!(draft.state("pack1", &effects), Some(false));
+        assert!(!draft.takes("pack1", &effects[0]));
+
+        // Checking one effect gives indeterminate state (`None`).
+        draft.check_effect("pack1", &effects[0], true, &effects);
+        assert_eq!(draft.state("pack1", &effects), None);
+        assert!(draft.takes("pack1", &effects[0]));
+        assert!(!draft.takes("pack1", &effects[1]));
+
+        // Checking the remaining effect promotes to the whole pack (`files: None`).
+        draft.check_effect("pack1", &effects[1], true, &effects);
+        assert_eq!(draft.state("pack1", &effects), Some(true));
+        assert_eq!(draft.pick("pack1"), Some(&Pick { files: None }));
+
+        // Unchecking one effect demotes back to explicit list (`None` tri-state).
+        draft.check_effect("pack1", &effects[0], false, &effects);
+        assert_eq!(draft.state("pack1", &effects), None);
+        assert!(!draft.takes("pack1", &effects[0]));
+        assert!(draft.takes("pack1", &effects[1]));
+
+        // Custom shaders pack and deselect_all.
+        draft.check_pack(CUSTOM, true);
+        assert_eq!(draft.state(CUSTOM, &effects), Some(true));
+        draft.deselect_all();
+        assert_eq!(draft.state("pack1", &effects), Some(false));
+        assert_eq!(draft.state(CUSTOM, &effects), Some(false));
+
+        // Helpers.
+        assert_eq!(effect_name(r"Shaders\Bloom.fx"), "Bloom.fx");
+        assert_eq!(effect_name("Plain.fx"), "Plain.fx");
+        assert!(matches("Lilium HDR Shaders", "hdr"));
+        assert!(!matches("Lilium HDR Shaders", "bloom"));
+    }
+
+    #[test]
+    fn reshade_panel_target_follows_only_game_flag() {
+        let mut panel = ReshadePanel::new(
+            Some(("steam:220".into(), "Half-Life 2".into())),
+            PanelKind::Shaders(None),
+        );
+        assert_eq!(panel.target(), Some("steam:220"));
+        assert_eq!(panel.part(), Part::Shaders);
+        panel.only_game = false;
+        assert_eq!(panel.target(), None);
+
+        let shared = ReshadePanel::new(None, PanelKind::Addons(None));
+        assert_eq!(shared.target(), None);
+        assert_eq!(shared.part(), Part::Addons);
+    }
+
+    #[test]
+    fn queued_deploys_coalesce_into_one_job_with_latest_settings_and_merged_targets() {
+        let ctx = Ctx::headless();
+        let mut app = GameManager::for_test();
+        let g1 = test_game("steam:10", "Alpha", Store::Steam);
+        let g2 = test_game("steam:20", "Beta", Store::Steam);
+        app.games = vec![g1, g2];
+        app.selected = Some("steam:10".into());
+        app.page = Page::Game;
+        app.tab = GameTab::Reshade;
+        app.reshade_view = ReshadeView::Shaders;
+
+        // First deploy starts immediately; a second deploy while busy is queued until done.
+        app.save_and_deploy(
+            ReshadeSettings::default(),
+            DeployTo::Game("steam:10".into()),
+            &ctx,
+        );
+        let mut newest = ReshadeSettings::default();
+        newest.set_own_addons("steam:20", Some(vec!["second".into()]));
+        app.save_and_deploy(newest.clone(), DeployTo::Sharing(Part::Shaders), &ctx);
+
+        assert_eq!(app.mod_job, Some(("steam:10".into(), ModKind::Deploy)));
+        let (queued_settings, queued_to) = app.queued_deploy.as_ref().expect("queued deploy");
+        assert_eq!(queued_settings, &newest);
+        assert_eq!(queued_to, &DeployTo::Sharing(Part::Shaders));
+        assert!(app.reshade_panel.is_none());
+
+        // First deploy finishes -> the queued deploy runs, panel stays closed.
+        app.update(Message::ModJobDone(Ok(ModsFile::default())), &ctx);
+        assert_eq!(app.mod_job, Some((String::new(), ModKind::Deploy)));
+        assert!(app.queued_deploy.is_none());
+        assert!(app.reshade_panel.is_none());
+
+        // Queued deploy finishes -> open_reshade_view automatically reopens the Shaders panel.
+        app.update(Message::ModJobDone(Ok(ModsFile::default())), &ctx);
+        assert!(app.mod_job.is_none());
+        assert!(matches!(
+            app.reshade_panel,
+            Some(ReshadePanel {
+                kind: PanelKind::Shaders(None),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn stale_library_load_after_view_switch_does_not_close_active_panel() {
+        let ctx = Ctx::headless();
+        let mut app = GameManager::for_test();
+        app.games = vec![test_game("steam:10", "Alpha", Store::Steam)];
+        app.selected = Some("steam:10".into());
+        app.page = Page::Game;
+        app.tab = GameTab::Reshade;
+
+        app.update(Message::ReshadeView(ReshadeView::Shaders), &ctx);
+        let shaders_gen = app.reshade_panel_gen;
+        assert!(matches!(
+            app.reshade_panel,
+            Some(ReshadePanel {
+                kind: PanelKind::Shaders(None),
+                ..
+            })
+        ));
+
+        // User switches to Add-ons before Shaders finishes loading.
+        app.update(Message::ReshadeView(ReshadeView::Addons), &ctx);
+        let addons_gen = app.reshade_panel_gen;
+        assert!(addons_gen > shaders_gen);
+
+        // Stale Shaders load error arrives -> must be ignored without closing Add-ons or setting error.
+        app.update(
+            Message::ShaderLibraryLoaded(shaders_gen, Err("network error".into())),
+            &ctx,
+        );
+        assert!(app.error.is_none());
+        assert_eq!(app.reshade_view, ReshadeView::Addons);
+        assert!(matches!(
+            app.reshade_panel,
+            Some(ReshadePanel {
+                kind: PanelKind::Addons(None),
+                ..
+            })
+        ));
+
+        // User leaves Add-ons (for Page::Library) while AddonLibraryLoaded is still in flight ->
+        // `apply_addons` must bump `reshade_panel_gen` so a late error never fires or resets view.
+        app.update(Message::Page(Page::Library), &ctx);
+        assert!(app.reshade_panel_gen > addons_gen);
+        app.update(
+            Message::AddonLibraryLoaded(addons_gen, Err("offline".into())),
+            &ctx,
+        );
+        assert!(app.error.is_none());
+        assert_eq!(app.reshade_view, ReshadeView::Addons);
+    }
 }

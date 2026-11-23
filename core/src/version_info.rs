@@ -116,9 +116,12 @@ impl VersionInfo {
             len as usize / 2
         };
         let start = block as usize;
-        let end = start + self.data.len() * 2;
+        let data_bytes = self.data.len().checked_mul(2)?;
+        let end = start.checked_add(data_bytes)?;
         let value_start = value as usize;
-        if value_start < start || value_start + units * 2 > end || !value_start.is_multiple_of(2) {
+        let value_bytes = units.checked_mul(2)?;
+        let value_end = value_start.checked_add(value_bytes)?;
+        if value_start < start || value_end > end || !value_start.is_multiple_of(2) {
             return None;
         }
         // SAFETY: the value lies inside `data` (checked above), is u16-aligned, and is borrowed
