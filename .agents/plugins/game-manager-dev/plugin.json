@@ -1,0 +1,11 @@
+{
+  "name": "game-manager-dev",
+  "displayName": "Game Manager Dev Harness",
+  "version": "1.0.0",
+  "description": "Workspace engineering harness for Game Manager: Win32/Rust safety & verification skills, specialist review subagents, typed UIA MCP server with side-pane visual-diff MCP App, and a parallel pre-release audit workflow.",
+  "suggestedPrompts": [
+    "Run the pre-release audit workflow across unsafe/Win32, concurrency, UI/DPI, and doc sync",
+    "Open the Game Manager UI Inspector to compare captures and inspect the live UI Automation tree",
+    "Verify formatting, Clippy lints, unit tests, and release binary size in target/agent"
+  ]
+}
