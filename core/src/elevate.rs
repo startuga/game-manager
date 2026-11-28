@@ -240,7 +240,7 @@ fn long_path_name(path: &Path) -> Option<PathBuf> {
         .then(|| PathBuf::from(String::from_utf16_lossy(&big[..written])))
 }
 
-/// Expands 8.3 short names (e.g. `WINDOW~1`) on `path`'s longest existing ancestor prefix.
+/// Expands 8.3 short names (e.g. `PROGRA~1`) on `path`'s longest existing ancestor prefix.
 fn expand_short_names(path: &Path) -> PathBuf {
     let mut current = path;
     let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
@@ -287,8 +287,8 @@ pub(crate) fn check_paths<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Resu
             return refused(ERROR_BAD_PATHNAME);
         }
         // As Windows reads it: GetFullPathNameW drops a trailing dot or space, as opening does,
-        // and GetLongPathNameW expands 8.3 short aliases (e.g. `WINDOW~1`) so they cannot bypass
-        // the Windows directory block.
+        // and GetLongPathNameW expands 8.3 short aliases so they cannot bypass the Windows
+        // directory block.
         let full = std::path::absolute(path).map_err(Error::io(path))?;
         let expanded = expand_short_names(&full);
         if lower(&full).starts_with(&system) || lower(&expanded).starts_with(&system) {
@@ -348,6 +348,26 @@ mod tests {
             }
             Err(error) => panic!("{error}"),
         }
+    }
+
+    fn short_path_name(path: &Path) -> Option<PathBuf> {
+        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+
+        let wide = HSTRING::from(path.as_os_str());
+        let mut buf = [0u16; 512];
+        // SAFETY: `wide` is null-terminated; `buf` is writable for `buf.len()` UTF-16 units.
+        let len = unsafe { GetShortPathNameW(&wide, Some(&mut buf)) } as usize;
+        if len == 0 {
+            return None;
+        }
+        if len < buf.len() {
+            return Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+        }
+        let mut big = vec![0u16; len + 1];
+        // SAFETY: `wide` is null-terminated; `big` has the size Windows requested.
+        let written = unsafe { GetShortPathNameW(&wide, Some(&mut big)) } as usize;
+        (written > 0 && written < big.len())
+            .then(|| PathBuf::from(String::from_utf16_lossy(&big[..written])))
     }
 
     #[test]
@@ -451,15 +471,36 @@ mod tests {
         assert_eq!(refusal(&link.join(r"Game\ReShade.ini")), expected);
         assert_eq!(refusal(&target.join(r"Game\ReShade.ini")), None);
         // `windows_dir()` matches the OS directory and 8.3 short paths (when enabled on the
-        // volume) are expanded before the Windows-directory check.
-        assert!(windows_dir().is_some());
-        if let Some(root) = windows_dir()
-            && let Some(parent) = root.parent()
+        // volume) are expanded before the Windows-directory check. Note that `C:\Windows` is 7
+        // characters (already valid 8.3), whereas on Azure/GitHub Actions runners `C:\WINDOW~1`
+        // is `C:\WindowsAzure`, so query real 8.3 aliases via `GetShortPathNameW`.
+        let root = windows_dir().unwrap();
+        if let Some(short_root) = short_path_name(&root)
+            && !short_root
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&root.to_string_lossy())
         {
-            let short_win = parent.join(r"WINDOW~1\System32\dxgi.dll");
-            if parent.join("WINDOW~1").exists() {
-                assert_eq!(refusal(&short_win), Some(ERROR_BAD_PATHNAME));
-            }
+            assert_eq!(
+                refusal(&short_root.join(r"System32\dxgi.dll")),
+                Some(ERROR_BAD_PATHNAME)
+            );
+        }
+        let long_dir = dir.join("Long Directory Name");
+        fs::create_dir(&long_dir).unwrap();
+        if let Some(short_dir) = short_path_name(&long_dir)
+            && let Some(expected_long) = long_path_name(&long_dir)
+        {
+            let expanded = expand_short_names(&short_dir.join(r"NonExistent\dxgi.dll"));
+            assert!(
+                expanded.to_string_lossy().eq_ignore_ascii_case(
+                    &expected_long
+                        .join(r"NonExistent\dxgi.dll")
+                        .to_string_lossy()
+                ),
+                "expanded {} did not match {}",
+                expanded.display(),
+                expected_long.display()
+            );
         }
         fs::remove_dir(&link).unwrap();
         fs::remove_dir_all(&dir).unwrap();
