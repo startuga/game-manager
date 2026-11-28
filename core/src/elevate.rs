@@ -264,10 +264,15 @@ fn expand_short_names(path: &Path) -> PathBuf {
 /// Refuses, as administrator, paths that work may not reach (see the module's doc). The error
 /// is an I/O error of the path whose Windows error says why, so it becomes the exit code.
 pub(crate) fn check_paths<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Result<()> {
-    let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
-    let system = windows_dir().map(|root| lower(&root)).ok_or_else(|| {
+    let system = windows_dir().ok_or_else(|| {
         Error::io("Windows")(io::Error::from_raw_os_error(ERROR_BAD_PATHNAME.0 as i32))
     })?;
+    check_paths_against(paths, &system)
+}
+
+fn check_paths_against<'a>(paths: impl IntoIterator<Item = &'a Path>, system: &Path) -> Result<()> {
+    let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+    let system = lower(&expand_short_names(system));
     // Folders already looked at, and so every folder above them.
     let mut seen = HashSet::new();
     for path in paths {
@@ -341,7 +346,15 @@ mod tests {
     }
 
     fn refusal(path: &Path) -> Option<WIN32_ERROR> {
-        match check_paths([path]) {
+        refusal_of(check_paths([path]))
+    }
+
+    fn refusal_against(path: &Path, system: &Path) -> Option<WIN32_ERROR> {
+        refusal_of(check_paths_against([path], system))
+    }
+
+    fn refusal_of(result: Result<()>) -> Option<WIN32_ERROR> {
+        match result {
             Ok(()) => None,
             Err(Error::Io { source, .. }) => {
                 source.raw_os_error().map(|code| WIN32_ERROR(code as u32))
@@ -470,23 +483,15 @@ mod tests {
         assert_eq!(refusal(&link), expected);
         assert_eq!(refusal(&link.join(r"Game\ReShade.ini")), expected);
         assert_eq!(refusal(&target.join(r"Game\ReShade.ini")), None);
-        // `windows_dir()` matches the OS directory and 8.3 short paths (when enabled on the
-        // volume) are expanded before the Windows-directory check. Note that `C:\Windows` is 7
-        // characters (already valid 8.3), whereas on Azure/GitHub Actions runners `C:\WINDOW~1`
-        // is `C:\WindowsAzure`, so query real 8.3 aliases via `GetShortPathNameW`.
-        let root = windows_dir().unwrap();
-        if let Some(short_root) = short_path_name(&root)
-            && !short_root
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&root.to_string_lossy())
-        {
-            assert_eq!(
-                refusal(&short_root.join(r"System32\dxgi.dll")),
-                Some(ERROR_BAD_PATHNAME)
-            );
-        }
+        // `windows_dir()` matches the OS directory, and `check_paths_against` expands 8.3 short
+        // aliases end-to-end before checking against the blocked system root (tested against a
+        // real >8-character folder since `C:\Windows` is 7 characters and has no 8.3 alias, while
+        // verifying a sibling sharing the same name prefix is still allowed).
+        assert!(windows_dir().is_some());
         let long_dir = dir.join("Long Directory Name");
+        let sibling_dir = dir.join("Long Directory Name Extra");
         fs::create_dir(&long_dir).unwrap();
+        fs::create_dir(&sibling_dir).unwrap();
         if let Some(short_dir) = short_path_name(&long_dir)
             && let Some(expected_long) = long_path_name(&long_dir)
         {
@@ -501,6 +506,20 @@ mod tests {
                 expanded.display(),
                 expected_long.display()
             );
+            assert_eq!(
+                refusal_against(&short_dir.join(r"System32\dxgi.dll"), &expected_long),
+                Some(ERROR_BAD_PATHNAME)
+            );
+            assert_eq!(
+                refusal_against(&sibling_dir.join(r"System32\dxgi.dll"), &expected_long),
+                None
+            );
+            if let Some(short_sibling) = short_path_name(&sibling_dir) {
+                assert_eq!(
+                    refusal_against(&short_sibling.join(r"System32\dxgi.dll"), &expected_long),
+                    None
+                );
+            }
         }
         fs::remove_dir(&link).unwrap();
         fs::remove_dir_all(&dir).unwrap();
