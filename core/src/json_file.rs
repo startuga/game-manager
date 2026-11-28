@@ -11,9 +11,9 @@ use serde::de::DeserializeOwned;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use windows::Win32::{
-    CloseHandle, CreateMutexW, HANDLE, INFINITE, ReleaseMutex, WAIT_ABANDONED, WAIT_OBJECT_0,
-    WaitForSingleObject,
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::{
+    CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject,
 };
 use windows::core::HSTRING;
 
@@ -22,7 +22,7 @@ struct MutexHandle(HANDLE);
 
 impl Drop for MutexHandle {
     fn drop(&mut self) {
-        if !self.0.is_null() {
+        if !self.0.is_invalid() {
             // SAFETY: the handle came from `CreateMutexW`, is owned only here, and is closed once.
             let _ = unsafe { CloseHandle(self.0) };
         }
@@ -61,15 +61,12 @@ pub(crate) fn lock(file: &Path) -> Result<FileLock> {
     let name = mutex_name(file)?;
     let wide = HSTRING::from(&name);
     // SAFETY: `wide` is a valid null-terminated UTF-16 string; `CreateMutexW` returns an owned
-    // mutex handle (opened if it already exists) without acquiring it yet, or null on failure.
-    let raw = unsafe { CreateMutexW(None, false, &wide) };
-    if raw.is_null() {
-        return Err(Error::windows(name)(windows::core::Error::from_thread()));
-    }
+    // mutex handle (opened if it already exists) without acquiring it yet.
+    let raw = unsafe { CreateMutexW(None, false, &wide) }.map_err(Error::windows(&name))?;
     let handle = MutexHandle(raw);
     // SAFETY: `handle.0` is a valid mutex handle alive for the entire wait.
     let wait = unsafe { WaitForSingleObject(handle.0, INFINITE) };
-    if wait == WAIT_OBJECT_0.0 as u32 || wait == WAIT_ABANDONED.0 as u32 {
+    if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
         Ok(FileLock(handle))
     } else {
         Err(Error::windows(name)(windows::core::Error::from_thread()))

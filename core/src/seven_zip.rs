@@ -16,7 +16,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use windows::Win32::CREATE_NO_WINDOW;
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 const SEVEN_ZIP: &str = r"7-Zip\7z.exe";
 /// The longest 7-Zip may take; Streamline's 280 MB archive unpacks in seconds.
@@ -106,7 +106,7 @@ pub(crate) fn zip_folder_excluding(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW as u32)
+        .creation_flags(CREATE_NO_WINDOW.0)
         .spawn()
         .map_err(Error::io(&tool))
         .map_err(Outcome::Failed)
@@ -190,7 +190,7 @@ fn run(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW as u32)
+        .creation_flags(CREATE_NO_WINDOW.0)
         .spawn()
         .map_err(|error| Outcome::Failed(Error::io(&tool)(error)))?;
     wait(child, &tool, true)

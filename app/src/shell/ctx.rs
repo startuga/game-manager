@@ -20,10 +20,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
-use windows::Win32::{HWND, PostMessageW, WM_APP};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 /// Posted when background work sent a message.
-pub const WM_WAKE: i32 = WM_APP + 1;
+pub const WM_WAKE: u32 = WM_APP + 1;
 
 /// The window commands the title bar's buttons give, and the window's look.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,7 +302,7 @@ pub fn wake(hwnd: isize) {
         return;
     }
     // SAFETY: posting to a window handle; if the window is gone the call fails harmlessly.
-    let _ = unsafe { PostMessageW(Some(hwnd as HWND), WM_WAKE as u32, 0, 0) };
+    let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), WM_WAKE, WPARAM(0), LPARAM(0)) };
 }
 
 #[cfg(test)]

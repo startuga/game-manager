@@ -33,14 +33,20 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf, Prefix};
-use windows::Win32::{
+use windows::Win32::Foundation::{
     CloseHandle, E_FAIL, E_INVALIDARG, ERROR_BAD_PATHNAME, ERROR_CANCELLED,
-    ERROR_DATA_CHECKSUM_ERROR, ERROR_REPARSE_POINT_ENCOUNTERED, FILE_FLAG_OPEN_REPARSE_POINT,
-    GetExitCodeProcess, GetLongPathNameW, GetWindowsDirectoryW, HANDLE, INFINITE,
-    INVALID_HANDLE_VALUE, SECURITY_IDENTIFICATION, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
-    SHELLEXECUTEINFOW, SW_HIDE, ShellExecuteExW, WaitForSingleObject,
+    ERROR_DATA_CHECKSUM_ERROR, ERROR_REPARSE_POINT_ENCOUNTERED, HANDLE,
 };
-use windows::core::{HSTRING, PCWSTR, PWSTR, WIN32_ERROR, w};
+use windows::Win32::Storage::FileSystem::{
+    FILE_FLAG_OPEN_REPARSE_POINT, GetLongPathNameW, SECURITY_IDENTIFICATION,
+};
+use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
+use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+use windows::Win32::UI::Shell::{
+    SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+};
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+use windows::core::{HSTRING, PCWSTR, WIN32_ERROR, w};
 
 /// The argument that makes `app.exe` run file operations instead of its window.
 pub const FILE_OPS_ARG: &str = "--file-ops";
@@ -74,17 +80,17 @@ fn start(arg: &str, argument: &str) -> Result<()> {
     let parameters = HSTRING::from(format!("{arg} {argument}"));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: (SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC) as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
         lpVerb: w!("runas"),
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: PCWSTR(parameters.as_ptr()),
-        nShow: SW_HIDE,
+        nShow: SW_HIDE.0,
         ..Default::default()
     };
     // SAFETY: `info` is initialized, its size is set, and its strings outlive the call.
-    if let Err(error) = unsafe { ShellExecuteExW(&mut info) }.ok() {
+    if let Err(error) = unsafe { ShellExecuteExW(&mut info) } {
         return Err(
-            if WIN32_ERROR::from_error(&error) == Some(WIN32_ERROR(ERROR_CANCELLED as u32)) {
+            if WIN32_ERROR::from_error(&error) == Some(ERROR_CANCELLED) {
                 Error::ElevationRefused
             } else {
                 Error::Windows {
@@ -100,7 +106,6 @@ fn start(arg: &str, argument: &str) -> Result<()> {
     let mut code = 0u32;
     // SAFETY: the process has ended; `code` is a valid out-pointer.
     unsafe { GetExitCodeProcess(process.0, &mut code) }
-        .ok()
         .map_err(Error::windows("Game Manager as administrator"))?;
     match code {
         0 => Ok(()),
@@ -173,15 +178,15 @@ pub fn elevated_work(argument: &str) -> std::result::Result<String, u32> {
     let mut bytes = Vec::new();
     fs::OpenOptions::new()
         .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT as u32)
-        .security_qos_flags(SECURITY_IDENTIFICATION as u32)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .security_qos_flags(SECURITY_IDENTIFICATION.0)
         .open(&path)
         .and_then(|file| file.take(LARGEST_WORK + 1).read_to_end(&mut bytes))
         .map_err(|error| io_code(&error))?;
     let unchanged = bytes.len() as u64 <= LARGEST_WORK
         && sha256(&bytes).is_ok_and(|digest| hex(&digest).eq_ignore_ascii_case(hash));
     if !unchanged {
-        return Err(WIN32_ERROR(ERROR_DATA_CHECKSUM_ERROR as u32).to_hresult().0 as u32);
+        return Err(ERROR_DATA_CHECKSUM_ERROR.to_hresult().0 as u32);
     }
     String::from_utf8(bytes).map_err(|_| invalid)
 }
@@ -197,16 +202,13 @@ fn io_code(error: &io::Error) -> u32 {
 fn windows_dir() -> Option<PathBuf> {
     let mut buf = [0u16; 260];
     // SAFETY: `buf` is writable for `buf.len()` UTF-16 units.
-    let len =
-        unsafe { GetWindowsDirectoryW(Some(PWSTR(buf.as_mut_ptr())), buf.len() as u32) } as usize;
+    let len = unsafe { GetWindowsDirectoryW(Some(&mut buf)) } as usize;
     let raw = if len > 0 && len < buf.len() {
         PathBuf::from(String::from_utf16_lossy(&buf[..len]))
     } else if len >= buf.len() {
         let mut big = vec![0u16; len + 1];
         // SAFETY: `big` holds `len + 1` UTF-16 units as requested by Windows.
-        let written =
-            unsafe { GetWindowsDirectoryW(Some(PWSTR(big.as_mut_ptr())), big.len() as u32) }
-                as usize;
+        let written = unsafe { GetWindowsDirectoryW(Some(&mut big)) } as usize;
         if written > 0 && written < big.len() {
             PathBuf::from(String::from_utf16_lossy(&big[..written]))
         } else {
@@ -224,8 +226,7 @@ fn long_path_name(path: &Path) -> Option<PathBuf> {
     let wide = HSTRING::from(path.as_os_str());
     let mut buf = [0u16; 512];
     // SAFETY: `wide` is null-terminated; `buf` is writable for `buf.len()` UTF-16 units.
-    let len = unsafe { GetLongPathNameW(&wide, Some(PWSTR(buf.as_mut_ptr())), buf.len() as u32) }
-        as usize;
+    let len = unsafe { GetLongPathNameW(&wide, Some(&mut buf)) } as usize;
     if len == 0 {
         return None;
     }
@@ -234,9 +235,7 @@ fn long_path_name(path: &Path) -> Option<PathBuf> {
     }
     let mut big = vec![0u16; len + 1];
     // SAFETY: `wide` is null-terminated; `big` has the size Windows requested.
-    let written =
-        unsafe { GetLongPathNameW(&wide, Some(PWSTR(big.as_mut_ptr())), big.len() as u32) }
-            as usize;
+    let written = unsafe { GetLongPathNameW(&wide, Some(&mut big)) } as usize;
     (written > 0 && written < big.len())
         .then(|| PathBuf::from(String::from_utf16_lossy(&big[..written])))
 }
@@ -266,13 +265,14 @@ fn expand_short_names(path: &Path) -> PathBuf {
 /// is an I/O error of the path whose Windows error says why, so it becomes the exit code.
 pub(crate) fn check_paths<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Result<()> {
     let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
-    let system = windows_dir()
-        .map(|root| lower(&root))
-        .ok_or_else(|| Error::io("Windows")(io::Error::from_raw_os_error(ERROR_BAD_PATHNAME)))?;
+    let system = windows_dir().map(|root| lower(&root)).ok_or_else(|| {
+        Error::io("Windows")(io::Error::from_raw_os_error(ERROR_BAD_PATHNAME.0 as i32))
+    })?;
     // Folders already looked at, and so every folder above them.
     let mut seen = HashSet::new();
     for path in paths {
-        let refused = |code: i32| Err(Error::io(path)(io::Error::from_raw_os_error(code)));
+        let refused =
+            |code: WIN32_ERROR| Err(Error::io(path)(io::Error::from_raw_os_error(code.0 as i32)));
         let mut components = path.components();
         // Reject colons inside normal components too, so NTFS stream syntax such as
         // `C:\Windows::$INDEX_ALLOCATION\System32\...` or `C:\Windows:ads` cannot bypass checks.
@@ -317,7 +317,7 @@ pub(crate) struct OwnedHandle(pub(crate) HANDLE);
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
-        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+        if !self.0.is_invalid() {
             // SAFETY: the handle came from the call that opened it, only this value owns it, and
             // it is closed once.
             let _ = unsafe { CloseHandle(self.0) };
@@ -336,14 +336,16 @@ mod tests {
         dir
     }
 
-    fn code(error: i32) -> u32 {
-        WIN32_ERROR(error as u32).to_hresult().0 as u32
+    fn code(error: WIN32_ERROR) -> u32 {
+        error.to_hresult().0 as u32
     }
 
-    fn refusal(path: &Path) -> Option<i32> {
+    fn refusal(path: &Path) -> Option<WIN32_ERROR> {
         match check_paths([path]) {
             Ok(()) => None,
-            Err(Error::Io { source, .. }) => source.raw_os_error(),
+            Err(Error::Io { source, .. }) => {
+                source.raw_os_error().map(|code| WIN32_ERROR(code as u32))
+            }
             Err(error) => panic!("{error}"),
         }
     }

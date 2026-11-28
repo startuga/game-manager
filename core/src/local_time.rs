@@ -5,7 +5,8 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows::Win32::{SYSTEMTIME, SystemTimeToTzSpecificLocalTime};
+use windows::Win32::Foundation::SYSTEMTIME;
+use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
 
 /// A date and a time of day.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -73,7 +74,7 @@ pub fn local(unix: u64) -> Option<LocalTime> {
     let mut converted = SYSTEMTIME::default();
     // SAFETY: two valid SYSTEMTIMEs for the call; no time zone given means this PC's own.
     let ok = unsafe { SystemTimeToTzSpecificLocalTime(None, &universal, &mut converted) };
-    ok.as_bool().then_some(LocalTime {
+    ok.is_ok().then_some(LocalTime {
         year: converted.wYear,
         month: converted.wMonth as u8,
         day: converted.wDay as u8,

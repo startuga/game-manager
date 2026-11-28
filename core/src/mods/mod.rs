@@ -52,10 +52,11 @@ use std::io::{self, Write};
 use std::mem::DropGuard;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use windows::Win32::{
+use windows::Win32::Foundation::{
     E_FAIL, E_INVALIDARG, ERROR_ALREADY_EXISTS, ERROR_DATA_CHECKSUM_ERROR, ERROR_NOT_SUPPORTED,
-    ERROR_REPARSE_POINT_ENCOUNTERED, FILE_FLAG_OPEN_REPARSE_POINT,
+    ERROR_REPARSE_POINT_ENCOUNTERED,
 };
+use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 use windows::core::WIN32_ERROR;
 
 const MODS_FILE: &str = "mods.json";
@@ -553,7 +554,11 @@ impl SourceHashes {
     /// `from`. Never follows a symlink/junction at `to`. When `create_new` is true, refuses to
     /// overwrite an existing file (closing TOCTOU races after `free(to)`).
     fn copy(&self, from: &Path, to: &Path, create_new: bool) -> Result<()> {
-        let changed = || Error::io(from)(io::Error::from_raw_os_error(ERROR_DATA_CHECKSUM_ERROR));
+        let changed = || {
+            Error::io(from)(io::Error::from_raw_os_error(
+                ERROR_DATA_CHECKSUM_ERROR.0 as i32,
+            ))
+        };
         let expected = self.0.get(from).ok_or_else(changed)?;
         let bytes = fs::read(from).map_err(Error::io(from))?;
         if crypto::hex(&crypto::sha256(&bytes)?) != *expected {
@@ -568,7 +573,7 @@ fn write_verified_target(to: &Path, bytes: &[u8], create_new: bool) -> Result<()
     let mut options = fs::OpenOptions::new();
     options
         .write(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT as u32);
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
     if create_new {
         options.create_new(true);
     } else {
@@ -675,7 +680,9 @@ pub fn run_encoded(encoded: &str) -> u32 {
 /// Manager's own work does (see the module's doc). The error's Windows code says why:
 /// `ERROR_NOT_SUPPORTED` for a `Writable` of another file, else `elevate::check_paths`'s.
 pub(crate) fn vet(ops: &[FileOp]) -> Result<()> {
-    let refused = |path: &Path, code: i32| Err(Error::io(path)(io::Error::from_raw_os_error(code)));
+    let refused = |path: &Path, code: WIN32_ERROR| {
+        Err(Error::io(path)(io::Error::from_raw_os_error(code.0 as i32)))
+    };
     let mut paths = Vec::new();
     for op in ops {
         match op {
@@ -838,7 +845,7 @@ fn remove_empty_folders<'a>(top: &Path, files: impl Iterator<Item = &'a Path>) {
 
 fn free(path: &Path) -> Result<()> {
     if path.exists() {
-        let exists = io::Error::from_raw_os_error(ERROR_ALREADY_EXISTS);
+        let exists = io::Error::from_raw_os_error(ERROR_ALREADY_EXISTS.0 as i32);
         Err(Error::io(path)(exists))
     } else {
         Ok(())
@@ -949,7 +956,7 @@ fn make_writable(path: &Path, sid: &str) -> Result<Done> {
     match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT as u32)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(path)
     {
         Ok(_file) => match security::grant(path, sid, security::MODIFY) {
@@ -1364,7 +1371,7 @@ mod tests {
         // Again: the target exists now.
         assert_eq!(
             run_encoded(&encoded),
-            WIN32_ERROR(ERROR_ALREADY_EXISTS as u32).to_hresult().0 as u32
+            ERROR_ALREADY_EXISTS.to_hresult().0 as u32
         );
         assert_eq!(run_encoded("%zz"), E_INVALIDARG.0 as u32);
         // Operations without their sources' hashes (an older plan's form) are refused.
@@ -1397,7 +1404,7 @@ mod tests {
                 to: game.join("d3d9.dll"),
             },
         ];
-        let checksum = WIN32_ERROR(ERROR_DATA_CHECKSUM_ERROR as u32).to_hresult().0 as u32;
+        let checksum = ERROR_DATA_CHECKSUM_ERROR.to_hresult().0 as u32;
         // Noted, then swapped (as during the UAC prompt): that copy fails and the run is undone.
         let encoded = elevated(&ops);
         fs::write(dir.join("d3d9.dll"), b"something else").unwrap();
@@ -1534,7 +1541,7 @@ mod tests {
 
     #[test]
     fn elevated_work_reaches_only_where_game_managers_own_work_goes() {
-        use windows::Win32::ERROR_BAD_PATHNAME;
+        use windows::Win32::Foundation::ERROR_BAD_PATHNAME;
         let dir = temp_dir("vet");
         let game = dir.join("Game");
         let shaders = dir.join("Shaders");
@@ -1543,7 +1550,7 @@ mod tests {
         fs::write(shaders.join(r"inner\a.fx"), b"fx").unwrap();
         fs::write(dir.join("dxgi.dll"), b"MZ").unwrap();
         let sid = security::current_user_sid().unwrap();
-        let code = |error: i32| WIN32_ERROR(error as u32).to_hresult().0 as u32;
+        let code = |error: WIN32_ERROR| error.to_hresult().0 as u32;
         let encoded = |ops: &[FileOp]| elevated(ops);
 
         // A mod's ordinary work passes.

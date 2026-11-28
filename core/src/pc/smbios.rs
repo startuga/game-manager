@@ -16,7 +16,7 @@
 //! The parser works on bytes, so tests build tables by hand.
 
 use crate::{Error, Result};
-use windows::Win32::GetSystemFirmwareTable;
+use windows::Win32::System::SystemInformation::{FIRMWARE_TABLE_PROVIDER, GetSystemFirmwareTable};
 
 /// One memory module.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,9 +32,9 @@ pub struct MemoryModule {
 
 /// The modules the firmware lists.
 pub(super) fn memory_modules() -> Result<Vec<MemoryModule>> {
-    const RSMB: u32 = u32::from_be_bytes(*b"RSMB");
+    const RSMB: FIRMWARE_TABLE_PROVIDER = FIRMWARE_TABLE_PROVIDER(u32::from_be_bytes(*b"RSMB"));
     // SAFETY: no buffer: asks for the table's size only.
-    let size = unsafe { GetSystemFirmwareTable(RSMB, 0, None, 0) };
+    let size = unsafe { GetSystemFirmwareTable(RSMB, 0, None) };
     if size == 0 {
         return Err(Error::windows("The SMBIOS table")(
             windows::core::Error::from_thread(),
@@ -42,7 +42,7 @@ pub(super) fn memory_modules() -> Result<Vec<MemoryModule>> {
     }
     let mut table = vec![0u8; size as usize];
     // SAFETY: `table` holds `size` bytes, the size the call asks to be given.
-    let written = unsafe { GetSystemFirmwareTable(RSMB, 0, Some(table.as_mut_ptr().cast()), size) };
+    let written = unsafe { GetSystemFirmwareTable(RSMB, 0, Some(&mut table)) };
     table.truncate(written as usize);
     Ok(parse(&table))
 }

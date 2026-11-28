@@ -239,8 +239,8 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "windows"
-version = "0.100.0"
-source = "git+https://github.com/microsoft/windows-rs#d9b5a0692301c66509eb830e41cf38c997373f8d"
+version = "0.101.0"
+source = "git+https://github.com/microsoft/windows-rs#e69ef77d648d9a1d52fc36cc1461553c3f9fbc9c"
 dependencies = [
  "windows-collections",
  "windows-core",
@@ -253,7 +253,7 @@ dependencies = [
 [[package]]
 name = "windows-canvas"
 version = "0.101.0"
-source = "git+https://github.com/microsoft/windows-rs#d9b5a0692301c66509eb830e41cf38c997373f8d"
+source = "git+https://github.com/microsoft/windows-rs#e69ef77d648d9a1d52fc36cc1461553c3f9fbc9c"
 dependencies = [
  "windows-composition",
  "windows-core",
@@ -265,7 +265,7 @@ dependencies = [
 [[package]]
 name = "windows-collections"
 version = "0.101.0"
-source = "git+https://github.com/microsoft/windows-rs#d9b5a0692301c66509eb830e41cf38c997373f8d"
+source = "git+https://github.com/microsoft/windows-rs#e69ef77d648d9a1d52fc36cc1461553c3f9fbc9c"
 dependencies = [
  "windows-core",
 ]
@@ -273,7 +273,7 @@ dependencies = [
 [[package]]
 name = "windows-composition"
 version = "0.101.0"
-source = "git+https://github.com/microsoft/windows-rs#d9b5a0692301c66509eb830e41cf38c997373f8d"
+source = "git+https://github.com/microsoft/windows-rs#e69ef77d648d9a1d52fc36cc1461553c3f9fbc9c"
 dependencies = [
  "windows-collections",
  "windows-core",
@@ -285,7 +285,7 @@ dependencies = [
 [[package]]
 name = "windows-core"
 version = "0.101.0"
-source = "git+https://github.com/microsoft/windows-rs#d9b5a0692301c66509eb830e41cf38c997373f8d"
+source = "git+https://github.com/microsoft/windows-rs#e69ef77d648d9a1d52fc36cc1461553c3f9fbc9c"
 dependencies = [
  "windows-implement",
  "windows-interface",
@@ -297,7 +297,7 @@ dependencies = [
 [[package]]
 name = "windows-future"
 version = "0.101.0"
-source = "git+https://github.com/microsoft/windows-rs#d9b5a0692301c66509eb830e41cf38c997373f8d"
+source = "git+https://github.com/microsoft/windows-rs#e69ef77d648d9a1d52fc36cc1461553c3f9fbc9c"
 dependencies = [
  "windows-core",
  "windows-link",
@@ -307,7 +307,7 @@ dependencies = [
 [[package]]
 name = "windows-implement"
 version = "0.101.0"
-source = "git+https://github.com/microsoft/windows-rs#d9b5a0692301c66509eb830e41cf38c997373f8d"
+source = "git+https://github.com/microsoft/windows-rs#e69ef77d648d9a1d52fc36cc1461553c3f9fbc9c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -317,7 +317,7 @@ dependencies = [
 [[package]]
 name = "windows-interface"
 version = "0.101.0"
-source = "git+https://github.com/microsoft/windows-rs#d9b5a0692301c66509eb830e41cf38c997373f8d"
+source = "git+https://github.com/microsoft/windows-rs#e69ef77d648d9a1d52fc36cc1461553c3f9fbc9c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -326,13 +326,13 @@ dependencies = [
 
 [[package]]
 name = "windows-link"
-version = "0.100.1"
-source = "git+https://github.com/microsoft/windows-rs#d9b5a0692301c66509eb830e41cf38c997373f8d"
+version = "0.101.0"
+source = "git+https://github.com/microsoft/windows-rs#e69ef77d648d9a1d52fc36cc1461553c3f9fbc9c"
 
 [[package]]
 name = "windows-numerics"
 version = "0.101.0"
-source = "git+https://github.com/microsoft/windows-rs#d9b5a0692301c66509eb830e41cf38c997373f8d"
+source = "git+https://github.com/microsoft/windows-rs#e69ef77d648d9a1d52fc36cc1461553c3f9fbc9c"
 dependencies = [
  "windows-core",
 ]
@@ -340,7 +340,7 @@ dependencies = [
 [[package]]
 name = "windows-reference"
 version = "0.101.0"
-source = "git+https://github.com/microsoft/windows-rs#d9b5a0692301c66509eb830e41cf38c997373f8d"
+source = "git+https://github.com/microsoft/windows-rs#e69ef77d648d9a1d52fc36cc1461553c3f9fbc9c"
 dependencies = [
  "windows-core",
  "windows-time",
@@ -348,8 +348,8 @@ dependencies = [
 
 [[package]]
 name = "windows-registry"
-version = "0.100.1"
-source = "git+https://github.com/microsoft/windows-rs#d9b5a0692301c66509eb830e41cf38c997373f8d"
+version = "0.101.0"
+source = "git+https://github.com/microsoft/windows-rs#e69ef77d648d9a1d52fc36cc1461553c3f9fbc9c"
 dependencies = [
  "windows-link",
  "windows-result",
@@ -358,16 +358,16 @@ dependencies = [
 
 [[package]]
 name = "windows-result"
-version = "0.100.1"
-source = "git+https://github.com/microsoft/windows-rs#d9b5a0692301c66509eb830e41cf38c997373f8d"
+version = "0.101.0"
+source = "git+https://github.com/microsoft/windows-rs#e69ef77d648d9a1d52fc36cc1461553c3f9fbc9c"
 dependencies = [
  "windows-link",
 ]
 
 [[package]]
 name = "windows-strings"
-version = "0.100.1"
-source = "git+https://github.com/microsoft/windows-rs#d9b5a0692301c66509eb830e41cf38c997373f8d"
+version = "0.101.0"
+source = "git+https://github.com/microsoft/windows-rs#e69ef77d648d9a1d52fc36cc1461553c3f9fbc9c"
 dependencies = [
  "windows-link",
 ]
@@ -375,7 +375,7 @@ dependencies = [
 [[package]]
 name = "windows-text"
 version = "0.101.0"
-source = "git+https://github.com/microsoft/windows-rs#d9b5a0692301c66509eb830e41cf38c997373f8d"
+source = "git+https://github.com/microsoft/windows-rs#e69ef77d648d9a1d52fc36cc1461553c3f9fbc9c"
 dependencies = [
  "windows-core",
  "windows-numerics",
@@ -383,8 +383,8 @@ dependencies = [
 
 [[package]]
 name = "windows-threading"
-version = "0.100.1"
-source = "git+https://github.com/microsoft/windows-rs#d9b5a0692301c66509eb830e41cf38c997373f8d"
+version = "0.101.0"
+source = "git+https://github.com/microsoft/windows-rs#e69ef77d648d9a1d52fc36cc1461553c3f9fbc9c"
 dependencies = [
  "windows-link",
 ]
@@ -392,7 +392,7 @@ dependencies = [
 [[package]]
 name = "windows-time"
 version = "0.101.0"
-source = "git+https://github.com/microsoft/windows-rs#d9b5a0692301c66509eb830e41cf38c997373f8d"
+source = "git+https://github.com/microsoft/windows-rs#e69ef77d648d9a1d52fc36cc1461553c3f9fbc9c"
 dependencies = [
  "windows-core",
 ]
@@ -400,7 +400,7 @@ dependencies = [
 [[package]]
 name = "windows-window"
 version = "0.101.0"
-source = "git+https://github.com/microsoft/windows-rs#d9b5a0692301c66509eb830e41cf38c997373f8d"
+source = "git+https://github.com/microsoft/windows-rs#e69ef77d648d9a1d52fc36cc1461553c3f9fbc9c"
 dependencies = [
  "windows-core",
 ]

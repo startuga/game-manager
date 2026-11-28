@@ -5,7 +5,9 @@
 //! "2,14,16,0").
 
 use std::path::Path;
-use windows::Win32::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+use windows::Win32::Storage::FileSystem::{
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+};
 use windows::core::HSTRING;
 
 /// The file's `ProductName`, if it has version information.
@@ -60,9 +62,7 @@ impl VersionInfo {
         }
         let mut data = vec![0u16; size.div_ceil(2) as usize];
         // SAFETY: `data` holds at least `size` bytes, the size the system asked for.
-        unsafe { GetFileVersionInfoW(&path, None, size, data.as_mut_ptr().cast()) }
-            .ok()
-            .ok()?;
+        unsafe { GetFileVersionInfoW(&path, None, size, data.as_mut_ptr().cast()) }.ok()?;
         Some(Self { data })
     }
 

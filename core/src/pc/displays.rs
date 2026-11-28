@@ -40,30 +40,63 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::ptr;
 use std::sync::{Mutex, PoisonError};
-use windows::Win32::{
-    CDS_NORESET, CDS_TEST, CDS_UPDATEREGISTRY, COLORPROFILESUBTYPE, COLORPROFILETYPE,
-    CPST_EXTENDED_DISPLAY_COLOR_MODE, CPST_STANDARD_DISPLAY_COLOR_MODE, CPT_ICC,
-    ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_RESTART, DISP_CHANGE_SUCCESSFUL,
-    DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR, DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
-    DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
     DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-    DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE, DISPLAYCONFIG_DEVICE_INFO_SET_HDR_STATE,
-    DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO,
-    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2, DISPLAYCONFIG_MODE_INFO,
+    DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE, DISPLAYCONFIG_DEVICE_INFO_TYPE,
+    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO,
     DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
     DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS,
     DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_PATH_SOURCE_INFO, DISPLAYCONFIG_PATH_TARGET_INFO,
     DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE, DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE_0,
-    DISPLAYCONFIG_SET_HDR_STATE, DISPLAYCONFIG_SET_HDR_STATE_0, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
-    DISPLAYCONFIG_TARGET_DEVICE_NAME, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
-    DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo, ENUM_CURRENT_SETTINGS,
-    EnumDisplaySettingsW, FreeLibrary, GetDisplayConfigBufferSizes, GetMonitorInfoW,
-    GetProcAddress, HANDLE, HMODULE, HMONITOR, LOAD_LIBRARY_SEARCH_SYSTEM32, LUID, LoadLibraryExW,
-    LocalFree, MONITOR_DEFAULTTONULL, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, POINT,
-    QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig, WCS_PROFILE_MANAGEMENT_SCOPE,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+    DisplayConfigSetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
+    QueryDisplayConfig,
+};
+use windows::Win32::Foundation::{
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, FreeLibrary, HANDLE, HLOCAL, HMODULE, LUID,
+    LocalFree, POINT,
+};
+use windows::Win32::Graphics::Gdi::{
+    CDS_NORESET, CDS_TEST, CDS_TYPE, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW,
+    DISP_CHANGE_RESTART, DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
+    ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE, EnumDisplaySettingsW, GetMonitorInfoW,
+    HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFO, MONITORINFOEXW, MonitorFromPoint,
+};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
+use windows::Win32::UI::ColorSystem::{
+    COLORPROFILESUBTYPE, COLORPROFILETYPE, CPST_EXTENDED_DISPLAY_COLOR_MODE,
+    CPST_STANDARD_DISPLAY_COLOR_MODE, CPT_ICC, WCS_PROFILE_MANAGEMENT_SCOPE,
     WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER, WCS_PROFILE_MANAGEMENT_SCOPE_SYSTEM_WIDE,
 };
 use windows::core::{BOOL, HRESULT, HSTRING, PCWSTR, PWSTR, WIN32_ERROR, s, w};
+
+/// Windows 11 24H2 DisplayConfig packets (`wingdi.h`), not yet in windows 0.101.0's Win32 metadata.
+const DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2: DISPLAYCONFIG_DEVICE_INFO_TYPE =
+    DISPLAYCONFIG_DEVICE_INFO_TYPE(15);
+const DISPLAYCONFIG_DEVICE_INFO_SET_HDR_STATE: DISPLAYCONFIG_DEVICE_INFO_TYPE =
+    DISPLAYCONFIG_DEVICE_INFO_TYPE(16);
+const DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR: i32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DisplayConfigGetAdvancedColorInfo2 {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    value: u32,
+    color_encoding: i32,
+    bits_per_color_channel: u32,
+    active_color_mode: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DisplayConfigSetHdrState {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    value: u32,
+}
 
 /// An active display.
 #[derive(Clone, Debug, PartialEq)]
@@ -143,10 +176,8 @@ pub fn displays() -> Result<Vec<Display>> {
 /// - **The configuration changing** between the two calls answers "insufficient buffer", and a
 ///   display waking up can answer "invalid parameter" for a moment: asked again, a little later.
 fn query() -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
-    const INVALID_PARAMETER: i32 = 87;
-    const INSUFFICIENT_BUFFER: i32 = 122;
-    let flags = QDC_ONLY_ACTIVE_PATHS as u32;
-    let mut result = 0;
+    let flags = QDC_ONLY_ACTIVE_PATHS;
+    let mut result = WIN32_ERROR(0);
     for attempt in 0..3 {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(150));
@@ -154,11 +185,11 @@ fn query() -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>
         let (mut path_count, mut mode_count) = (0u32, 0u32);
         // SAFETY: two valid out-pointers.
         let sized = unsafe { GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count) };
-        if sized == INVALID_PARAMETER {
+        if sized == ERROR_INVALID_PARAMETER {
             result = sized;
             continue;
         }
-        check(sized, "The displays")?;
+        check(sized.0 as i32, "The displays")?;
         if path_count == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -172,23 +203,23 @@ fn query() -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>
                 paths.as_mut_ptr(),
                 &mut mode_count,
                 modes.as_mut_ptr(),
-                ptr::null_mut(),
+                None,
             )
         };
-        if result == INSUFFICIENT_BUFFER || result == INVALID_PARAMETER {
+        if result == ERROR_INSUFFICIENT_BUFFER || result == ERROR_INVALID_PARAMETER {
             continue;
         }
-        check(result, "The displays")?;
+        check(result.0 as i32, "The displays")?;
         paths.truncate(path_count as usize);
         modes.truncate(mode_count as usize);
         return Ok((paths, modes));
     }
     // Still "invalid parameter" (our flags and arrays are valid): Windows has no display to
     // report, as with the TV off on 2026-11-16.
-    if result == INVALID_PARAMETER {
+    if result == ERROR_INVALID_PARAMETER {
         return Ok((Vec::new(), Vec::new()));
     }
-    check(result, "The displays").map(|()| (Vec::new(), Vec::new()))
+    check(result.0 as i32, "The displays").map(|()| (Vec::new(), Vec::new()))
 }
 
 fn display(
@@ -279,9 +310,7 @@ fn header(
 }
 
 /// The monitor's friendly name and its device path.
-fn target_name(
-    target: &windows::Win32::DISPLAYCONFIG_PATH_TARGET_INFO,
-) -> Option<(String, String)> {
+fn target_name(target: &DISPLAYCONFIG_PATH_TARGET_INFO) -> Option<(String, String)> {
     let mut packet = DISPLAYCONFIG_TARGET_DEVICE_NAME {
         header: header(
             DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
@@ -301,7 +330,7 @@ fn target_name(
     })
 }
 
-fn source_name(source: &windows::Win32::DISPLAYCONFIG_PATH_SOURCE_INFO) -> Option<String> {
+fn source_name(source: &DISPLAYCONFIG_PATH_SOURCE_INFO) -> Option<String> {
     let mut packet = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
         header: header(
             DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
@@ -318,10 +347,10 @@ fn source_name(source: &windows::Win32::DISPLAYCONFIG_PATH_SOURCE_INFO) -> Optio
 
 /// HDR supported, HDR on, and whether the newer packets exist.
 fn advanced_color(adapter: LUID, id: u32) -> (bool, bool, bool) {
-    let mut info = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 {
+    let mut info = DisplayConfigGetAdvancedColorInfo2 {
         header: header(
             DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2,
-            size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2>(),
+            size_of::<DisplayConfigGetAdvancedColorInfo2>(),
             adapter,
             id,
         ),
@@ -329,11 +358,10 @@ fn advanced_color(adapter: LUID, id: u32) -> (bool, bool, bool) {
     };
     // SAFETY: the packet starts with a header naming its type and size.
     if unsafe { DisplayConfigGetDeviceInfo(ptr::from_mut(&mut info).cast()) } == 0 {
-        // SAFETY: the union is the packet's bit field, read whole.
-        let bits = unsafe { info.Anonymous.value };
+        let bits = info.value;
         // Bit 4: highDynamicRangeSupported; bit 5: highDynamicRangeUserEnabled.
         let on =
-            bits & (1 << 5) != 0 || info.activeColorMode == DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR;
+            bits & (1 << 5) != 0 || info.active_color_mode == DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR;
         return (bits & (1 << 4) != 0, on, true);
     }
     let mut info = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
@@ -369,7 +397,9 @@ fn display_modes(name: &HSTRING) -> (Vec<DisplayMode>, Option<DisplayMode>) {
     for index in 0u32.. {
         let mut mode = devmode();
         // SAFETY: a null-terminated device name and a DEVMODEW with its size set.
-        if !unsafe { EnumDisplaySettingsW(name, index, &mut mode) }.as_bool() {
+        if !unsafe { EnumDisplaySettingsW(name, ENUM_DISPLAY_SETTINGS_MODE(index), &mut mode) }
+            .as_bool()
+        {
             break;
         }
         if mode.dmBitsPerPel == 32 && mode.dmPelsWidth >= 640 && mode.dmDisplayFrequency > 1 {
@@ -406,17 +436,17 @@ pub(crate) fn sorted(mut modes: Vec<DisplayMode>) -> Vec<DisplayMode> {
 
 /// Switches the display to `mode` without saving it (see the module's doc): `keep_mode` saves it.
 pub fn try_mode(display: &Display, mode: DisplayMode) -> Result<()> {
-    change_mode(display, mode, 0)
+    change_mode(display, mode, CDS_TYPE(0))
 }
 
 /// Saves `mode`, the one the display shows after `try_mode`, as Settings saves it, without
 /// switching again.
 pub fn keep_mode(display: &Display, mode: DisplayMode) -> Result<()> {
-    change_mode(display, mode, (CDS_UPDATEREGISTRY | CDS_NORESET) as u32)
+    change_mode(display, mode, CDS_UPDATEREGISTRY | CDS_NORESET)
 }
 
 /// `ChangeDisplaySettingsExW` with `mode` and `flags`, once `CDS_TEST` says the display takes it.
-fn change_mode(display: &Display, mode: DisplayMode, flags: u32) -> Result<()> {
+fn change_mode(display: &Display, mode: DisplayMode, flags: CDS_TYPE) -> Result<()> {
     if display.gdi_name.is_empty() {
         return Err(Error::DisplayNotConnected(display.name.clone()));
     }
@@ -429,7 +459,7 @@ fn change_mode(display: &Display, mode: DisplayMode, flags: u32) -> Result<()> {
     devmode.dmPelsWidth = mode.width;
     devmode.dmPelsHeight = mode.height;
     devmode.dmDisplayFrequency = mode.hz;
-    devmode.dmFields = (DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY) as u32;
+    devmode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
     let refused = |code: i32| Error::DisplayModeRefused {
         display: display.name.clone(),
         width: mode.width,
@@ -438,17 +468,16 @@ fn change_mode(display: &Display, mode: DisplayMode, flags: u32) -> Result<()> {
         code,
     };
     // SAFETY: a null-terminated device name and a filled DEVMODEW; no window, no extra data.
-    let test =
-        unsafe { ChangeDisplaySettingsExW(&name, Some(&devmode), None, CDS_TEST as u32, None) };
+    let test = unsafe { ChangeDisplaySettingsExW(&name, Some(&devmode), None, CDS_TEST, None) };
     if test != DISP_CHANGE_SUCCESSFUL {
-        return Err(refused(test));
+        return Err(refused(test.0));
     }
     // SAFETY: as above.
     let result = unsafe { ChangeDisplaySettingsExW(&name, Some(&devmode), None, flags, None) };
     match result {
         DISP_CHANGE_SUCCESSFUL => Ok(()),
         DISP_CHANGE_RESTART => Err(Error::DisplayModeNeedsRestart(display.name.clone())),
-        code => Err(refused(code)),
+        code => Err(refused(code.0)),
     }
 }
 
@@ -456,16 +485,14 @@ fn change_mode(display: &Display, mode: DisplayMode, flags: u32) -> Result<()> {
 pub fn set_hdr(display: &Display, on: bool) -> Result<()> {
     let target = &display.target;
     let result = if target.hdr_state {
-        let packet = DISPLAYCONFIG_SET_HDR_STATE {
+        let packet = DisplayConfigSetHdrState {
             header: header(
                 DISPLAYCONFIG_DEVICE_INFO_SET_HDR_STATE,
-                size_of::<DISPLAYCONFIG_SET_HDR_STATE>(),
+                size_of::<DisplayConfigSetHdrState>(),
                 target.adapter(),
                 target.target_id,
             ),
-            Anonymous: DISPLAYCONFIG_SET_HDR_STATE_0 {
-                value: u32::from(on),
-            },
+            value: u32::from(on),
         };
         // SAFETY: the packet starts with a header naming its type and size.
         unsafe { DisplayConfigSetDeviceInfo(ptr::from_ref(&packet).cast()) }
@@ -583,12 +610,12 @@ fn monitor(display: &Display) -> Option<HMONITOR> {
         y: display.position.1 + 1,
     };
     // SAFETY: no pointers.
-    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONULL as u32) };
-    if monitor.is_null() {
+    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONULL) };
+    if monitor.is_invalid() {
         return None;
     }
     let mut info = MONITORINFOEXW {
-        base: MONITORINFO {
+        monitorInfo: MONITORINFO {
             cbSize: size_of::<MONITORINFOEXW>() as u32,
             ..Default::default()
         },
@@ -646,7 +673,7 @@ impl PhysicalMonitors {
         }
         let mut monitors: Vec<PhysicalMonitor> = (0..count)
             .map(|_| PhysicalMonitor {
-                handle: ptr::null_mut(),
+                handle: HANDLE::default(),
                 description: [0; 128],
             })
             .collect();
@@ -659,7 +686,7 @@ impl PhysicalMonitors {
     fn first(&self) -> HANDLE {
         self.0
             .first()
-            .map_or(ptr::null_mut(), |monitor| monitor.handle)
+            .map_or_else(HANDLE::default, |monitor| monitor.handle)
     }
 
     /// Minimum, current and maximum.
@@ -716,10 +743,7 @@ impl Mscms {
     fn load() -> Option<Self> {
         // SAFETY: a constant name; only System32 is searched.
         let module =
-            unsafe { LoadLibraryExW(w!("mscms.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32 as u32) };
-        if module.is_null() {
-            return None;
-        }
+            unsafe { LoadLibraryExW(w!("mscms.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()?;
         let library = Library(module);
         // SAFETY: a loaded module and a constant export name.
         let get_list = unsafe { GetProcAddress(library.0, s!("ColorProfileGetDisplayList")) }?;
@@ -776,7 +800,7 @@ impl Mscms {
                     add(&mut list, unsafe { entry.to_string() }.unwrap_or_default());
                 }
                 // SAFETY: the block came from the call and is freed once, after its last use.
-                let _ = unsafe { LocalFree(names.cast()) };
+                let _ = unsafe { LocalFree(Some(HLOCAL(names.cast()))) };
             }
             if current.is_none() {
                 let mut name = PWSTR::null();
@@ -797,7 +821,7 @@ impl Mscms {
                         .ok()
                         .filter(|name| !name.is_empty());
                     // SAFETY: allocated by the call and freed once, after its last use.
-                    let _ = unsafe { LocalFree(name.0.cast()) };
+                    let _ = unsafe { LocalFree(Some(HLOCAL(name.0.cast()))) };
                 }
             }
         }

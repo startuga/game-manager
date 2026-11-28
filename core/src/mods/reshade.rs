@@ -613,7 +613,7 @@ pub fn run_encoded(encoded: &str) -> u32 {
     let job =
         percent_decode(encoded).and_then(|json| serde_json::from_str::<ReshadeJob>(&json).ok());
     let Some(job) = job else {
-        return windows::Win32::E_INVALIDARG.0 as u32;
+        return windows::Win32::Foundation::E_INVALIDARG.0 as u32;
     };
     let build = job
         .layer

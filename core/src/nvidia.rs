@@ -31,8 +31,9 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use windows::Win32::{
-    FreeLibrary, GetProcAddress, HMODULE, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+use windows::Win32::Foundation::{FreeLibrary, HMODULE};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows::core::{s, w};
 
@@ -750,11 +751,11 @@ impl Nvapi {
         let lock = NVAPI_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: a constant wide string; the search is limited to System32, where the driver
         // installs the library, so no other folder can supply it.
-        let module =
-            unsafe { LoadLibraryExW(w!("nvapi64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32 as u32) };
-        if module.is_null() {
+        let Ok(module) =
+            (unsafe { LoadLibraryExW(w!("nvapi64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) })
+        else {
             return Ok(None);
-        }
+        };
         let library = Library(module);
         // SAFETY: a loaded module and a constant export name.
         let Some(query) = (unsafe { GetProcAddress(library.0, s!("nvapi_QueryInterface")) }) else {

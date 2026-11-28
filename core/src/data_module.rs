@@ -8,10 +8,13 @@
 //! damaged or crafted program that states more can't make the app read past its mapping.
 
 use std::path::Path;
-use windows::Win32::{
-    FindResourceW, FreeLibrary, HMODULE, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE,
-    LONG_PTR, LoadLibraryExW, LoadResource, LockResource, MEM_COMMIT, MEMORY_BASIC_INFORMATION,
-    PAGE_GUARD, PAGE_NOACCESS, SizeofResource, VirtualQuery,
+use windows::Win32::Foundation::{FreeLibrary, HMODULE};
+use windows::Win32::System::LibraryLoader::{
+    EnumResourceNamesW, FindResourceW, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+    LoadLibraryExW, LoadResource, LockResource, SizeofResource,
+};
+use windows::Win32::System::Memory::{
+    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR};
 
@@ -51,10 +54,10 @@ impl DataModule {
             LoadLibraryExW(
                 &path,
                 None,
-                (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE) as u32,
+                LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE,
             )
         };
-        (!module.is_null()).then_some(Self(module))
+        module.ok().map(Self)
     }
 
     /// A resource's bytes. They stay mapped while the module is loaded, which the borrow of
@@ -62,16 +65,18 @@ impl DataModule {
     pub fn resource(&self, name: PCWSTR, kind: PCWSTR) -> Option<&[u8]> {
         // SAFETY: the module is loaded while `self` lives; `name` and `kind` are resource names.
         let resource = unsafe { FindResourceW(Some(self.0), name, kind) };
-        if resource.is_null() {
+        if resource.is_invalid() {
             return None;
         }
         // SAFETY: `resource` was just found in this module.
         let size = unsafe { SizeofResource(Some(self.0), resource) } as usize;
-        // SAFETY: as above.
-        let loaded = unsafe { LoadResource(Some(self.0), resource) };
-        if loaded.is_null() || size == 0 {
+        if size == 0 {
             return None;
         }
+        // SAFETY: as above.
+        let Ok(loaded) = (unsafe { LoadResource(Some(self.0), resource) }) else {
+            return None;
+        };
         // SAFETY: `loaded` is the resource just loaded from this module.
         let data = unsafe { LockResource(loaded) };
         if data.is_null() {
@@ -94,11 +99,11 @@ impl DataModule {
         // SAFETY: the module is loaded; the callback only runs during the call, and `lparam`
         // points to `names`, alive and not otherwise used meanwhile.
         let _ = unsafe {
-            windows::Win32::EnumResourceNamesW(
+            EnumResourceNamesW(
                 Some(self.0),
                 kind,
                 Some(collect_name),
-                std::ptr::from_mut(&mut names) as LONG_PTR,
+                std::ptr::from_mut(&mut names) as isize,
             )
         };
         names
@@ -126,8 +131,8 @@ fn readable(data: *const std::ffi::c_void, size: usize) -> bool {
         };
         let protect = region.Protect;
         let ok = written != 0
-            && region.State == MEM_COMMIT as u32
-            && protect & (PAGE_NOACCESS | PAGE_GUARD) as u32 == 0
+            && region.State == MEM_COMMIT
+            && (protect & (PAGE_NOACCESS | PAGE_GUARD)).0 == 0
             && *mapping.get_or_insert(region.AllocationBase) == region.AllocationBase;
         if !ok || region.RegionSize == 0 {
             return false;
@@ -142,7 +147,7 @@ unsafe extern "system" fn collect_name(
     _module: HMODULE,
     _kind: PCWSTR,
     name: PCWSTR,
-    lparam: LONG_PTR,
+    lparam: isize,
 ) -> BOOL {
     // SAFETY: `lparam` is the `Vec` `names` passed, alive and borrowed by no one else during the
     // enumeration.

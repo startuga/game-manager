@@ -18,11 +18,15 @@
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use windows::Win32::{
-    COPYDATASTRUCT, CloseHandle, CreateMutexW, FindWindowExW, GetWindowThreadProcessId, HANDLE,
-    HWND, IsIconic, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-    SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
-    WM_COPYDATA,
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, GetWindowThreadProcessId, IsIconic, SMTO_ABORTIFHUNG, SW_RESTORE,
+    SendMessageTimeoutW, SetForegroundWindow, ShowWindow, WM_COPYDATA,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
@@ -46,7 +50,7 @@ struct Handle(HANDLE);
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        if !self.0.is_null() {
+        if !self.0.is_invalid() {
             // SAFETY: a handle from CreateMutexW or OpenProcess, owned here and closed once.
             let _ = unsafe { CloseHandle(self.0) };
         }
@@ -59,17 +63,21 @@ impl Drop for Handle {
 pub fn first(title: &str, request: Option<&str>) -> Option<Instance> {
     let Ok(program) = std::env::current_exe() else {
         return Some(Instance {
-            _mutex: Handle(std::ptr::null_mut()),
+            _mutex: Handle(HANDLE::default()),
         });
     };
     let name = HSTRING::from(mutex_name(&program));
     // SAFETY: a null-terminated name; default security, and not taken: it only marks the start.
-    let handle = unsafe { CreateMutexW(None, false, &name) };
+    let Ok(handle) = (unsafe { CreateMutexW(None, false, &name) }) else {
+        return Some(Instance {
+            _mutex: Handle(HANDLE::default()),
+        });
+    };
     let existed = std::io::Error::last_os_error().raw_os_error() == Some(ALREADY_EXISTS);
     let instance = Instance {
         _mutex: Handle(handle),
     };
-    if handle.is_null() || !existed {
+    if !existed {
         return Some(instance);
     }
     if let Some(window) = find_window(title, &program) {
@@ -96,10 +104,9 @@ fn find_window(title: &str, program: &Path) -> Option<HWND> {
     let mut after: Option<HWND> = None;
     loop {
         // SAFETY: a null-terminated title; top-level windows of any class, after the last one.
-        let window = unsafe { FindWindowExW(None, after, PCWSTR::null(), &title) };
-        if window.is_null() {
+        let Ok(window) = (unsafe { FindWindowExW(None, after, PCWSTR::null(), &title) }) else {
             return None;
-        }
+        };
         if program_of(window).is_some_and(|other| same_program(&other, program)) {
             return Some(window);
         }
@@ -132,10 +139,10 @@ fn hand_over(window: HWND, text: &str) {
     let _ = unsafe {
         SendMessageTimeoutW(
             window,
-            WM_COPYDATA as u32,
-            0,
-            std::ptr::from_ref(&data) as isize,
-            SMTO_ABORTIFHUNG as u32,
+            WM_COPYDATA,
+            WPARAM(0),
+            LPARAM(std::ptr::from_ref(&data) as isize),
+            SMTO_ABORTIFHUNG,
             HAND_OVER_WAIT,
             None,
         )
@@ -180,19 +187,22 @@ fn program_of(window: HWND) -> Option<PathBuf> {
     unsafe { GetWindowThreadProcessId(window, Some(&raw mut process_id)) };
     // SAFETY: asks only to query the process's name, closed by `process` below.
     let handle =
-        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION as u32, false, process_id) };
-    if handle.is_null() {
-        return None;
-    }
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) }.ok()?;
     let process = Handle(handle);
     let mut buffer = vec![0u16; 32_768];
     let mut size = buffer.len() as u32;
     // SAFETY: `buffer` holds `size` units; Windows writes the path and its length.
-    let named =
-        unsafe { QueryFullProcessImageNameW(process.0, 0, PWSTR(buffer.as_mut_ptr()), &mut size) };
+    let named = unsafe {
+        QueryFullProcessImageNameW(
+            process.0,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut size,
+        )
+    };
     let path = buffer.get(..size as usize)?;
     named
-        .as_bool()
+        .is_ok()
         .then(|| PathBuf::from(OsString::from_wide(path)))
 }
 
@@ -223,7 +233,7 @@ mod tests {
     fn a_second_start_finds_the_first() {
         // This test's own program: the first claim makes the mutex, a second sees it.
         let first_claim = first("Game Manager test window that does not exist", None).unwrap();
-        assert!(!first_claim._mutex.0.is_null());
+        assert!(!first_claim._mutex.0.is_invalid());
         assert!(first("Game Manager test window that does not exist", None).is_none());
         assert!(
             first(

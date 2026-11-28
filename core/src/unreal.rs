@@ -60,18 +60,19 @@ fn relative_program(bytes: &[u8]) -> Option<PathBuf> {
 /// `resource` written into it as `RCDATA 201`.
 #[cfg(test)]
 pub(crate) fn make_launcher(launcher: &Path, resource: &[u8]) {
-    use windows::Win32::{BeginUpdateResourceW, EndUpdateResourceW, UpdateResourceW};
+    use windows::Win32::System::LibraryLoader::{
+        BeginUpdateResourceW, EndUpdateResourceW, UpdateResourceW,
+    };
     use windows::core::HSTRING;
     let system =
         PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\hostname.exe");
     std::fs::copy(system, launcher).unwrap();
     let path = HSTRING::from(launcher.as_os_str());
     // SAFETY: `path` is a valid wide string; the existing resources are kept.
-    let update = unsafe { BeginUpdateResourceW(&path, false) };
-    assert!(!update.is_null(), "BeginUpdateResourceW");
+    let update = unsafe { BeginUpdateResourceW(&path, false) }.expect("BeginUpdateResourceW");
     // SAFETY: `update` came from BeginUpdateResourceW; `resource` lives for the call, which copies
     // its `len` bytes.
-    let added = unsafe {
+    unsafe {
         UpdateResourceW(
             update,
             int_resource(RT_RCDATA),
@@ -80,11 +81,10 @@ pub(crate) fn make_launcher(launcher: &Path, resource: &[u8]) {
             Some(resource.as_ptr().cast_mut().cast()),
             resource.len() as u32,
         )
-    };
-    assert!(added.as_bool(), "UpdateResourceW");
+    }
+    .expect("UpdateResourceW");
     // SAFETY: ends the update begun above, writing it to the file.
-    let written = unsafe { EndUpdateResourceW(update, false) };
-    assert!(written.as_bool(), "EndUpdateResourceW");
+    unsafe { EndUpdateResourceW(update, false) }.expect("EndUpdateResourceW");
 }
 
 /// `text` as the launcher stores it: UTF-16 LE with its terminating NUL.

@@ -23,13 +23,15 @@
 
 use crate::{Error, Result};
 use std::path::Path;
-use windows::Win32::{
-    CERT_NAME_SIMPLE_DISPLAY_TYPE, CertGetNameStringW, HANDLE, WINTRUST_DATA, WINTRUST_DATA_0,
-    WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_NONE,
-    WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
-    WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrustEx,
+use windows::Win32::Foundation::{HANDLE, HWND};
+use windows::Win32::Security::Cryptography::{CERT_NAME_SIMPLE_DISPLAY_TYPE, CertGetNameStringW};
+use windows::Win32::Security::WinTrust::{
+    WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL,
+    WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
+    WTD_STATEACTION_VERIFY, WTD_UI_NONE, WTHelperGetProvSignerFromChain,
+    WTHelperProvDataFromStateData, WinVerifyTrustEx,
 };
-use windows::core::{GUID, HSTRING, PCWSTR, PWSTR};
+use windows::core::{GUID, HSTRING, PCWSTR};
 
 /// `WINTRUST_ACTION_GENERIC_VERIFY_V2` (softpub.h): Authenticode's own policy.
 const GENERIC_VERIFY_V2: GUID = GUID::from_u128(0x00aac56b_cd44_11d0_8cc2_00c04fc295ee);
@@ -71,27 +73,27 @@ pub(crate) fn verify(file: &Path) -> Verification {
     };
     let mut data = WINTRUST_DATA {
         cbStruct: size_of::<WINTRUST_DATA>() as u32,
-        dwUIChoice: WTD_UI_NONE as u32,
-        fdwRevocationChecks: WTD_REVOKE_NONE as u32,
-        dwUnionChoice: WTD_CHOICE_FILE as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_FILE,
         Anonymous: WINTRUST_DATA_0 { pFile: &mut info },
-        dwStateAction: WTD_STATEACTION_VERIFY as u32,
-        dwProvFlags: (WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE) as u32,
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE,
         ..Default::default()
     };
     let mut action = GENERIC_VERIFY_V2;
     // SAFETY: `data` and the `info` it points to are valid for the call, and `path` (which `info`
     // points to) outlives both calls; no window is passed, as no UI is asked for.
-    let status = unsafe { WinVerifyTrustEx(std::ptr::null_mut(), &mut action, &mut data) };
+    let status = unsafe { WinVerifyTrustEx(HWND::default(), &mut action, &mut data) };
     // Read while the verification's state is kept, before it is closed.
     let outcome = match status {
         0 => Verification::Trusted(signer_name(data.hWVTStateData)),
         status if is_broken(status) => Verification::Broken(status),
         _ => Verification::Untrusted,
     };
-    data.dwStateAction = WTD_STATEACTION_CLOSE as u32;
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
     // SAFETY: the same data, now asking to free the state the first call left in it.
-    let _ = unsafe { WinVerifyTrustEx(std::ptr::null_mut(), &mut action, &mut data) };
+    let _ = unsafe { WinVerifyTrustEx(HWND::default(), &mut action, &mut data) };
     outcome
 }
 
@@ -146,11 +148,10 @@ fn signer_name(state: HANDLE) -> Option<String> {
     let written = unsafe {
         CertGetNameStringW(
             certificate,
-            CERT_NAME_SIMPLE_DISPLAY_TYPE as u32,
+            CERT_NAME_SIMPLE_DISPLAY_TYPE,
             0,
             None,
-            Some(PWSTR(buffer.as_mut_ptr())),
-            buffer.len() as u32,
+            Some(&mut buffer),
         )
     } as usize;
     // The count includes the terminating null.

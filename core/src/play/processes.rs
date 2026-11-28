@@ -17,10 +17,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use windows::Win32::{
-    CreateToolhelp32Snapshot, ERROR_NO_MORE_FILES, FILETIME, GetProcessTimes, INVALID_HANDLE_VALUE,
-    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESSENTRY32W, Process32FirstW,
-    Process32NextW, QueryFullProcessImageNameW, TH32CS_SNAPPROCESS,
+use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, FILETIME};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Threading::{
+    GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows::core::{PWSTR, WIN32_ERROR};
 
@@ -119,12 +122,8 @@ impl Watchlist {
 /// The watched games' processes running now. Blocking (a few milliseconds).
 pub fn running(watch: &Watchlist) -> Result<Vec<Seen>> {
     // SAFETY: a snapshot of every process; `snapshot` below closes it.
-    let handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS as u32, 0) };
-    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-        return Err(Error::windows("The running programs")(
-            windows::core::Error::from_thread(),
-        ));
-    }
+    let handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
+        .map_err(Error::windows("The running programs"))?;
     let snapshot = OwnedHandle(handle);
     let own = std::process::id();
     let mut entry = PROCESSENTRY32W {
@@ -133,13 +132,11 @@ pub fn running(watch: &Watchlist) -> Result<Vec<Seen>> {
     };
     let mut seen = Vec::new();
     // SAFETY: the snapshot's handle and an entry whose size is set.
-    let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) }.as_bool();
-    if !more {
-        let error = windows::core::Error::from_thread();
-        if WIN32_ERROR::from_error(&error) != Some(WIN32_ERROR(ERROR_NO_MORE_FILES as u32)) {
-            return Err(Error::windows("The running programs")(error));
-        }
-    }
+    let mut more = match unsafe { Process32FirstW(snapshot.0, &mut entry) } {
+        Ok(()) => true,
+        Err(error) if WIN32_ERROR::from_error(&error) == Some(ERROR_NO_MORE_FILES) => false,
+        Err(error) => return Err(Error::windows("The running programs")(error)),
+    };
     while more {
         let pid = entry.th32ProcessID;
         // 0 and 4 are the idle process and the system.
@@ -158,7 +155,7 @@ pub fn running(watch: &Watchlist) -> Result<Vec<Seen>> {
             }
         }
         // SAFETY: as for the first entry.
-        more = unsafe { Process32NextW(snapshot.0, &mut entry) }.as_bool();
+        more = unsafe { Process32NextW(snapshot.0, &mut entry) }.is_ok();
     }
     Ok(seen)
 }
@@ -212,18 +209,23 @@ struct Process {
 /// Opens a process to read its program and start time, and closes it; empty when Windows won't.
 fn query(pid: u32) -> Process {
     // SAFETY: asks only to read the process's name and times; `process` below closes it.
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION as u32, false, pid) };
-    if handle.is_null() {
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
         return Process::default();
-    }
+    };
     let process = OwnedHandle(handle);
     let mut buffer = vec![0u16; 32_768];
     let mut size = buffer.len() as u32;
     // SAFETY: `buffer` holds `size` units; Windows writes the path and its length.
-    let named =
-        unsafe { QueryFullProcessImageNameW(process.0, 0, PWSTR(buffer.as_mut_ptr()), &mut size) };
+    let named = unsafe {
+        QueryFullProcessImageNameW(
+            process.0,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut size,
+        )
+    };
     let path = named
-        .as_bool()
+        .is_ok()
         .then(|| buffer.get(..size as usize))
         .flatten()
         .map(|wide| PathBuf::from(OsString::from_wide(wide)));
@@ -233,7 +235,7 @@ fn query(pid: u32) -> Process {
     let timed = unsafe { GetProcessTimes(process.0, created, exited, kernel, user) };
     Process {
         path,
-        created: if timed.as_bool() {
+        created: if timed.is_ok() {
             unix_seconds(times[0])
         } else {
             0

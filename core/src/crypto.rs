@@ -11,28 +11,20 @@
 use crate::{Error, Result};
 use std::fs;
 use std::path::Path;
-use windows::Win32::{
+use windows::Win32::Security::Cryptography::{
     BCRYPT_SHA256_ALG_HANDLE, BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom, BCryptHash,
 };
 use windows::core::NTSTATUS;
 
 /// SHA-256 of `bytes`.
 pub(crate) fn sha256(bytes: &[u8]) -> Result<[u8; 32]> {
-    let length = u32::try_from(bytes.len()).map_err(|_| cng_error("SHA-256", NTSTATUS(-1)))?;
+    // `windows`'s `BCryptHash` wrapper converts the slice length with `try_into().unwrap()`, so
+    // check the 4 GB limit here instead of panicking inside the binding.
+    let _ = u32::try_from(bytes.len()).map_err(|_| cng_error("SHA-256", NTSTATUS(-1)))?;
     let mut digest = [0u8; 32];
-    // SAFETY: the SHA-256 pseudo-handle needs no opening; `bytes` and `digest` live for the call
-    // with the lengths given, and the input is only read.
-    let status = unsafe {
-        BCryptHash(
-            BCRYPT_SHA256_ALG_HANDLE,
-            None,
-            0,
-            bytes.as_ptr().cast_mut(),
-            length,
-            digest.as_mut_ptr(),
-            digest.len() as u32,
-        )
-    };
+    // SAFETY: the SHA-256 pseudo-handle needs no opening; `bytes` and `digest` live for the call,
+    // and the input is only read.
+    let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, bytes, &mut digest) };
     if status.is_ok() {
         Ok(digest)
     } else {
@@ -49,15 +41,8 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String> {
 /// Sixteen random bytes from the system's generator.
 pub(crate) fn random() -> Result<[u8; 16]> {
     let mut bytes = [0u8; 16];
-    // SAFETY: `bytes` is writable for the length given; the system's generator needs no handle.
-    let status = unsafe {
-        BCryptGenRandom(
-            None,
-            bytes.as_mut_ptr(),
-            bytes.len() as u32,
-            BCRYPT_USE_SYSTEM_PREFERRED_RNG as u32,
-        )
-    };
+    // SAFETY: `bytes` is writable for its length; the system's generator needs no handle.
+    let status = unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
     if status.is_ok() {
         Ok(bytes)
     } else {

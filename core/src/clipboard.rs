@@ -10,11 +10,18 @@
 use crate::{Error, Result};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use windows::Win32::{
-    CF_HDROP, CF_UNICODETEXT, CloseClipboard, CreateWindowExW, DROPFILES, DestroyWindow,
-    EmptyClipboard, GMEM_MOVEABLE, GetClipboardData, GlobalAlloc, GlobalFree, GlobalLock,
-    GlobalSize, GlobalUnlock, HGLOBAL, HWND, HWND_MESSAGE, IsClipboardFormatAvailable,
-    OpenClipboard, SetClipboardData,
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    SetClipboardData,
+};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
+use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::UI::Shell::DROPFILES;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -39,7 +46,7 @@ pub fn put_file(file: &Path) -> Result<()> {
     };
     let mut bytes = header.to_vec();
     bytes.extend(wide.iter().flat_map(|unit| unit.to_le_bytes()));
-    put(CF_HDROP as u32, &bytes)
+    put(u32::from(CF_HDROP.0), &bytes)
 }
 
 /// Puts `text` on the clipboard, replacing what was there. Blocking, briefly.
@@ -49,13 +56,13 @@ pub fn put_text(text: &str) -> Result<()> {
         .chain([0])
         .flat_map(u16::to_le_bytes)
         .collect();
-    put(CF_UNICODETEXT as u32, &bytes)
+    put(u32::from(CF_UNICODETEXT.0), &bytes)
 }
 
 /// Whether the clipboard holds text to paste.
 pub fn has_text() -> bool {
     // SAFETY: a plain query.
-    unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT as u32) }.as_bool()
+    unsafe { IsClipboardFormatAvailable(u32::from(CF_UNICODETEXT.0)) }.is_ok()
 }
 
 /// The clipboard's text; `None` when it holds none. Blocking, briefly.
@@ -63,11 +70,10 @@ pub fn text() -> Result<Option<String>> {
     let window = MessageWindow::new()?;
     let _open = OpenClipboardGuard::open(&window)?;
     // SAFETY: the clipboard is open on this thread; the handle stays the clipboard's.
-    let data = unsafe { GetClipboardData(CF_UNICODETEXT as u32) };
-    if data.is_null() {
+    let Ok(data) = (unsafe { GetClipboardData(u32::from(CF_UNICODETEXT.0)) }) else {
         return Ok(None);
-    }
-    let memory: HGLOBAL = data.cast();
+    };
+    let memory = HGLOBAL(data.0);
     // SAFETY: a plain query of the clipboard's block.
     let size = unsafe { GlobalSize(memory) };
     let Some(lock) = GlobalLockGuard::lock(memory) else {
@@ -89,14 +95,11 @@ fn put(format: u32, bytes: &[u8]) -> Result<()> {
     let window = MessageWindow::new()?;
     let _open = OpenClipboardGuard::open(&window)?;
     // SAFETY: the clipboard is open on this thread.
-    let emptied = unsafe { EmptyClipboard() };
-    emptied.ok().map_err(Error::windows(WHAT))?;
+    unsafe { EmptyClipboard() }.map_err(Error::windows(WHAT))?;
 
     // SAFETY: a plain allocation, owned by `block` until the clipboard takes it.
-    let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE as u32, bytes.len().max(1)) };
-    if memory.is_null() {
-        return Err(Error::windows(WHAT)(windows::core::Error::from_thread()));
-    }
+    let memory =
+        unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)) }.map_err(Error::windows(WHAT))?;
     let mut block = Global(memory);
     {
         let lock = GlobalLockGuard::lock(memory)
@@ -107,11 +110,8 @@ fn put(format: u32, bytes: &[u8]) -> Result<()> {
     }
     // SAFETY: the clipboard is open and emptied by this thread; it owns the block once this
     // succeeds.
-    let set = unsafe { SetClipboardData(format, Some(memory)) };
-    if set.is_null() {
-        return Err(Error::windows(WHAT)(windows::core::Error::from_thread()));
-    }
-    block.0 = std::ptr::null_mut();
+    unsafe { SetClipboardData(format, Some(HANDLE(memory.0))) }.map_err(Error::windows(WHAT))?;
+    block.0 = HGLOBAL(std::ptr::null_mut());
     Ok(())
 }
 
@@ -124,10 +124,10 @@ impl MessageWindow {
         // shown. The window is destroyed by `Drop`.
         let window = unsafe {
             CreateWindowExW(
-                0,
+                WINDOW_EX_STYLE(0),
                 w!("STATIC"),
                 PCWSTR::null(),
-                0,
+                WINDOW_STYLE(0),
                 0,
                 0,
                 0,
@@ -137,10 +137,8 @@ impl MessageWindow {
                 None,
                 None,
             )
-        };
-        if window.is_null() {
-            return Err(Error::windows(WHAT)(windows::core::Error::from_thread()));
         }
+        .map_err(Error::windows(WHAT))?;
         Ok(Self(window))
     }
 }
@@ -162,8 +160,7 @@ impl OpenClipboardGuard {
         let mut last = None;
         for attempt in 0..5 {
             // SAFETY: a window this thread made, alive for the call.
-            let opened = unsafe { OpenClipboard(Some(window.0)) };
-            match opened.ok() {
+            match unsafe { OpenClipboard(Some(window.0)) } {
                 Ok(()) => return Ok(Self),
                 Err(error) => {
                     last = Some(error);
@@ -216,9 +213,9 @@ struct Global(HGLOBAL);
 
 impl Drop for Global {
     fn drop(&mut self) {
-        if !self.0.is_null() {
+        if !self.0.is_invalid() {
             // SAFETY: the block came from GlobalAlloc and only this value owns it.
-            let _ = unsafe { GlobalFree(self.0) };
+            let _ = unsafe { GlobalFree(Some(self.0)) };
         }
     }
 }

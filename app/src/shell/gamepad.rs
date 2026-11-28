@@ -14,11 +14,11 @@
 
 use crate::ui::input::Key;
 use std::time::{Duration, Instant};
-use windows::Win32::{
-    XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK, XINPUT_GAMEPAD_DPAD_DOWN,
-    XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT, XINPUT_GAMEPAD_DPAD_UP,
-    XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_RIGHT_SHOULDER, XINPUT_GAMEPAD_START,
-    XINPUT_GAMEPAD_Y, XINPUT_STATE, XInputGetState,
+use windows::Win32::UI::Input::XboxController::{
+    XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK, XINPUT_GAMEPAD_BUTTON_FLAGS,
+    XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT,
+    XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_RIGHT_SHOULDER,
+    XINPUT_GAMEPAD_START, XINPUT_GAMEPAD_Y, XINPUT_STATE, XInputGetState,
 };
 
 /// How often a found pad is read, and how often an empty slot is asked whether one is there.
@@ -57,7 +57,7 @@ pub struct Reading {
 }
 
 /// The buttons, by what they do (directions apart).
-const BUTTONS: [(i32, Press); 7] = [
+const BUTTONS: [(XINPUT_GAMEPAD_BUTTON_FLAGS, Press); 7] = [
     (XINPUT_GAMEPAD_A, Press::Key(Key::Enter)),
     (XINPUT_GAMEPAD_B, Press::Key(Key::Escape)),
     (XINPUT_GAMEPAD_Y, Press::Key(Key::Menu)),
@@ -88,7 +88,7 @@ impl Pad {
         let mut presses: Vec<Press> = BUTTONS
             .iter()
             .filter(|(bit, _)| {
-                let bit = *bit as u16;
+                let bit = bit.0;
                 reading.buttons & bit != 0 && self.buttons & bit == 0
             })
             .map(|(_, press)| *press)
@@ -115,7 +115,7 @@ impl Pad {
 
 /// The direction a reading points: the d-pad's, else the left stick's when pushed far enough.
 fn direction(reading: Reading) -> Option<Key> {
-    let pad = |bit: i32| reading.buttons & bit as u16 != 0;
+    let pad = |bit: XINPUT_GAMEPAD_BUTTON_FLAGS| reading.buttons & bit.0 != 0;
     if pad(XINPUT_GAMEPAD_DPAD_UP) {
         return Some(Key::Up);
     }
@@ -185,7 +185,7 @@ fn read(slot: u32) -> Option<Reading> {
     // SAFETY: a valid out-pointer to a state XInput fills.
     let result = unsafe { XInputGetState(slot, &mut state) };
     (result == 0).then_some(Reading {
-        buttons: state.Gamepad.wButtons,
+        buttons: state.Gamepad.wButtons.0,
         stick_x: state.Gamepad.sThumbLX,
         stick_y: state.Gamepad.sThumbLY,
     })
@@ -195,9 +195,9 @@ fn read(slot: u32) -> Option<Reading> {
 mod tests {
     use super::*;
 
-    fn held(buttons: i32) -> Reading {
+    fn held(buttons: XINPUT_GAMEPAD_BUTTON_FLAGS) -> Reading {
         Reading {
-            buttons: buttons as u16,
+            buttons: buttons.0,
             ..Reading::default()
         }
     }
@@ -213,7 +213,10 @@ mod tests {
             [Press::Key(Key::Enter)]
         );
         assert!(pad.step(held(XINPUT_GAMEPAD_A), at(16)).is_empty());
-        assert!(pad.step(held(0), at(32)).is_empty());
+        assert!(
+            pad.step(held(XINPUT_GAMEPAD_BUTTON_FLAGS(0)), at(32))
+                .is_empty()
+        );
         // Down: at once, then after 400 ms every 100 ms.
         let down = held(XINPUT_GAMEPAD_DPAD_DOWN);
         assert_eq!(pad.step(down, at(100)), [Press::Key(Key::Down)]);
@@ -222,7 +225,10 @@ mod tests {
         assert!(pad.step(down, at(550)).is_empty());
         assert_eq!(pad.step(down, at(600)), [Press::Key(Key::Down)]);
         // Let go, then press again: at once.
-        assert!(pad.step(held(0), at(616)).is_empty());
+        assert!(
+            pad.step(held(XINPUT_GAMEPAD_BUTTON_FLAGS(0)), at(616))
+                .is_empty()
+        );
         assert_eq!(pad.step(down, at(632)), [Press::Key(Key::Down)]);
         // The app's buttons, two at once.
         assert_eq!(
@@ -252,7 +258,7 @@ mod tests {
         assert_eq!(direction(stick(0, -32_768)), Some(Key::Down));
         // The d-pad wins over the stick.
         let both = Reading {
-            buttons: XINPUT_GAMEPAD_DPAD_LEFT as u16,
+            buttons: XINPUT_GAMEPAD_DPAD_LEFT.0,
             stick_x: 30_000,
             stick_y: 0,
         };

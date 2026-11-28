@@ -4,10 +4,11 @@
 
 use crate::{Error, Launch, Result, folder_key, on_disk_case};
 use std::path::Path;
-use windows::Win32::{
-    ILCreateFromPathW, ILFree, LPITEMIDLIST, SHOpenFolderAndSelectItems, SW_SHOWNORMAL,
-    ShellExecuteW,
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::{
+    ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems, ShellExecuteW,
 };
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, w};
 
 /// URI schemes `launch` allows passing to `ShellExecuteW`: store launchers, Windows shell and
@@ -99,7 +100,7 @@ pub fn launch(launch: &Launch) -> Result<()> {
     };
 
     // ShellExecuteW reports success with a value greater than 32.
-    let code = result as usize;
+    let code = result.0 as usize;
     if code > 32 {
         Ok(())
     } else {
@@ -138,7 +139,7 @@ pub fn open_folder(dir: &Path, program: Option<&Path>) -> Result<()> {
             SW_SHOWNORMAL,
         )
     };
-    let code = result as usize;
+    let code = result.0 as usize;
     if code > 32 {
         Ok(())
     } else {
@@ -161,18 +162,18 @@ fn select_in_folder(file: &Path) -> bool {
     let item = ItemIdList(pidl);
     // SAFETY: `item` holds a valid absolute item ID list from ILCreateFromPathW. Without child
     // items, the Shell opens the item's parent folder and selects the item.
-    let result = unsafe { SHOpenFolderAndSelectItems(item.0.cast_const(), 0, None, 0) };
+    let result = unsafe { SHOpenFolderAndSelectItems(item.0.cast_const(), None, 0) };
     result.is_ok()
 }
 
 /// An item ID list from `ILCreateFromPathW`, freed when dropped.
-struct ItemIdList(LPITEMIDLIST);
+struct ItemIdList(*mut ITEMIDLIST);
 
 impl Drop for ItemIdList {
     fn drop(&mut self) {
         // SAFETY: allocated by ILCreateFromPathW, only this value owns it, and it is freed once,
         // here.
-        unsafe { ILFree(Some(self.0)) };
+        unsafe { ILFree(Some(self.0.cast_const())) };
     }
 }
 

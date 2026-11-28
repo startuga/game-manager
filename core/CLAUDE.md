@@ -212,9 +212,10 @@ holds the rules and facts that span them.
     week. Its v1 API needs a personal key, and its API policy forbids one in an app for others.
   - SteamGridDB: only with the user's own key (Settings), only while the Artwork dialog is open,
     one game at a time. It publishes no terms for sharing a key, so none ships with the app.
-- **windows-rs bindings**: Win32 features are named after C headers (`core/Cargo.toml`). The
-  bindings come from windows-rs master and change shape between commits (constants' integer
-  types, `Option` vs raw pointers): fix call sites to the new signatures.
+- **windows-rs bindings**: Win32 features follow namespace paths (`core/Cargo.toml`, e.g.
+  `Win32_UI_Shell`). The bindings come from windows-rs master and change shape between commits
+  (typed handles/flags, `Option` vs raw pointers, `Result` returns): fix call sites to the new
+  signatures.
   - A function the crate has no binding for (dxva2's monitor API) is declared in its module with
     `#[link(name = "…")] unsafe extern "system"`, not through another windows-rs crate.
   - A function newer than Windows 10 1703 (mscms's per-display colour profiles) is loaded with

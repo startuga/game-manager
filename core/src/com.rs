@@ -1,7 +1,7 @@
 //! COM setup for the threads that use the Shell's COM objects (shortcuts).
 
 use std::marker::PhantomData;
-use windows::Win32::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
 /// Initializes COM for the current thread and balances it on drop. Not `Send`, so it is always
 /// dropped on the thread that created it.
@@ -14,7 +14,7 @@ impl ComGuard {
     pub(crate) fn new() -> Self {
         // SAFETY: plain COM initialization. If the thread already uses another apartment model
         // (RPC_E_CHANGED_MODE) COM is still usable, but must not be uninitialized by us.
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED as u32) };
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         Self {
             initialized: hr.is_ok(),
             _not_send: PhantomData,

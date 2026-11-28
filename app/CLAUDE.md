@@ -2,9 +2,11 @@
 
 A native Win32 window drawn with Direct2D and DirectWrite: windows-rs's `windows-window` (the HWND
 and message loop), `windows-canvas` (Direct2D, `system` host) and `windows-text` (DirectWrite). No
-WinUI, no XAML, no Windows App Runtime, and no GDI: the window has no child windows, and nothing
-but Direct2D draws it (the app's `Cargo.toml` leaves out `wingdi`, so a GDI call doesn't
-build). These crates are 0.101 previews that change often: when unsure of an API, hover it or go
+WinUI, no XAML, no Windows App Runtime, and no GDI: the window has no child windows, and
+nothing but Direct2D draws it (`app/tests/no_gdi.rs`'s `the_window_calls_no_gdi` fails on any
+file in `app/src` referencing `Gdi` or `gdi32`, and on `Win32_Graphics_Gdi` in `app/Cargo.toml`;
+leaving the feature out alone doesn't stop a GDI call from building, as the core turns it on in
+the same `windows` crate). These crates are 0.101 previews that change often: when unsure of an API, hover it or go
 to its definition with the LSP tool, or read the source of the commit in `Cargo.lock`
 (`~/.cargo/git/checkouts/windows-rs-*/<short rev>/crates/libs/{window,canvas,text,threading}`,
 samples in `crates/samples/`) instead of guessing.
@@ -261,10 +263,10 @@ samples in `crates/samples/`) instead of guessing.
 - **Re-entrancy**: the shell's state is borrowed with `try_borrow_mut`; a message sent while it
   is busy gets default handling. Never send our own window a message from inside `update` and
   expect it handled; `WM_NCCALCSIZE` and `WM_GETMINMAXINFO` need no state.
-- **Bindings**: the `windows` crate at this commit uses C types: `HWND` and other handles are raw
-  pointers (`is_null`), `WPARAM`/`LPARAM` are `usize`/`isize`, `WM_*`/`WS_*` constants are `i32`
-  (the shell matches messages as `i32`), many methods return `HRESULT` (`.ok()?`), and `VARIANT` is
-  the raw union (`uia.rs` builds them).
+- **Bindings**: the `windows` crate at this commit uses namespace features (`Win32_*`) and strongly
+  typed Win32 wrappers: `HWND` and other handles are typed wrappers (`is_invalid`),
+  `WPARAM`/`LPARAM` are newtypes, `WM_*` constants are `u32` (the shell matches messages as `u32`),
+  fallible methods return `Result<T>`, and `VARIANT` implements `From<...>` and `Drop`.
 - **Title bar**: drawn by the view; elements keyed `shell::CAPTION_*` tell `WM_NCHITTEST` where to
   drag and where minimize, maximize (Snap Layouts) and close are.
 

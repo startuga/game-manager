@@ -5,12 +5,15 @@
 //! the message loop with no state borrowed (`ctx::Effect`), so the window keeps drawing under it.
 
 use std::path::PathBuf;
-use windows::Win32::{
-    CLSCTX_INPROC_SERVER, COMDLG_FILTERSPEC, CoCreateInstance, CoTaskMemFree, FOS_FILEMUSTEXIST,
-    FOS_FORCEFILESYSTEM, FileOpenDialog, HWND, IBindCtx, IFileOpenDialog, IShellItem, MB_ICONERROR,
-    MB_OK, MessageBoxW, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::{
+    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FileOpenDialog, IFileOpenDialog, IShellItem,
+    SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
 };
-use windows::core::{HRESULT, HSTRING, Interface, PCWSTR, PWSTR, w};
+use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+use windows::core::{HRESULT, HSTRING, PCWSTR, w};
 
 use super::ctx::FilePicker;
 
@@ -25,10 +28,10 @@ pub fn pick_file(owner: isize, picker: &FilePicker) -> Result<Option<PathBuf>, S
 fn pick(owner: isize, picker: &FilePicker) -> windows::core::Result<Option<PathBuf>> {
     // SAFETY: the UI thread initialized COM (single-threaded) before the window was created.
     let dialog: IFileOpenDialog =
-        unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER as u32) }?;
+        unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }?;
     if !picker.title.is_empty() {
         // SAFETY: the title is a valid wide string for the call.
-        unsafe { dialog.SetTitle(&HSTRING::from(picker.title.as_str())) }.ok()?;
+        unsafe { dialog.SetTitle(&HSTRING::from(picker.title.as_str())) }?;
     }
     // The strings must outlive SetFileTypes, which copies them.
     let strings: Vec<(HSTRING, HSTRING)> = picker
@@ -44,49 +47,39 @@ fn pick(owner: isize, picker: &FilePicker) -> windows::core::Result<Option<PathB
         })
         .collect();
     if !specs.is_empty() {
-        // SAFETY: `specs` holds `specs.len()` entries pointing into `strings`, alive for the call.
-        unsafe { dialog.SetFileTypes(specs.len() as u32, specs.as_ptr()) }.ok()?;
+        // SAFETY: `specs` holds entries pointing into `strings`, alive for the call.
+        unsafe { dialog.SetFileTypes(&specs) }?;
     }
     if let Some(folder) = &picker.folder {
-        let mut item: Option<IShellItem> = None;
-        // SAFETY: the path is a valid wide string; no bind context; `item` receives an
-        // IShellItem, the interface asked for.
-        let made = unsafe {
-            SHCreateItemFromParsingName(
-                &HSTRING::from(folder.as_os_str()),
-                None::<&IBindCtx>,
-                &IShellItem::IID,
-                (&raw mut item).cast(),
-            )
-        };
-        if let (Ok(()), Some(item)) = (made.ok(), item) {
+        // SAFETY: the path is a valid wide string; no bind context.
+        let item: windows::core::Result<IShellItem> =
+            unsafe { SHCreateItemFromParsingName(&HSTRING::from(folder.as_os_str()), None) };
+        if let Ok(item) = item {
             // Best-effort initial folder: a non-directory path must never prevent the dialog from
             // opening.
             // SAFETY: `item` is a live shell item.
             let _ = unsafe { dialog.SetFolder(&item) };
         }
     }
-    let mut options = 0;
-    // SAFETY: `options` is a valid out-pointer.
-    unsafe { dialog.GetOptions(&mut options) }.ok()?;
-    let options = options | FOS_FILEMUSTEXIST as u32 | FOS_FORCEFILESYSTEM as u32;
+    // SAFETY: queries the dialog's current options.
+    let options = unsafe { dialog.GetOptions() }?;
+    let options = options | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM;
     // SAFETY: adding flags to the dialog's own options.
-    unsafe { dialog.SetOptions(options) }.ok()?;
+    unsafe { dialog.SetOptions(options) }?;
     // SAFETY: `owner` is the app's window, alive while the dialog is modal to it.
-    let shown = unsafe { dialog.Show(Some(owner as HWND)) };
-    if shown == CANCELLED {
-        return Ok(None);
+    match unsafe { dialog.Show(Some(HWND(owner as *mut _))) } {
+        Ok(()) => {}
+        Err(error) if error.code() == CANCELLED => return Ok(None),
+        Err(error) => return Err(error),
     }
-    shown.ok()?;
     // SAFETY: Show succeeded, so the dialog has a result.
     let item = unsafe { dialog.GetResult() }?;
-    let mut name = PWSTR::null();
-    // SAFETY: `name` is a valid out-pointer; a file-system item (FOS_FORCEFILESYSTEM) has a path.
-    unsafe { item.GetDisplayName(SIGDN_FILESYSPATH, &mut name) }.ok()?;
+    // SAFETY: a file-system item (FOS_FORCEFILESYSTEM) has a path.
+    let name = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }?;
     // SAFETY: GetDisplayName returned a valid, null-terminated string.
     let path = unsafe { name.to_string() };
     // SAFETY: the string was allocated by the Shell with CoTaskMemAlloc and is freed once.
-    unsafe { CoTaskMemFree(name.0.cast()) };
+    unsafe { CoTaskMemFree(Some(name.0.cast())) };
     let path =
         path.map_err(|_| windows::core::Error::from_hresult(HRESULT(0x8007_0057_u32 as i32)))?;
     Ok(Some(PathBuf::from(path)))
@@ -96,12 +89,5 @@ fn pick(owner: isize, picker: &FilePicker) -> windows::core::Result<Option<PathB
 pub fn show_start_error(message: &str) {
     let text = HSTRING::from(format!("Game Manager could not start.\n\n{message}"));
     // SAFETY: both strings are valid wide strings that outlive the call; no owner window.
-    unsafe {
-        MessageBoxW(
-            None,
-            &text,
-            w!("Game Manager"),
-            (MB_OK | MB_ICONERROR) as u32,
-        )
-    };
+    unsafe { MessageBoxW(None, &text, w!("Game Manager"), MB_OK | MB_ICONERROR) };
 }

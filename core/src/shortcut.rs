@@ -10,10 +10,11 @@
 use crate::com::ComGuard;
 use crate::{Error, Game, IconRef, Result, game_data, text};
 use std::path::{Path, PathBuf};
-use windows::Win32::{
-    CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, IShellLinkW, STGM_READ, ShellLink,
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
 };
-use windows::core::{HSTRING, Interface, PWSTR};
+use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+use windows::core::{HSTRING, Interface};
 
 /// Longest path or argument string read from a shortcut, in UTF-16 units.
 const TEXT_UNITS: usize = 32_768;
@@ -102,38 +103,26 @@ fn create(link: &Link) -> Result<()> {
     let _com = ComGuard::new();
     // SAFETY: COM is initialized on this thread while `_com` lives, which outlasts `shell`.
     let shell: IShellLinkW =
-        unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER as u32) }
-            .map_err(error)?;
+        unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.map_err(error)?;
     // SAFETY: a null-terminated wide string that outlives the call.
-    unsafe { shell.SetPath(&HSTRING::from(link.target.as_os_str())) }
-        .ok()
-        .map_err(error)?;
+    unsafe { shell.SetPath(&HSTRING::from(link.target.as_os_str())) }.map_err(error)?;
     // SAFETY: as above.
-    unsafe { shell.SetArguments(&HSTRING::from(link.args)) }
-        .ok()
-        .map_err(error)?;
+    unsafe { shell.SetArguments(&HSTRING::from(link.args)) }.map_err(error)?;
     // SAFETY: as above.
-    unsafe { shell.SetDescription(&HSTRING::from(link.description)) }
-        .ok()
-        .map_err(error)?;
+    unsafe { shell.SetDescription(&HSTRING::from(link.description)) }.map_err(error)?;
     if let Some(folder) = link.working_dir {
         // SAFETY: as above.
-        unsafe { shell.SetWorkingDirectory(&HSTRING::from(folder.as_os_str())) }
-            .ok()
-            .map_err(error)?;
+        unsafe { shell.SetWorkingDirectory(&HSTRING::from(folder.as_os_str())) }.map_err(error)?;
     }
     if let Some(icon) = link.icon {
         // SAFETY: as above.
         unsafe { shell.SetIconLocation(&HSTRING::from(icon.path.as_os_str()), icon.index) }
-            .ok()
             .map_err(error)?;
     }
     let file = HSTRING::from(link.file.as_os_str());
     let persist = shell.cast::<IPersistFile>().map_err(error)?;
     // SAFETY: a null-terminated wide string that outlives the call.
-    unsafe { persist.Save(Some(file.as_ptr()), true) }
-        .ok()
-        .map_err(error)
+    unsafe { persist.Save(&file, true) }.map_err(error)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,32 +143,30 @@ pub(crate) fn read(lnk: &Path) -> Result<Option<Shortcut>> {
     let _com = ComGuard::new();
     // SAFETY: COM is initialized on this thread while `_com` lives, which outlasts `link`.
     let link: IShellLinkW =
-        unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER as u32) }
-            .map_err(error)?;
+        unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.map_err(error)?;
     let file = HSTRING::from(lnk.as_os_str());
     // SAFETY: `file` is a null-terminated wide string that outlives the call.
     unsafe {
         link.cast::<IPersistFile>()
             .map_err(error)?
-            .Load(file.as_ptr(), STGM_READ as u32)
+            .Load(&file, STGM_READ)
     }
-    .ok()
     .map_err(error)?;
 
-    let target = read_text(|buffer, len| {
-        // SAFETY: `buffer` is writable for `len` units; the find data is optional (none).
-        unsafe { link.GetPath(buffer, len, None, 0) }
+    let target = read_text(|buffer| {
+        // SAFETY: `buffer` is writable for its length; the find data is optional (none).
+        unsafe { link.GetPath(buffer, std::ptr::null_mut(), 0) }
     })
     .map_err(error)?;
-    let args = read_text(|buffer, len| {
-        // SAFETY: `buffer` is writable for `len` units.
-        unsafe { link.GetArguments(buffer, len) }
+    let args = read_text(|buffer| {
+        // SAFETY: `buffer` is writable for its length.
+        unsafe { link.GetArguments(buffer) }
     })
     .map_err(error)?;
     let mut index = 0;
-    let icon_file = read_text(|buffer, len| {
-        // SAFETY: `buffer` is writable for `len` units and `index` is a live i32.
-        unsafe { link.GetIconLocation(buffer, len, &mut index) }
+    let icon_file = read_text(|buffer| {
+        // SAFETY: `buffer` is writable for its length and `index` is a live i32.
+        unsafe { link.GetIconLocation(buffer, &mut index) }
     })
     .map_err(error)?;
 
@@ -204,10 +191,10 @@ pub(crate) fn read(lnk: &Path) -> Result<Option<Shortcut>> {
 
 /// A string an `IShellLinkW` getter writes into a buffer it is given.
 fn read_text(
-    read: impl FnOnce(PWSTR, i32) -> windows::core::HRESULT,
+    read: impl FnOnce(&mut [u16]) -> windows::core::Result<()>,
 ) -> windows::core::Result<String> {
     let mut buffer = vec![0u16; TEXT_UNITS];
-    read(PWSTR(buffer.as_mut_ptr()), buffer.len() as i32).ok()?;
+    read(&mut buffer)?;
     let len = buffer
         .iter()
         .position(|&unit| unit == 0)
@@ -261,21 +248,16 @@ pub(crate) mod tests {
         // null-terminated wide string that outlives its call.
         unsafe {
             let link: IShellLinkW =
-                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER as u32).unwrap();
-            link.SetPath(&HSTRING::from(target.as_os_str()))
-                .ok()
-                .unwrap();
-            link.SetArguments(&HSTRING::from(args)).ok().unwrap();
+                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+            link.SetPath(&HSTRING::from(target.as_os_str())).unwrap();
+            link.SetArguments(&HSTRING::from(args)).unwrap();
             if let Some((file, index)) = icon {
-                link.SetIconLocation(&HSTRING::from(file), index)
-                    .ok()
-                    .unwrap();
+                link.SetIconLocation(&HSTRING::from(file), index).unwrap();
             }
             let file = HSTRING::from(lnk.as_os_str());
             link.cast::<IPersistFile>()
                 .unwrap()
-                .Save(Some(file.as_ptr()), true)
-                .ok()
+                .Save(&file, true)
                 .unwrap();
         }
     }

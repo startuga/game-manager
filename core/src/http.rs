@@ -15,17 +15,17 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::OnceLock;
-use windows::Win32::{
-    HINTERNET, INTERNET_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_ETAG,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
-    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+use windows::Win32::Networking::WinHttp::{
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_ETAG, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpSetOption, WinHttpSetTimeouts,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
-/// `INTERNET_DEFAULT_HTTPS_PORT`, which windows-rs generates only with WinINet's header.
-const HTTPS_PORT: INTERNET_PORT = 443;
+/// `INTERNET_DEFAULT_HTTPS_PORT`.
+const HTTPS_PORT: u16 = 443;
 /// Name resolution, connect, send and receive timeouts.
 const TIMEOUT_MS: i32 = 10_000;
 /// Larger answers are refused; a wiki page's text or a release's JSON is far smaller.
@@ -67,7 +67,7 @@ pub(crate) fn get_with(url: &str, headers: &[String]) -> Result<Vec<u8>> {
 /// `HEAD <url>`: the answer's `ETag`, which changes when the file does (GitHub's and GitLab's
 /// archives have one); `None` when it has none.
 pub(crate) fn etag(url: &str) -> Result<Option<String>> {
-    Ok(Response::request(url, w!("HEAD"), &[])?.header(WINHTTP_QUERY_ETAG as u32))
+    Ok(Response::request(url, w!("HEAD"), &[])?.header(WINHTTP_QUERY_ETAG))
 }
 
 /// `GET <url>` into `file`. A failed download leaves no file behind.
@@ -157,15 +157,14 @@ impl Session {
         let session = Handle::new(unsafe {
             WinHttpOpen(
                 &agent,
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY as u32,
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                 PCWSTR::null(),
                 PCWSTR::null(),
                 0,
             )
         })?;
         // SAFETY: `session` is a live session handle.
-        unsafe { WinHttpSetTimeouts(session.0, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS) }
-            .ok()?;
+        unsafe { WinHttpSetTimeouts(session.0, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS) }?;
         Ok(Self(session))
     }
 }
@@ -204,49 +203,35 @@ impl Response {
                 &object,
                 PCWSTR::null(),
                 PCWSTR::null(),
-                std::ptr::null_mut(),
-                WINHTTP_FLAG_SECURE as u32,
+                std::ptr::null(),
+                WINHTTP_FLAG_SECURE,
             )
         })
         .map_err(Error::windows(url))?;
         // Never follow redirects when custom headers (such as `Authorization: Bearer`) are set,
         // so credentials cannot leak to another origin.
         if !headers.is_empty() {
-            let mut policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER as u32;
+            let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes();
             // SAFETY: `request` is a live request handle; `policy` is a u32 option value of its
             // size.
             unsafe {
                 WinHttpSetOption(
-                    Some(request.0),
-                    WINHTTP_OPTION_REDIRECT_POLICY as u32,
-                    (&raw mut policy).cast(),
-                    size_of::<u32>() as u32,
+                    Some(request.0.cast_const()),
+                    WINHTTP_OPTION_REDIRECT_POLICY,
+                    Some(&policy),
                 )
             }
-            .ok()
             .map_err(Error::windows(url))?;
         }
-        // Extra headers, one a line; a length of -1 means the string ends at its null.
-        let headers = (!headers.is_empty()).then(|| HSTRING::from(headers.join("\r\n")));
-        let headers_length = if headers.is_some() { u32::MAX } else { 0 };
-        // SAFETY: a live request handle; `headers`, null-terminated, lives for the call; no body.
-        unsafe {
-            WinHttpSendRequest(
-                request.0,
-                headers.as_ref().map(|headers| PCWSTR(headers.as_ptr())),
-                headers_length,
-                None,
-                0,
-                0,
-                0,
-            )
-        }
-        .ok()
-        .map_err(Error::windows(url))?;
+        // Extra headers, one a line.
+        let headers: Option<Vec<u16>> =
+            (!headers.is_empty()).then(|| headers.join("\r\n").encode_utf16().collect());
+        // SAFETY: a live request handle; `headers` lives for the call; no body.
+        unsafe { WinHttpSendRequest(request.0, headers.as_deref(), None, 0, 0, 0) }
+            .map_err(Error::windows(url))?;
         // SAFETY: the request was sent; the reserved argument must be null. Redirects have been
         // followed by now.
         unsafe { WinHttpReceiveResponse(request.0, std::ptr::null_mut()) }
-            .ok()
             .map_err(Error::windows(url))?;
 
         let mut status = 0u32;
@@ -256,14 +241,13 @@ impl Response {
         unsafe {
             WinHttpQueryHeaders(
                 request.0,
-                (WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER) as u32,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                 PCWSTR::null(),
                 Some((&raw mut status).cast()),
                 &mut size,
                 std::ptr::null_mut(),
             )
         }
-        .ok()
         .map_err(Error::windows(url))?;
         if status != 200 {
             return Err(Error::Http {
@@ -308,7 +292,6 @@ impl Response {
                 std::ptr::null_mut(),
             )
         }
-        .ok()
         .ok()?;
         let value = String::from_utf16_lossy(&text[..(size as usize / 2).min(text.len())]);
         Some(value.trim_end_matches('\0').to_owned()).filter(|value| !value.is_empty())
@@ -329,7 +312,6 @@ impl Response {
                     &mut read,
                 )
             }
-            .ok()
             .map_err(Error::windows(&self.url))?;
             match chunk.get(..read as usize).filter(|data| !data.is_empty()) {
                 Some(data) => each(data)?,
@@ -340,10 +322,10 @@ impl Response {
 }
 
 /// A WinHTTP handle, closed when dropped.
-struct Handle(HINTERNET);
+struct Handle(*mut std::ffi::c_void);
 
 impl Handle {
-    fn new(handle: HINTERNET) -> windows::core::Result<Self> {
+    fn new(handle: *mut std::ffi::c_void) -> windows::core::Result<Self> {
         if handle.is_null() {
             Err(windows::core::Error::from_thread())
         } else {

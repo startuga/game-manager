@@ -9,11 +9,12 @@
 
 use std::ptr::null_mut;
 
-use windows::Win32::{
+use windows::Win32::Foundation::ERROR_NOT_FOUND;
+use windows::Win32::Security::Credentials::{
     CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
-    CredWriteW, ERROR_NOT_FOUND, PCREDENTIALW,
+    CredWriteW,
 };
-use windows::core::{HRESULT, HSTRING, PWSTR};
+use windows::core::{HSTRING, PWSTR};
 
 use crate::{Error, Result};
 
@@ -21,7 +22,7 @@ use crate::{Error, Result};
 const LARGEST_SECRET: usize = 2560;
 
 /// A credential Credential Manager handed out, freed when dropped.
-struct Credential(PCREDENTIALW);
+struct Credential(*mut CREDENTIALW);
 
 impl Drop for Credential {
     fn drop(&mut self) {
@@ -30,12 +31,9 @@ impl Drop for Credential {
     }
 }
 
-/// Win32 errors as HRESULTs: severity 1, this facility, the error code.
-const FACILITY_WIN32: u32 = 7;
-
 /// Whether Credential Manager answered that there is no such credential.
 fn not_found(error: &windows::core::Error) -> bool {
-    error.code() == HRESULT::from_components(1, FACILITY_WIN32, ERROR_NOT_FOUND as u32)
+    error.code() == ERROR_NOT_FOUND.to_hresult()
 }
 
 /// What a failure is about, for its message.
@@ -46,10 +44,10 @@ fn context(target: &str) -> String {
 /// The secret kept under `target`; `None` when there is none (or it isn't UTF-8).
 pub(crate) fn read(target: &str) -> Result<Option<String>> {
     let name = HSTRING::from(target);
-    let mut found: PCREDENTIALW = null_mut();
+    let mut found: *mut CREDENTIALW = null_mut();
     // SAFETY: `name` is a null-terminated wide string for the call; `found` receives a pointer
     // Credential Manager allocates, owned by `Credential` below.
-    let read = unsafe { CredReadW(&name, CRED_TYPE_GENERIC as u32, None, &mut found) }.ok();
+    let read = unsafe { CredReadW(&name, CRED_TYPE_GENERIC, None, &mut found) };
     match read {
         Ok(()) => {}
         Err(error) if not_found(&error) => return Ok(None),
@@ -78,26 +76,24 @@ pub(crate) fn write(target: &str, secret: &str) -> Result<()> {
     }
     let mut name: Vec<u16> = target.encode_utf16().chain([0]).collect();
     let mut blob = secret.as_bytes().to_vec();
-    let mut credential = CREDENTIALW {
-        Type: CRED_TYPE_GENERIC as u32,
+    let credential = CREDENTIALW {
+        Type: CRED_TYPE_GENERIC,
         TargetName: PWSTR(name.as_mut_ptr()),
         CredentialBlobSize: blob.len() as u32,
         CredentialBlob: blob.as_mut_ptr(),
-        Persist: CRED_PERSIST_LOCAL_MACHINE as u32,
+        Persist: CRED_PERSIST_LOCAL_MACHINE,
         ..CREDENTIALW::default()
     };
     // SAFETY: `credential` and the name and blob it points to live for the call; Credential
     // Manager copies them.
-    unsafe { CredWriteW(&mut credential, 0) }
-        .ok()
-        .map_err(Error::windows(context(target)))
+    unsafe { CredWriteW(&credential, 0) }.map_err(Error::windows(context(target)))
 }
 
 /// Deletes the secret under `target`; none is fine.
 pub(crate) fn delete(target: &str) -> Result<()> {
     let name = HSTRING::from(target);
     // SAFETY: `name` is a null-terminated wide string for the call.
-    match unsafe { CredDeleteW(&name, CRED_TYPE_GENERIC as u32, None) }.ok() {
+    match unsafe { CredDeleteW(&name, CRED_TYPE_GENERIC, None) } {
         Ok(()) => Ok(()),
         Err(error) if not_found(&error) => Ok(()),
         Err(error) => Err(Error::windows(context(target))(error)),

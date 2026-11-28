@@ -24,25 +24,32 @@ use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
-use windows::Win32::{
-    ConvertSidToStringSidW, ConvertStringSidToSidW, DACL_SECURITY_INFORMATION, DELETE,
-    ERROR_REPARSE_POINT_ENCOUNTERED, EXPLICIT_ACCESS_W, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FileAttributeTagInfo, GRANT_ACCESS, GetCurrentProcess, GetFileInformationByHandleEx,
-    GetSecurityInfo, GetTokenInformation, HANDLE, HLOCAL, IO_REPARSE_TAG_MOUNT_POINT,
-    IO_REPARSE_TAG_SYMLINK, LocalFree, OWNER_SECURITY_INFORMATION, OpenProcessToken, PACL,
-    PSECURITY_DESCRIPTOR, PSID, READ_CONTROL, SE_FILE_OBJECT, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-    SetEntriesInAclW, SetSecurityInfo, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TRUSTEE_IS_SID,
-    TRUSTEE_IS_UNKNOWN, TRUSTEE_W, TokenElevation, TokenUser, WRITE_DAC,
+use windows::Win32::Foundation::{ERROR_REPARSE_POINT_ENCOUNTERED, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS,
+    GetSecurityInfo, SE_FILE_OBJECT, SetEntriesInAclW, SetSecurityInfo, TRUSTEE_IS_SID,
+    TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
+use windows::Win32::Security::{
+    ACE_FLAGS, ACL, DACL_SECURITY_INFORMATION, GetTokenInformation, OWNER_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_ELEVATION, TOKEN_QUERY,
+    TOKEN_USER, TokenElevation, TokenUser,
+};
+use windows::Win32::Storage::FileSystem::{
+    DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FileAttributeTagInfo, GetFileInformationByHandleEx,
+    READ_CONTROL, WRITE_DAC,
+};
+use windows::Win32::System::SystemServices::{IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{HSTRING, PWSTR, WIN32_ERROR};
 
 /// Read, write, execute and delete: the "Modify" permission.
 pub(crate) const MODIFY: u32 =
-    (FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE) as u32;
+    FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0 | FILE_GENERIC_EXECUTE.0 | DELETE.0;
 /// "Read & execute".
-pub(crate) const READ_EXECUTE: u32 = (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE) as u32;
+pub(crate) const READ_EXECUTE: u32 = FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0;
 /// ALL APPLICATION PACKAGES, the group of every Store app.
 pub(crate) const ALL_APPLICATION_PACKAGES: &str = "S-1-15-2-1";
 /// The owners of what an administrator or Windows made: Administrators, SYSTEM and
@@ -64,7 +71,7 @@ pub(crate) fn current_user_sid() -> Result<String> {
     let min_words = size_of::<TOKEN_USER>().div_ceil(8);
     let mut buffer = vec![0u64; (size as usize).div_ceil(8).max(min_words)];
     // SAFETY: `buffer` holds at least `size` bytes, and `size` is a valid out-pointer.
-    let filled = unsafe {
+    unsafe {
         GetTokenInformation(
             token.0,
             TokenUser,
@@ -72,8 +79,8 @@ pub(crate) fn current_user_sid() -> Result<String> {
             size,
             &mut size,
         )
-    };
-    filled.ok().map_err(Error::windows(WHAT))?;
+    }
+    .map_err(Error::windows(WHAT))?;
     // SAFETY: the call wrote a TOKEN_USER at the start of the aligned buffer, which outlives
     // this borrow.
     let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
@@ -88,9 +95,8 @@ pub(crate) fn current_user_sid() -> Result<String> {
 unsafe fn sid_text(sid: PSID, what: &str) -> Result<String> {
     let mut text = PWSTR::null();
     // SAFETY: the caller keeps `sid` valid; `text` is a valid out-pointer.
-    let converted = unsafe { ConvertSidToStringSidW(sid, &mut text) };
-    converted.ok().map_err(Error::windows(what))?;
-    let owner = Local(text.0.cast());
+    unsafe { ConvertSidToStringSidW(sid, &mut text) }.map_err(Error::windows(what))?;
+    let owner = Local(HLOCAL(text.0.cast()));
     // SAFETY: a null-terminated string from ConvertSidToStringSidW, freed by `owner` afterwards.
     let sid = unsafe { text.to_string() };
     drop(owner);
@@ -104,19 +110,19 @@ unsafe fn sid_text(sid: PSID, what: &str) -> Result<String> {
 /// opened.
 pub(crate) fn owner_is_admin(path: &Path) -> Result<bool> {
     let file = fs::OpenOptions::new()
-        .access_mode(READ_CONTROL as u32)
-        .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS) as u32)
+        .access_mode(READ_CONTROL.0)
+        .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0)
         .open(path)
         .map_err(Error::io(path))?;
-    let mut owner: PSID = std::ptr::null_mut();
-    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let mut owner = PSID::default();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
     // SAFETY: `file` is open with READ_CONTROL and outlives the call; the out-pointers are
     // valid; `owner` points into `descriptor`, freed by `_descriptor` after its last use below.
     let code = unsafe {
         GetSecurityInfo(
-            file.as_raw_handle(),
+            HANDLE(file.as_raw_handle()),
             SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION as u32,
+            OWNER_SECURITY_INFORMATION,
             Some(&mut owner),
             None,
             None,
@@ -124,13 +130,9 @@ pub(crate) fn owner_is_admin(path: &Path) -> Result<bool> {
             Some(&mut descriptor),
         )
     };
-    let _descriptor = Local(descriptor);
-    if code != 0 {
-        return Err(Error::Windows {
-            context: format!("the owner of {}", path.display()),
-            source: WIN32_ERROR(code).to_hresult().into(),
-        });
-    }
+    let _descriptor = Local(HLOCAL(descriptor.0));
+    code.ok()
+        .map_err(Error::windows(format!("the owner of {}", path.display())))?;
     // SAFETY: `owner` points into the descriptor, alive until `_descriptor` drops.
     let owner = unsafe { sid_text(owner, "the owner") }?;
     Ok(ADMIN_OWNERS.contains(&owner.as_str()))
@@ -153,7 +155,7 @@ pub(crate) fn is_elevated() -> bool {
             &mut size,
         )
     };
-    read.as_bool() && elevation.TokenIsElevated != 0
+    read.is_ok() && elevation.TokenIsElevated != 0
 }
 
 fn process_token() -> Result<OwnedHandle> {
@@ -161,9 +163,7 @@ fn process_token() -> Result<OwnedHandle> {
     // SAFETY: the pseudo-handle of this process needs no closing.
     let process = unsafe { GetCurrentProcess() };
     // SAFETY: `token` is a valid out-pointer; the handle is owned by the returned value.
-    let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY as u32, &mut token) };
-    opened
-        .ok()
+    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }
         .map_err(Error::windows("this process's account"))?;
     Ok(OwnedHandle(token))
 }
@@ -171,7 +171,7 @@ fn process_token() -> Result<OwnedHandle> {
 /// A file's previous DACL, kept in memory so a failed mod operation can restore it.
 pub(crate) struct DaclBackup {
     /// Points into `_descriptor`, or null when the file had a NULL DACL.
-    dacl: PACL,
+    dacl: *mut ACL,
     _descriptor: Local,
 }
 
@@ -183,23 +183,22 @@ pub(crate) fn reject_link_handle(file: &fs::File, path: &Path) -> Result<u32> {
     // SAFETY: `file` is an open handle and `info` is a properly sized `FILE_ATTRIBUTE_TAG_INFO`.
     unsafe {
         GetFileInformationByHandleEx(
-            file.as_raw_handle(),
+            HANDLE(file.as_raw_handle()),
             FileAttributeTagInfo,
             (&raw mut info).cast(),
             size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
         )
     }
-    .ok()
     .map_err(Error::windows(format!(
         "the attributes of {}",
         path.display()
     )))?;
-    let is_reparse = info.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT as u32) != 0;
+    let is_reparse = info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
     let is_link_tag =
         info.ReparseTag == IO_REPARSE_TAG_SYMLINK || info.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT;
     if is_reparse && is_link_tag {
         return Err(Error::io(path)(io::Error::from_raw_os_error(
-            ERROR_REPARSE_POINT_ENCOUNTERED,
+            ERROR_REPARSE_POINT_ENCOUNTERED.0 as i32,
         )));
     }
     Ok(info.FileAttributes)
@@ -216,35 +215,29 @@ pub(crate) fn grant(path: &Path, sid: &str, rights: u32) -> Result<()> {
 /// `restore_dacl`.
 pub(crate) fn grant_with_backup(path: &Path, sid: &str, rights: u32) -> Result<DaclBackup> {
     let context = || format!("the permissions of {}", path.display());
-    let check = |code: u32| match code {
-        0 => Ok(()),
-        code => Err(Error::Windows {
-            context: context(),
-            source: WIN32_ERROR(code).to_hresult().into(),
-        }),
-    };
+    let check = |code: WIN32_ERROR| code.ok().map_err(Error::windows(context()));
     let file = fs::OpenOptions::new()
-        .access_mode((READ_CONTROL | WRITE_DAC) as u32)
-        .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS) as u32)
+        .access_mode((READ_CONTROL | WRITE_DAC).0)
+        .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0)
         .open(path)
         .map_err(Error::io(path))?;
     let attributes = reject_link_handle(&file, path)?;
 
-    let mut sid_ptr: PSID = std::ptr::null_mut();
+    let mut sid_ptr = PSID::default();
     // SAFETY: `HSTRING` is null-terminated; `sid_ptr` is a valid out-pointer, freed by `_sid`.
-    let converted = unsafe { ConvertStringSidToSidW(&HSTRING::from(sid), &mut sid_ptr) };
-    converted.ok().map_err(Error::windows(context()))?;
-    let _sid = Local(sid_ptr);
+    unsafe { ConvertStringSidToSidW(&HSTRING::from(sid), &mut sid_ptr) }
+        .map_err(Error::windows(context()))?;
+    let _sid = Local(HLOCAL(sid_ptr.0));
 
-    let mut dacl: PACL = std::ptr::null_mut();
-    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
     // SAFETY: `file` is open with READ_CONTROL | WRITE_DAC and outlives the call; `dacl` points
     // into `descriptor`, owned by `backup` below until dropped.
     let code = unsafe {
         GetSecurityInfo(
-            file.as_raw_handle(),
+            HANDLE(file.as_raw_handle()),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION as u32,
+            DACL_SECURITY_INFORMATION,
             None,
             None,
             Some(&mut dacl),
@@ -254,43 +247,48 @@ pub(crate) fn grant_with_backup(path: &Path, sid: &str, rights: u32) -> Result<D
     };
     let backup = DaclBackup {
         dacl,
-        _descriptor: Local(descriptor),
+        _descriptor: Local(HLOCAL(descriptor.0)),
     };
     check(code)?;
 
-    let inheritance = if attributes & (FILE_ATTRIBUTE_DIRECTORY as u32) != 0 {
-        SUB_CONTAINERS_AND_OBJECTS_INHERIT as u32
+    let inheritance = if attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT
     } else {
-        0
+        ACE_FLAGS(0)
     };
-    let mut entry = EXPLICIT_ACCESS_W {
+    let entry = EXPLICIT_ACCESS_W {
         grfAccessPermissions: rights,
         grfAccessMode: GRANT_ACCESS,
         grfInheritance: inheritance,
         Trustee: TRUSTEE_W {
             TrusteeForm: TRUSTEE_IS_SID,
             TrusteeType: TRUSTEE_IS_UNKNOWN,
-            ptstrName: sid_ptr.cast(),
+            ptstrName: PWSTR(sid_ptr.0.cast()),
             ..Default::default()
         },
     };
-    let mut new_dacl: PACL = std::ptr::null_mut();
+    let mut new_dacl: *mut ACL = std::ptr::null_mut();
     // SAFETY: a list of one entry, `entry`, which names the live SID; `backup.dacl` is the file's
     // list, alive with `backup._descriptor`; `new_dacl` is a valid out-pointer, freed by
     // `_new_dacl`.
-    let code =
-        unsafe { SetEntriesInAclW(1, Some(&raw mut entry), Some(backup.dacl), &mut new_dacl) };
-    let _new_dacl = Local(new_dacl.cast());
+    let code = unsafe {
+        SetEntriesInAclW(
+            Some(&[entry]),
+            (!backup.dacl.is_null()).then_some(backup.dacl.cast_const()),
+            &mut new_dacl,
+        )
+    };
+    let _new_dacl = Local(HLOCAL(new_dacl.cast()));
     check(code)?;
     // SAFETY: `file` is open with WRITE_DAC and `new_dacl` is valid until `_new_dacl` drops.
     let code = unsafe {
         SetSecurityInfo(
-            file.as_raw_handle(),
+            HANDLE(file.as_raw_handle()),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION as u32,
+            DACL_SECURITY_INFORMATION,
             None,
             None,
-            Some(new_dacl),
+            Some(new_dacl.cast_const()),
             None,
         )
     };
@@ -303,32 +301,26 @@ pub(crate) fn grant_with_backup(path: &Path, sid: &str, rights: u32) -> Result<D
 pub(crate) fn restore_dacl(path: &Path, backup: &DaclBackup) -> Result<()> {
     let context = || format!("restoring permissions of {}", path.display());
     let file = fs::OpenOptions::new()
-        .access_mode((READ_CONTROL | WRITE_DAC) as u32)
-        .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS) as u32)
+        .access_mode((READ_CONTROL | WRITE_DAC).0)
+        .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0)
         .open(path)
         .map_err(Error::io(path))?;
     let _ = reject_link_handle(&file, path)?;
-    let dacl = (!backup.dacl.is_null()).then_some(backup.dacl);
+    let dacl = (!backup.dacl.is_null()).then_some(backup.dacl.cast_const());
     // SAFETY: `file` is open with WRITE_DAC; `backup.dacl`, if non-null, points into the live
     // security descriptor owned by `backup`.
     let code = unsafe {
         SetSecurityInfo(
-            file.as_raw_handle(),
+            HANDLE(file.as_raw_handle()),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION as u32,
+            DACL_SECURITY_INFORMATION,
             None,
             None,
             dacl,
             None,
         )
     };
-    match code {
-        0 => Ok(()),
-        code => Err(Error::Windows {
-            context: context(),
-            source: WIN32_ERROR(code).to_hresult().into(),
-        }),
-    }
+    code.ok().map_err(Error::windows(context()))
 }
 
 /// Memory Windows allocated with `LocalAlloc` (a SID, security descriptor, access list or
@@ -337,10 +329,10 @@ struct Local(HLOCAL);
 
 impl Drop for Local {
     fn drop(&mut self) {
-        if !self.0.is_null() {
+        if !self.0.is_invalid() {
             // SAFETY: the pointer came from a Windows call that allocates with LocalAlloc, only
             // this value owns it, and it is freed once.
-            unsafe { LocalFree(self.0) };
+            unsafe { LocalFree(Some(self.0)) };
         }
     }
 }
@@ -397,7 +389,7 @@ mod tests {
             matches!(
                 err,
                 Error::Io { ref source, .. }
-                    if source.raw_os_error() == Some(ERROR_REPARSE_POINT_ENCOUNTERED)
+                    if source.raw_os_error() == Some(ERROR_REPARSE_POINT_ENCOUNTERED.0 as i32)
             ),
             "{err}"
         );

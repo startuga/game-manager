@@ -31,11 +31,12 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs};
-use windows::Win32::{
-    CoTaskMemFree, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_LocalAppDataLow,
-    FOLDERID_SavedGames, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::{
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_LocalAppDataLow, FOLDERID_SavedGames,
+    KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
-use windows::core::{GUID, PWSTR};
+use windows::core::GUID;
 
 /// How long the wiki's paths for a game are kept: a page found, and none.
 const FOUND_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -239,14 +240,12 @@ pub(crate) fn desktop() -> Option<PathBuf> {
 
 /// A Windows known folder's path (Documents, Saved Games), wherever the user moved it.
 fn known_folder(id: &GUID) -> Option<PathBuf> {
-    let mut path = PWSTR::null();
-    // SAFETY: `id` is a known folder id; `path` is a valid out-pointer whose string is freed
-    // below.
-    let found = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT as u32, None, &mut path) };
+    // SAFETY: `id` is a known folder id; the returned wide string is freed below.
+    let path = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }.ok()?;
     // SAFETY: the string SHGetKnownFolderPath wrote, read while it lives.
-    let text = (found.is_ok() && !path.is_null()).then(|| unsafe { path.to_string() });
-    // SAFETY: allocated by SHGetKnownFolderPath (even on failure), freed once.
-    unsafe { CoTaskMemFree(path.0.cast()) };
+    let text = (!path.is_null()).then(|| unsafe { path.to_string() });
+    // SAFETY: allocated by SHGetKnownFolderPath, freed once.
+    unsafe { CoTaskMemFree(Some(path.0.cast())) };
     text.and_then(std::result::Result::ok).map(PathBuf::from)
 }
 

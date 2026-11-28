@@ -18,21 +18,25 @@
 //!
 //! Window handles travel as `isize` (`hwnd` turns one back into an `HWND`).
 
-use windows::Win32::{
-    ClientToScreen, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DefWindowProcW, DwmSetWindowAttribute, GetClientRect,
-    GetDpiForWindow, GetSystemMetricsForDpi, GetWindowPlacement, HTCLIENT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, HWND, MINMAXINFO, NCCALCSIZE_PARAMS, POINT, PostMessageW, RECT, SM_CXPADDEDBORDER,
-    SM_CYFRAME, SPI_GETCLIENTAREAANIMATION, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, ScreenToClient,
-    SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW, WINDOWPLACEMENT,
-    WM_CLOSE, WM_NCCALCSIZE, WM_NCHITTEST,
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
+};
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DefWindowProcW, GetClientRect, GetWindowInfo, GetWindowPlacement, HTCLIENT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, MINMAXINFO, NCCALCSIZE_PARAMS, PostMessageW, SM_CXPADDEDBORDER, SM_CYFRAME,
+    SPI_GETCLIENTAREAANIMATION, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, WINDOWINFO, WINDOWPLACEMENT, WM_CLOSE, WM_NCCALCSIZE, WM_NCHITTEST,
 };
 
 use super::ctx::WindowCommand;
 
 pub fn hwnd(value: isize) -> HWND {
-    value as HWND
+    HWND(value as *mut _)
 }
 
 /// What Windows draws around and behind the window.
@@ -56,25 +60,25 @@ pub enum Backdrop {
 pub fn setup(window: isize) {
     let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
     // SAFETY: only asks Windows to send WM_NCCALCSIZE again.
-    let _ = unsafe { SetWindowPos(hwnd(window), None, 0, 0, 0, 0, flags as u32) };
+    let _ = unsafe { SetWindowPos(hwnd(window), None, 0, 0, 0, 0, flags) };
 }
 
 /// Gives the window `look`; true when Windows' backdrop shows behind it now. Windows 11 22H2 and
 /// later honour `DWMWA_SYSTEMBACKDROP_TYPE`; older ones refuse it, and the window stays solid.
 pub fn set_look(window: isize, look: Look) -> bool {
     let dark = i32::from(look.dark);
-    set_attribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &dark);
+    set_attribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark);
     let backdrop = match look.backdrop {
-        Some(Backdrop::Mica) => DWMSBT_MAINWINDOW,
-        Some(Backdrop::MicaAlt) => DWMSBT_TABBEDWINDOW,
-        None => DWMSBT_NONE,
+        Some(Backdrop::Mica) => DWMSBT_MAINWINDOW.0,
+        Some(Backdrop::MicaAlt) => DWMSBT_TABBEDWINDOW.0,
+        None => DWMSBT_NONE.0,
     };
-    let applied = set_attribute(window, DWMWA_SYSTEMBACKDROP_TYPE as u32, &backdrop);
+    let applied = set_attribute(window, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop);
     applied && look.backdrop.is_some()
 }
 
 /// One of the window's DWM attributes, a 4-byte value; true when Windows took it.
-fn set_attribute(window: isize, attribute: u32, value: &i32) -> bool {
+fn set_attribute(window: isize, attribute: DWMWINDOWATTRIBUTE, value: &i32) -> bool {
     // SAFETY: a valid window and a 4-byte value that outlives the call.
     unsafe {
         DwmSetWindowAttribute(
@@ -94,13 +98,13 @@ pub fn animations_shown() -> bool {
     // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL to the pointer, which lives for the call.
     let read = unsafe {
         SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION as u32,
+            SPI_GETCLIENTAREAANIMATION,
             0,
-            (&raw mut shown).cast(),
-            0,
+            Some((&raw mut shown).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         )
     };
-    !read.as_bool() || shown.as_bool()
+    read.is_err() || shown.as_bool()
 }
 
 pub fn dpi(window: isize) -> u32 {
@@ -116,7 +120,7 @@ pub fn is_maximized(window: isize) -> bool {
     };
     // SAFETY: `placement` is a valid out-pointer with its length set.
     let ok = unsafe { GetWindowPlacement(hwnd(window), &mut placement) };
-    ok.as_bool() && placement.showCmd == SW_SHOWMAXIMIZED as u32
+    ok.is_ok() && placement.showCmd == SW_SHOWMAXIMIZED.0 as u32
 }
 
 /// The frame's thickness at the window's DPI: how far a maximized window hangs off the screen.
@@ -137,7 +141,8 @@ pub fn nc_calc_size(window: isize, wparam: usize, lparam: isize) -> Option<isize
     // SAFETY: with wparam set, lparam points to the NCCALCSIZE_PARAMS of this message.
     let top = unsafe { (*params).rgrc[0].top };
     // SAFETY: the same message, passed on unchanged to get Windows' frame.
-    let result = unsafe { DefWindowProcW(hwnd(window), WM_NCCALCSIZE as u32, wparam, lparam) };
+    let result =
+        unsafe { DefWindowProcW(hwnd(window), WM_NCCALCSIZE, WPARAM(wparam), LPARAM(lparam)) }.0;
     if result != 0 {
         return Some(result);
     }
@@ -155,7 +160,8 @@ pub fn nc_calc_size(window: isize, wparam: usize, lparam: isize) -> Option<isize
 /// `HTTOP` (and the top corners) along the top edge. `None`: the client area, for the view.
 pub fn border_hit(window: isize, wparam: usize, lparam: isize) -> Option<isize> {
     // SAFETY: the same message, passed on unchanged.
-    let default = unsafe { DefWindowProcW(hwnd(window), WM_NCHITTEST as u32, wparam, lparam) };
+    let default =
+        unsafe { DefWindowProcW(hwnd(window), WM_NCHITTEST, WPARAM(wparam), LPARAM(lparam)) }.0;
     if default != HTCLIENT as isize {
         return Some(default);
     }
@@ -187,21 +193,26 @@ fn client_width(window: isize) -> i32 {
 /// A mouse message's screen point (`lparam` of `WM_NCHITTEST`, `WM_MOUSEWHEEL` and the `WM_NC*`
 /// messages), in client pixels.
 pub fn client_point(window: isize, lparam: isize) -> (i32, i32) {
-    let mut point = POINT {
-        x: i32::from(lparam as i16),
-        y: i32::from((lparam >> 16) as i16),
-    };
-    // SAFETY: `point` is a valid in/out pointer.
-    let _ = unsafe { ScreenToClient(hwnd(window), &mut point) };
-    (point.x, point.y)
+    let x = i32::from(lparam as i16);
+    let y = i32::from((lparam >> 16) as i16);
+    let (ox, oy) = client_origin(window);
+    (x - ox, y - oy)
 }
 
 /// The client area's top-left corner on the screen, in pixels.
+/// Uses `GetWindowInfo` rather than `ClientToScreen`/`ScreenToClient` so `app` needs no GDI
+/// feature at all.
 pub fn client_origin(window: isize) -> (i32, i32) {
-    let mut point = POINT { x: 0, y: 0 };
-    // SAFETY: `point` is a valid in/out pointer.
-    let _ = unsafe { ClientToScreen(hwnd(window), &mut point) };
-    (point.x, point.y)
+    let mut info = WINDOWINFO {
+        cbSize: size_of::<WINDOWINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` is a valid out-pointer with `cbSize` set.
+    if unsafe { GetWindowInfo(hwnd(window), &mut info) }.is_ok() {
+        (info.rcClient.left, info.rcClient.top)
+    } else {
+        (0, 0)
+    }
 }
 
 /// `WM_GETMINMAXINFO`: the smallest size, given in DIPs.
@@ -237,7 +248,7 @@ pub fn dpi_changed(window: isize, lparam: isize) {
             rect.top,
             rect.right - rect.left,
             rect.bottom - rect.top,
-            flags as u32,
+            flags,
         )
     };
 }
@@ -256,7 +267,7 @@ pub fn command(window: isize, command: WindowCommand) {
         }
         WindowCommand::Close => {
             // SAFETY: asks our own window to close, as its close button would.
-            let _ = unsafe { PostMessageW(Some(hwnd(window)), WM_CLOSE as u32, 0, 0) };
+            let _ = unsafe { PostMessageW(Some(hwnd(window)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
             return;
         }
         // The shell's loop gives the window its look, and tells the renderer (`run`).

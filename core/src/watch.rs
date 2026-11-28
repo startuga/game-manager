@@ -19,17 +19,20 @@ use crate::{ea, epic, gog, steam, ubisoft};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use windows::Win32::{
-    CloseHandle, CreateEventW, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
-    FindCloseChangeNotification, FindFirstChangeNotificationW, HANDLE, HKEY, HKEY_LOCAL_MACHINE,
-    INVALID_HANDLE_VALUE, KEY_NOTIFY, MAXIMUM_WAIT_OBJECTS, REG_NOTIFY_CHANGE_LAST_SET,
-    REG_NOTIFY_CHANGE_NAME, RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW, SetEvent,
-    WAIT_TIMEOUT, WaitForMultipleObjects, WaitForSingleObject,
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Storage::FileSystem::{
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FindCloseChangeNotification,
+    FindFirstChangeNotificationW,
+};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_LOCAL_MACHINE, KEY_NOTIFY, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
+    RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW,
+};
+use windows::Win32::System::SystemServices::MAXIMUM_WAIT_OBJECTS;
+use windows::Win32::System::Threading::{
+    CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::core::{HSTRING, PCWSTR};
-
-/// `WAIT_OBJECT_0`: the first waited handle became signaled.
-const WAIT_OBJECT_0: u32 = 0;
 
 /// A place a store keeps its games' list.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,7 +67,7 @@ unsafe impl Sync for EventHandle {}
 
 impl Drop for EventHandle {
     fn drop(&mut self) {
-        if !self.0.is_null() {
+        if !self.0.is_invalid() {
             // SAFETY: handle returned by `CreateEventW`, closed once here.
             let _ = unsafe { CloseHandle(self.0) };
         }
@@ -75,8 +78,8 @@ impl Stop {
     /// Creates an unsignaled cancellation handle; `None` only if the OS refuses to create an event.
     pub fn new() -> Option<Self> {
         // SAFETY: an unnamed manual-reset event, initially unsignaled, default security.
-        let handle = unsafe { CreateEventW(None, true, false, PCWSTR::null()) };
-        (!handle.is_null()).then(|| Self(Arc::new(EventHandle(handle))))
+        let handle = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok()?;
+        Some(Self(Arc::new(EventHandle(handle))))
     }
 
     /// Signals every thread waiting on this handle to stop immediately.
@@ -146,15 +149,13 @@ pub fn wait_until(places: &[Place], timeout: Duration, stop: Option<&Stop>) -> W
         handles.push(stop.handle());
     }
     handles.extend(watches.iter().map(Watch::handle));
-    // SAFETY: `handles` holds `len` handles that `stop` and `watches` own and keep open over the
-    // call.
-    let result =
-        unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), false, millis) };
+    // SAFETY: `handles` holds handles that `stop` and `watches` own and keep open over the call.
+    let result = unsafe { WaitForMultipleObjects(&handles, false, millis) };
     if stop.is_some() && result == WAIT_OBJECT_0 {
         Woke::Stopped
-    } else if (result as usize) < handles.len() {
+    } else if (result.0 as usize) < handles.len() {
         Woke::Changed
-    } else if result == WAIT_TIMEOUT as u32 {
+    } else if result == WAIT_TIMEOUT {
         Woke::TimedOut
     } else {
         // WAIT_FAILED (or an abandoned wait) returns immediately; back off so the watcher loop
@@ -187,27 +188,27 @@ impl Watch {
                     FindFirstChangeNotificationW(
                         &path,
                         false,
-                        (FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE) as u32,
+                        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
                     )
                 };
-                (!handle.is_null() && handle != INVALID_HANDLE_VALUE)
-                    .then_some(Watch::Folder(handle))
+                handle.ok().map(Watch::Folder)
             }
             Place::Key(path) => {
                 let name = HSTRING::from(path.as_str());
-                let mut key: HKEY = std::ptr::null_mut();
+                let mut key = HKEY::default();
                 // SAFETY: a predefined key, a null-terminated name and a valid out-pointer.
-                let opened = unsafe {
-                    RegOpenKeyExW(HKEY_LOCAL_MACHINE, &name, None, KEY_NOTIFY as u32, &mut key)
-                };
-                if opened != 0 || key.is_null() {
+                let opened =
+                    unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, &name, None, KEY_NOTIFY, &mut key) };
+                if opened.is_err() || key.is_invalid() {
                     return None;
                 }
                 // SAFETY: an unnamed manual-reset event, not signalled, default security.
-                let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) };
+                let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+                    .ok()
+                    .unwrap_or_default();
                 // Owned from here, so a failure below closes what is open.
                 let watch = Watch::Key { key, event };
-                if event.is_null() {
+                if event.is_invalid() {
                     return None;
                 }
                 // SAFETY: a key opened with KEY_NOTIFY and an event, both owned by `watch`.
@@ -215,12 +216,12 @@ impl Watch {
                     RegNotifyChangeKeyValue(
                         key,
                         true,
-                        (REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET) as u32,
+                        REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
                         Some(event),
                         true,
                     )
                 };
-                (armed == 0).then_some(watch)
+                armed.is_ok().then_some(watch)
             }
         }
     }
@@ -243,7 +244,7 @@ impl Drop for Watch {
             Watch::Key { key, event } => {
                 // SAFETY: a key from RegOpenKeyExW, closed once; this also ends its notification.
                 let _ = unsafe { RegCloseKey(*key) };
-                if !event.is_null() {
+                if !event.is_invalid() {
                     // SAFETY: an event from CreateEventW, closed once after the key.
                     let _ = unsafe { CloseHandle(*event) };
                 }

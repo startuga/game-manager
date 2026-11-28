@@ -16,21 +16,38 @@ windows-core = { workspace = true }
 windows-text = { workspace = true }
 windows-threading = { workspace = true }
 windows-window = { workspace = true }
-# Win32 features are named after C headers: the window's frame and messages (winuser, dwmapi,
-# shellapi for dropped files), the text boxes' IME (imm), the Open dialog (shobjidl_core, shtypes,
-# combaseapi, objbase), pictures and clipping (d2d, dcommon; d3d11 to trim GPU memory), the swap
-# chain shown through DirectComposition so Mica shows behind it (dcomp, dxgi), UI Automation
-# (uiautomationcore, uiautomationcoreapi, uiautomationclient, oleauto), efficiency mode
-# (processthreadsapi, memoryapi), one window per copy (synchapi, minwinbase, handleapi), the
-# start error (winerror) and a gamepad (xinput). No GDI (wingdi): everything is drawn with Direct2D, and pictures are
-# decoded in pure Rust (`gm_core::picture`).
+# Win32 features follow namespaces: the window's frame, DPI, messages and input
+# (Win32_UI_WindowsAndMessaging, Win32_UI_HiDpi, Win32_UI_Input_KeyboardAndMouse,
+# Win32_UI_Input_Ime, Win32_UI_Input_XboxController, Win32_Graphics_Dwm, Win32_UI_Controls),
+# the Open dialog and dropped files (Win32_UI_Shell, Win32_UI_Shell_Common, Win32_System_Com),
+# Direct2D / Direct3D / DirectComposition / DXGI (Win32_Graphics_Direct2D,
+# Win32_Graphics_Direct2D_Common, Win32_Graphics_Direct3D11, Win32_Graphics_DirectComposition,
+# Win32_Graphics_Dxgi, Win32_Graphics_Dxgi_Common), UI Automation (Win32_UI_Accessibility,
+# Win32_System_Ole, Win32_System_Variant), and efficiency mode / single-instance
+# (Win32_System_Threading, Win32_Foundation). No Win32_Graphics_Gdi: everything is drawn with
+# Direct2D, and pictures are decoded in pure Rust (`gm_core::picture`). Leaving it out doesn't stop
+# a GDI call from building, as the core turns it on in the same `windows` crate; the test
+# `the_window_calls_no_gdi` (`app/tests/no_gdi.rs`) catches `Gdi`, `gdi32` and this manifest.
 windows = { workspace = true, features = [
-    "winuser", "dwmapi", "shellapi", "uxtheme",
-    "imm",
-    "shobjidl_core", "shtypes", "combaseapi", "objbase", "objidl", "objidlbase", "wtypesbase",
-    "d2d", "dcommon", "d3d11", "dcomp", "dxgi",
-    "uiautomationcore", "uiautomationcoreapi", "uiautomationclient", "oleauto", "oaidl", "propidl", "shared", "winnt", "wtypes",
-    "processthreadsapi", "memoryapi", "winbase", "synchapi", "minwinbase", "handleapi",
-    "winerror", "windef", "minwindef",
-    "xinput",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_Ime",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_XboxController",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
 ] }

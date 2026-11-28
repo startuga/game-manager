@@ -16,8 +16,8 @@ DLSS overrides in their driver profiles.
   files.
 
 ## Toolchain
-- Rust 1.100.0 (`rust-toolchain.toml`, and `rust-version` in the root `Cargo.toml`), edition 2024,
-  MSVC target.
+- Rust `stable` (`rust-toolchain.toml`, currently 1.100.1; `rust-version = "1.100.1"` in the root
+  `Cargo.toml`), edition 2024, MSVC target.
 - **rust-analyzer** is a toolchain component, for Claude Code's `rust-analyzer-lsp` plugin. Its
   hover and go-to-definition reach windows-rs's bindings at the locked commit, and its diagnostics
   come after each edit (sometimes a step late, so still run clippy and the tests).
@@ -49,11 +49,11 @@ DLSS overrides in their driver profiles.
     (`global-min-publish-age`); `Cargo.lock` keeps what it holds, and windows-rs (git) isn't
     reached. `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow` lifts it for one command.
 - **Release profile**, tuned for speed: `opt-level = 3`, `lto`, `codegen-units = 1`,
-  `panic = "abort"` (nothing catches an unwinding panic), `strip`. `app.exe` was 4.08 MB on
-  2026-11-13 with pictures decoded in Rust (2.87 MB before: the JPEG, PNG and WebP decoders add
-  about 510 KB, fast_image_resize about 465 KB), 2.41 MB on 2026-11-08 with My PC (2.28 MB
-  before it; 1.68 MB with `opt-level = "s"`; the WinUI one 5.93 MB). It links the C runtime
-  dynamically (`VCRUNTIME140.dll`).
+  `panic = "abort"` (nothing catches an unwinding panic), `strip`. `app.exe` was 4.61 MB on
+  2026-11-28 (4.08 MB on 2026-11-13 with pictures decoded in Rust, 2.87 MB before: the JPEG, PNG
+  and WebP decoders add about 510 KB, fast_image_resize about 465 KB; 2.41 MB on 2026-11-08 with
+  My PC, 2.28 MB before it; 1.68 MB with `opt-level = "s"`; the WinUI one 5.93 MB). It links the C
+  runtime dynamically (`VCRUNTIME140.dll`).
 
 ## Commands
 - `cargo build`; `cargo run -p app`.
@@ -113,5 +113,9 @@ these:
 - **No GDI**: the window is drawn with Direct2D and DirectWrite only, text boxes included; no
   child windows. Pictures are decoded in pure Rust (`gm_core::picture`: JPEG, PNG, WebP, BMP,
   `.ico`), with no WIC; game icons are read from `.ico` files and programs' resources, never
-  through icon handles. Covers are the stores' original files, scaled by Direct2D as it draws them. The core keeps `wingdi` only for display
-  settings' structures (`DEVMODEW`), which draw nothing.
+  through icon handles. Covers are the stores' original files, scaled by Direct2D as it draws them.
+  `core/` enables `Win32_Graphics_Gdi` only for display settings' structures (`DEVMODEW`) and
+  monitor queries, never for drawing. Cargo builds the `windows` crate once with every crate's
+  features, so the app could still call GDI: `app/tests/no_gdi.rs` (`the_window_calls_no_gdi`)
+  fails on any file in `app/src` that references `Gdi` or `gdi32`, and on `Win32_Graphics_Gdi` in
+  `app/Cargo.toml`.

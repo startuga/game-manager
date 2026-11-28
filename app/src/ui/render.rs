@@ -39,17 +39,25 @@ use std::f32::consts::TAU;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::Win32::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_NONE,
-    D2D1_BITMAP_PROPERTIES1, D2D1_COLOR_F, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
-    D2D1_GRADIENT_STOP, D2D1_INTERPOLATION_MODE, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PIXEL_FORMAT, D2D1_RECT_F, D2D1_ROUNDED_RECT,
-    D2D1_SIZE_U, D2D1_TEXT_ANTIALIAS_MODE_DEFAULT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-    DCompositionCreateDevice, DXGI_FORMAT_B8G8R8A8_UNORM, ID2D1Bitmap1, ID2D1Device,
-    ID2D1DeviceContext, ID2D1Layer, ID2D1RenderTarget, ID3D11Device, IDCompositionDevice,
-    IDCompositionTarget, IDCompositionVisual, IDXGIDevice, IDXGIDevice3, IDXGISwapChain1,
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT,
 };
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_DEFAULT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Layer, ID2D1RenderTarget,
+};
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
+use windows::Win32::Graphics::DirectComposition::{
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIDevice3, IDXGISwapChain1};
 use windows_canvas::{
     Brush, ColorF, DrawingSession, Ellipse, GpuDevice, GradientStop, RoundedRect, SwapChain,
     Vector2,
@@ -255,22 +263,19 @@ impl Composition {
         chain: &SwapChain,
     ) -> windows_core::Result<Self> {
         let dxgi = device.d3d_device().cast::<IDXGIDevice>()?;
-        let mut raw = std::ptr::null_mut();
-        // SAFETY: `raw` is a valid out-pointer for the interface the IID names.
-        unsafe { DCompositionCreateDevice(&dxgi, &IDCompositionDevice::IID, &mut raw) }.ok()?;
-        // SAFETY: on success `raw` holds a reference to an IDCompositionDevice, now owned here.
-        let composition = unsafe { IDCompositionDevice::from_raw(raw) };
+        // SAFETY: `dxgi` is a live DXGI device on this thread.
+        let composition: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi) }?;
         // SAFETY: the caller keeps `hwnd` alive for the composition's life.
-        let target = unsafe { composition.CreateTargetForHwnd(hwnd as *mut _, true) }?;
+        let target = unsafe { composition.CreateTargetForHwnd(HWND(hwnd as *mut _), true) }?;
         // SAFETY: a plain call on the live device.
         let visual = unsafe { composition.CreateVisual() }?;
         let swap: &IDXGISwapChain1 = chain.as_interface();
         // SAFETY: the visual takes its own reference to the swap chain.
-        unsafe { visual.SetContent(swap) }.ok()?;
+        unsafe { visual.SetContent(swap) }?;
         // SAFETY: the target takes its own reference to the visual.
-        unsafe { target.SetRoot(&visual) }.ok()?;
+        unsafe { target.SetRoot(&visual) }?;
         // SAFETY: a plain call on the live device: shows what was set up.
-        unsafe { composition.Commit() }.ok()?;
+        unsafe { composition.Commit() }?;
         Ok(Self {
             _device: composition,
             _target: target,
@@ -409,19 +414,14 @@ impl Renderer {
     /// cached allocations) that no frame has used for `idle_ms`: once a page's pictures are gone,
     /// their GPU memory goes too. What the next frame needs is made again.
     pub fn trim(&self, idle_ms: u32) {
-        if let Ok(device) = self._device.d2d_device().cast::<ID2D1Device>() {
-            // SAFETY: a plain call on the live device; it only releases what Direct2D cached.
-            unsafe { device.ClearResources(idle_ms) };
-        }
-        let Ok(d3d) = self._device.d3d_device().cast::<ID3D11Device>() else {
-            return;
-        };
+        let device: &ID2D1Device = self._device.d2d_device().as_interface();
+        // SAFETY: a plain call on the live device; it only releases what Direct2D cached.
+        unsafe { device.ClearResources(idle_ms) };
+        let d3d: &ID3D11Device = self._device.d3d_device().as_interface();
         // Direct3D destroys released textures at its next flush, and the window may draw nothing
         // for a long while.
-        let mut context = None;
-        // SAFETY: `context` is a valid out-pointer for the call.
-        unsafe { d3d.GetImmediateContext(&mut context) };
-        if let Some(context) = context {
+        // SAFETY: a plain query on the live device.
+        if let Ok(context) = unsafe { d3d.GetImmediateContext() } {
             // SAFETY: a plain call on the device's live immediate context.
             unsafe { context.Flush() };
         }
@@ -483,8 +483,8 @@ fn to_canvas(rect: Rect) -> windows_canvas::Rect {
     windows_canvas::Rect::from_xywh(rect.x, rect.y, rect.w, rect.h)
 }
 
-fn d2d_rect(rect: Rect) -> D2D1_RECT_F {
-    D2D1_RECT_F {
+fn d2d_rect(rect: Rect) -> D2D_RECT_F {
+    D2D_RECT_F {
         left: rect.x,
         top: rect.y,
         right: rect.right(),
@@ -722,7 +722,7 @@ impl Painter<'_> {
             bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
             colorContext: ManuallyDrop::new(None),
         };
-        let size = D2D1_SIZE_U {
+        let size = D2D_SIZE_U {
             width: picture.width,
             height: picture.height,
         };
@@ -778,7 +778,7 @@ impl Painter<'_> {
         &self,
         bitmap: &ID2D1Bitmap1,
         dest: Rect,
-        source: Option<D2D1_RECT_F>,
+        source: Option<D2D_RECT_F>,
         mode: D2D1_INTERPOLATION_MODE,
     ) {
         let context = self.session.as_interface::<ID2D1DeviceContext>();
@@ -790,7 +790,7 @@ impl Painter<'_> {
                 Some(&dest),
                 self.alpha,
                 mode,
-                source.as_ref().map(|source| source as *const D2D1_RECT_F),
+                source.as_ref().map(|source| source as *const D2D_RECT_F),
                 None,
             )
         };
@@ -807,7 +807,7 @@ impl Painter<'_> {
         let Some((bitmap, _, _)) = self.bitmaps.get(key) else {
             return;
         };
-        let source = D2D1_RECT_F {
+        let source = D2D_RECT_F {
             left: x,
             top: y,
             right: x + w,
@@ -848,14 +848,9 @@ impl Painter<'_> {
                 color: white(0.0),
             },
         ];
-        // SAFETY: `stops` holds the two stops the count says and lives for the call.
+        // SAFETY: `stops` holds the two stops and lives for the call.
         let collection = unsafe {
-            target.CreateGradientStopCollection(
-                stops.as_ptr(),
-                stops.len() as u32,
-                D2D1_GAMMA_2_2,
-                D2D1_EXTEND_MODE_CLAMP,
-            )
+            target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
         };
         let Ok(collection) = collection else {
             return false;
@@ -893,10 +888,8 @@ impl Painter<'_> {
     /// False when the layer couldn't be pushed (nothing is then clipped).
     fn push_rounded(&self, rect: Rect, radius: f32) -> bool {
         let context = self.session.as_interface::<ID2D1DeviceContext>();
-        let mut factory = None;
-        // SAFETY: `factory` is a valid out-pointer for the call.
-        unsafe { context.GetFactory(&mut factory) };
-        let Some(factory) = factory else {
+        // SAFETY: a plain query on the live context.
+        let Ok(factory) = (unsafe { context.GetFactory() }) else {
             return false;
         };
         let shape = D2D1_ROUNDED_RECT {
@@ -981,7 +974,7 @@ impl Painter<'_> {
 
     fn push_clip(&self, rect: Rect) {
         let context = self.session.as_interface::<ID2D1DeviceContext>();
-        let clip = D2D1_RECT_F {
+        let clip = D2D_RECT_F {
             left: rect.x,
             top: rect.y,
             right: rect.right(),
@@ -1580,7 +1573,7 @@ mod tests {
 
     #[test]
     fn rounded_cover_maps_center_crop_and_clips_corners() {
-        let device = GpuDevice::new().unwrap();
+        let device = GpuDevice::new_or_warp().unwrap();
         let target = device.create_render_target(100, 100).unwrap();
         let text = Text::new();
         // 100x50 landscape cover: left/right outer 25px strips are red (BGRA: 0,0,255,255),

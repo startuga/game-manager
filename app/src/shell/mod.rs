@@ -53,8 +53,8 @@
 //!   24-frame animation draws 24 times a second, not at the display's rate.
 //! - **UI Automation**: `WM_GETOBJECT` and the actions it posts (`ui::uia`).
 //!
-//! Windows' message and style constants are `i32` in these bindings, so messages are matched as
-//! `i32` and the app's own (`WM_WAKE`, `WM_UIA_ACTION`) are `i32` too.
+//! Windows' message constants are `u32` in these bindings, and the app's own (`WM_WAKE`,
+//! `WM_UIA_ACTION`, `WM_CAPTURE`) are `u32` too.
 
 pub mod ctx;
 pub mod dialogs;
@@ -72,24 +72,32 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
-use windows::Win32::{
+use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DragAcceptFiles, DragFinish, DragQueryFileW,
-    DwmFlush, GetDpiForSystem, GetKeyState, HDROP, HTCAPTION, HTCLIENT, HTCLOSE, HTMAXBUTTON,
-    HTMINBUTTON, IDC_IBEAM, IDC_SIZEWE, KillTimer, LoadCursorW, ReleaseCapture, SIZE_MINIMIZED,
-    SPI_SETCLIENTAREAANIMATION, SW_SHOWMINNOACTIVE, SW_SHOWNORMAL, SetCapture, SetCursor, SetFocus,
-    SetProcessDpiAwarenessContext, SetTimer, ShowWindow, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
-    TrackMouseEvent, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, WM_ACTIVATEAPP, WM_CAPTURECHANGED,
-    WM_CHAR, WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
+};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
+    TrackMouseEvent, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
+    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    HTCAPTION, HTCLIENT, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, IDC_IBEAM, IDC_SIZEWE, KillTimer,
+    LoadCursorW, SIZE_MINIMIZED, SPI_SETCLIENTAREAANIMATION, SW_SHOWMINNOACTIVE, SW_SHOWNORMAL,
+    SetCursor, SetTimer, ShowWindow, WM_ACTIVATEAPP, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
+    WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
     WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_GETOBJECT,
     WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSELEAVE, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE,
-    WM_NCMOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE,
-    WM_SIZE, WM_TIMER, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
 };
-use windows::core::PWSTR;
+use windows_canvas::is_device_lost;
 use windows_window::{Window, run_with};
 
 use crate::ui::el::{El, Kind, Rect};
@@ -125,12 +133,12 @@ const GAMEPAD_TIMER: usize = 5;
 const SOON: Duration = Duration::from_millis(20);
 
 /// The F of Ctrl+F (its virtual-key code is its letter's).
-const FIND_KEY: i32 = b'F' as i32;
+const FIND_KEY: VIRTUAL_KEY = VIRTUAL_KEY(b'F' as u16);
 
 /// Posted by a check script: draws the current frame into the PNG named by the
 /// `GAME_MANAGER_CAPTURE` environment variable (one pixel per DIP), so a session without screen
 /// capture can see the window. Nothing happens without the variable.
-pub const WM_CAPTURE: i32 = windows::Win32::WM_APP + 9;
+pub const WM_CAPTURE: u32 = WM_APP + 9;
 const CAPTURE_VARIABLE: &str = "GAME_MANAGER_CAPTURE";
 
 /// What a view knows of its window.
@@ -202,12 +210,7 @@ pub fn run<A: App>(
     // The UI thread's apartment: single-threaded, as the Shell and the Open dialog need. It is
     // never left: the process ends with the window.
     // SAFETY: plain COM initialization of this thread.
-    let _ = unsafe {
-        CoInitializeEx(
-            None,
-            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
-        )
-    };
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
     let (sender, receiver) = mpsc::channel();
     let ctx = Rc::new(Ctx::new(sender));
     let app = make(&ctx);
@@ -225,10 +228,9 @@ pub fn run<A: App>(
             (options.size.0 * scale) as i32,
             (options.size.1 * scale) as i32,
         )
-        .style(WS_OVERLAPPEDWINDOW as u32)
         // Everything is drawn through DirectComposition: no GDI surface under it (it would show
         // where frames are clear, in place of Mica).
-        .ex_style(WS_EX_NOREDIRECTIONBITMAP as u32)
+        .no_redirection_bitmap()
         .visible(false)
         .on_message(move |hwnd, message, wparam, lparam| {
             route(&handler, hwnd as isize, message, wparam, lparam, min)
@@ -305,7 +307,7 @@ fn route<A: App>(
     lparam: isize,
     min: (f32, f32),
 ) -> Option<isize> {
-    match message as i32 {
+    match message {
         WM_NCCALCSIZE => return window::nc_calc_size(handle, wparam, lparam),
         WM_GETMINMAXINFO => {
             window::min_size(handle, lparam, min);
@@ -318,7 +320,7 @@ fn route<A: App>(
         return None;
     };
     let shell = guard.as_mut()?;
-    let result = shell.message(message as i32, wparam, lparam);
+    let result = shell.message(message, wparam, lparam);
     shell.follow_focus();
     result
 }
@@ -623,7 +625,7 @@ impl<A: App> Shell<A> {
             return Ok(false);
         };
         if let Err(error) = renderer.resize(self.size.0, self.size.1, self.dpi as f32) {
-            if is_device_lost(&error) {
+            if is_device_lost(error.code()) {
                 self.renderer = None;
                 self.redraw = true;
                 return Ok(true);
@@ -632,7 +634,7 @@ impl<A: App> Shell<A> {
         }
         let drawn = match renderer.draw(frame, &self.ui, &self.text) {
             Ok(drawn) => drawn,
-            Err(error) if is_device_lost(&error) => {
+            Err(error) if is_device_lost(error.code()) => {
                 self.renderer = None;
                 self.redraw = true;
                 return Ok(true);
@@ -697,7 +699,7 @@ impl<A: App> Shell<A> {
         self.redraw = true;
     }
 
-    fn message(&mut self, message: i32, wparam: usize, lparam: isize) -> Option<isize> {
+    fn message(&mut self, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
         match message {
             WM_WAKE => {
                 self.drain();
@@ -732,7 +734,7 @@ impl<A: App> Shell<A> {
                 self.follow_gamepad();
                 None
             }
-            WM_SETTINGCHANGE if wparam == SPI_SETCLIENTAREAANIMATION as usize => {
+            WM_SETTINGCHANGE if wparam == SPI_SETCLIENTAREAANIMATION.0 as usize => {
                 self.animations_shown = window::animations_shown();
                 self.follow_play();
                 None
@@ -883,14 +885,14 @@ impl<A: App> Shell<A> {
                 self.redraw |= self.ui.show_tooltip();
                 Some(0)
             }
-            WM_KEYDOWN if self.edit_menu_key_down(wparam as i32) => Some(0),
-            WM_KEYDOWN if wparam as i32 == FIND_KEY && self.control() => {
+            WM_KEYDOWN if self.edit_menu_key_down(VIRTUAL_KEY(wparam as u16)) => Some(0),
+            WM_KEYDOWN if VIRTUAL_KEY(wparam as u16) == FIND_KEY && self.control() => {
                 self.focus_search();
                 Some(0)
             }
-            WM_KEYDOWN if self.edit_key(wparam as i32) => Some(0),
+            WM_KEYDOWN if self.edit_key(VIRTUAL_KEY(wparam as u16)) => Some(0),
             WM_KEYDOWN => {
-                let key = key_of(wparam as i32, self.shift())?;
+                let key = key_of(VIRTUAL_KEY(wparam as u16), self.shift())?;
                 self.key(key);
                 Some(0)
             }
@@ -932,7 +934,7 @@ impl<A: App> Shell<A> {
                 Some(0)
             }
             WM_NCHITTEST => Some(self.hit_test(wparam, lparam)),
-            WM_SETCURSOR if (lparam & 0xFFFF) as i32 == HTCLIENT => self.set_cursor(),
+            WM_SETCURSOR if (lparam & 0xFFFF) as u32 == HTCLIENT => self.set_cursor(),
             WM_NCMOUSEMOVE if is_caption_button(wparam) => {
                 self.track_leave(true);
                 let (px, py) = window::client_point(self.hwnd, lparam);
@@ -1001,13 +1003,13 @@ impl<A: App> Shell<A> {
 
     fn shift(&self) -> bool {
         // SAFETY: a plain query of the keyboard state.
-        let state = unsafe { GetKeyState(VK_SHIFT) };
+        let state = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) };
         state < 0
     }
 
     fn control(&self) -> bool {
         // SAFETY: a plain query of the keyboard state.
-        let state = unsafe { GetKeyState(VK_CONTROL) };
+        let state = unsafe { GetKeyState(i32::from(VK_CONTROL.0)) };
         state < 0
     }
 
@@ -1044,7 +1046,7 @@ impl<A: App> Shell<A> {
         };
         let mut track = TRACKMOUSEEVENT {
             cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-            dwFlags: flags as u32,
+            dwFlags: flags,
             hwndTrack: hwnd(self.hwnd),
             dwHoverTime: 0,
         };
@@ -1084,8 +1086,6 @@ impl<A: App> Shell<A> {
     /// over a text box.
     fn set_cursor(&self) -> Option<isize> {
         let frame = self.frame.as_ref()?;
-        // IDC_SIZEWE and IDC_IBEAM are resource numbers, declared as narrow strings in these
-        // bindings.
         let resource = if self.ui.resize_cursor(frame) {
             IDC_SIZEWE
         } else if self.ui.edit_menu.is_none()
@@ -1095,11 +1095,11 @@ impl<A: App> Shell<A> {
         } else {
             return None;
         };
-        let name = windows::core::PCWSTR(resource.0.cast());
         // SAFETY: a system cursor; no module.
-        let cursor = unsafe { LoadCursorW(None, name) };
-        // SAFETY: shows a system cursor, which needs no freeing.
-        unsafe { SetCursor(Some(cursor)) };
+        if let Ok(cursor) = unsafe { LoadCursorW(None, resource) } {
+            // SAFETY: shows a system cursor, which needs no freeing.
+            unsafe { SetCursor(Some(cursor)) };
+        }
         Some(1)
     }
 
@@ -1241,7 +1241,7 @@ fn is_caption_button(hit: usize) -> bool {
         .any(|code| *code as usize == hit)
 }
 
-fn key_of(key: i32, shift: bool) -> Option<Key> {
+fn key_of(key: VIRTUAL_KEY, shift: bool) -> Option<Key> {
     Some(match key {
         VK_TAB => Key::Tab { shift },
         VK_RETURN => Key::Enter,
@@ -1261,23 +1261,16 @@ fn key_of(key: i32, shift: bool) -> Option<Key> {
 
 /// The paths of a `WM_DROPFILES`; the drop's handle is released.
 fn dropped_paths(wparam: usize) -> Vec<PathBuf> {
-    let drop = wparam as HDROP;
+    let drop = HDROP(wparam as *mut _);
     // SAFETY: index 0xFFFFFFFF asks for the count; no buffer.
-    let count = unsafe { DragQueryFileW(drop, u32::MAX, None, 0) };
+    let count = unsafe { DragQueryFileW(drop, u32::MAX, None) };
     let mut paths = Vec::new();
     for index in 0..count {
         // SAFETY: a valid index; no buffer asks for the length.
-        let length = unsafe { DragQueryFileW(drop, index, None, 0) } as usize;
+        let length = unsafe { DragQueryFileW(drop, index, None) } as usize;
         let mut buffer = vec![0u16; length + 1];
-        // SAFETY: `buffer` holds the path and its terminator, as its length says.
-        let copied = unsafe {
-            DragQueryFileW(
-                drop,
-                index,
-                Some(PWSTR(buffer.as_mut_ptr())),
-                buffer.len() as u32,
-            )
-        } as usize;
+        // SAFETY: `buffer` holds the path and its terminator.
+        let copied = unsafe { DragQueryFileW(drop, index, Some(&mut buffer)) } as usize;
         // As Windows wrote it: a path need not be valid Unicode.
         paths.push(PathBuf::from(OsString::from_wide(
             &buffer[..copied.min(length)],
@@ -1288,16 +1281,6 @@ fn dropped_paths(wparam: usize) -> Vec<PathBuf> {
     paths
 }
 
-/// Whether `error` indicates the Direct3D / Direct2D device was removed or reset (TDR, monitor
-/// sleep/wake, driver update), so dropping and recreating the renderer recovers cleanly.
-fn is_device_lost(error: &windows_core::Error) -> bool {
-    // DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, D2DERR_RECREATE_TARGET.
-    matches!(
-        error.code().0 as u32,
-        0x887A_0005 | 0x887A_0007 | 0x8899_000C
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1305,11 +1288,15 @@ mod tests {
 
     #[test]
     fn recognizes_dxgi_and_d2d_device_lost_errors() {
-        for code in [0x887A_0005u32, 0x887A_0007, 0x8899_000C] {
-            let err = windows_core::Error::from_hresult(HRESULT(code as i32));
-            assert!(is_device_lost(&err), "0x{code:08X}");
+        for code in [
+            0x887A_0005u32,
+            0x887A_0006,
+            0x887A_0007,
+            0x887A_0020,
+            0x8899_000C,
+        ] {
+            assert!(is_device_lost(HRESULT(code as i32)), "0x{code:08X}");
         }
-        let other = windows_core::Error::from_hresult(HRESULT(0x8007_000E_u32 as i32));
-        assert!(!is_device_lost(&other));
+        assert!(!is_device_lost(HRESULT(0x8007_000E_u32 as i32)));
     }
 }

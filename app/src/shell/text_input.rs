@@ -23,15 +23,21 @@
 //!   composition left unfinished when the box loses the keyboard is cancelled.
 
 use std::time::Instant;
-use windows::Win32::{
-    CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, CPS_CANCEL, DefWindowProcW,
-    GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, GetCaretBlinkTime, GetDoubleClickTime,
-    GetSystemMetricsForDpi, HIMC, HWND, IACE_DEFAULT, ISC_SHOWUICOMPOSITIONWINDOW,
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
+use windows::Win32::UI::Input::Ime::{
+    CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, CPS_CANCEL, GCS_COMPSTR, GCS_CURSORPOS,
+    GCS_RESULTSTR, HIMC, IACE_DEFAULT, IME_COMPOSITION_STRING, ISC_SHOWUICOMPOSITIONWINDOW,
     ImmAssociateContextEx, ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME,
-    ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow, KillTimer,
-    NI_COMPOSITIONSTR, POINT, RECT, SM_CXDOUBLECLK, SM_CYDOUBLECLK, SetTimer, VK_BACK, VK_DELETE,
-    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN,
-    VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+    ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow, NI_COMPOSITIONSTR,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetDoubleClickTime, VIRTUAL_KEY, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
+    VK_INSERT, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DefWindowProcW, GetCaretBlinkTime, KillTimer, SM_CXDOUBLECLK, SM_CYDOUBLECLK, SetTimer,
+    WM_IME_SETCONTEXT,
 };
 
 use super::window::hwnd;
@@ -66,8 +72,8 @@ pub enum EditAction {
 /// What `key` (a virtual-key code) does to a text box with Ctrl and Shift as given; `None` for a
 /// key that isn't the box's (Tab, Enter and Escape are handled apart; letters are typed through
 /// `WM_CHAR`).
-pub fn edit_action(key: i32, ctrl: bool, shift: bool) -> Option<EditAction> {
-    let letter = |c: u8| key == i32::from(c);
+pub fn edit_action(key: VIRTUAL_KEY, ctrl: bool, shift: bool) -> Option<EditAction> {
+    let letter = |c: u8| key.0 == u16::from(c);
     let by_word = |plain: Motion, word: Motion| if ctrl { word } else { plain };
     Some(match key {
         VK_LEFT => EditAction::Move(by_word(Motion::Left, Motion::WordLeft), shift),
@@ -167,13 +173,13 @@ impl ImeContext {
     fn of(window: HWND) -> Option<Self> {
         // SAFETY: a plain query of our own window's input context, released by `drop`.
         let context = unsafe { ImmGetContext(window) };
-        (!context.is_null()).then_some(Self { window, context })
+        (!context.is_invalid()).then_some(Self { window, context })
     }
 
     /// The composition's string of kind `which` (`GCS_COMPSTR`, `GCS_RESULTSTR`).
-    fn string(&self, which: i32) -> String {
+    fn string(&self, which: IME_COMPOSITION_STRING) -> String {
         // SAFETY: asks for the size in bytes only (no buffer).
-        let bytes = unsafe { ImmGetCompositionStringW(self.context, which as u32, None, 0) };
+        let bytes = unsafe { ImmGetCompositionStringW(self.context, which, None, 0) };
         let Ok(bytes) = usize::try_from(bytes) else {
             return String::new();
         };
@@ -182,7 +188,7 @@ impl ImeContext {
         let copied = unsafe {
             ImmGetCompositionStringW(
                 self.context,
-                which as u32,
+                which,
                 Some(buffer.as_mut_ptr().cast()),
                 bytes as u32,
             )
@@ -194,8 +200,7 @@ impl ImeContext {
     /// The IME's cursor in its composition, in UTF-16 units.
     fn cursor(&self) -> usize {
         // SAFETY: GCS_CURSORPOS answers with the position itself.
-        let cursor =
-            unsafe { ImmGetCompositionStringW(self.context, GCS_CURSORPOS as u32, None, 0) };
+        let cursor = unsafe { ImmGetCompositionStringW(self.context, GCS_CURSORPOS, None, 0) };
         usize::try_from(cursor).unwrap_or(0)
     }
 
@@ -206,16 +211,16 @@ impl ImeContext {
             x: caret.left,
             y: caret.bottom,
         };
-        let mut candidates = CANDIDATEFORM {
+        let candidates = CANDIDATEFORM {
             dwIndex: 0,
-            dwStyle: CFS_EXCLUDE as u32,
+            dwStyle: CFS_EXCLUDE,
             ptCurrentPos: point,
             rcArea: caret,
         };
         // SAFETY: a valid form for our window's context, read during the call.
-        let _ = unsafe { ImmSetCandidateWindow(self.context, &raw mut candidates) };
-        let mut composition = COMPOSITIONFORM {
-            dwStyle: CFS_POINT as u32,
+        let _ = unsafe { ImmSetCandidateWindow(self.context, &candidates) };
+        let composition = COMPOSITIONFORM {
+            dwStyle: CFS_POINT,
             ptCurrentPos: POINT {
                 x: caret.left,
                 y: caret.top,
@@ -223,14 +228,13 @@ impl ImeContext {
             rcArea: caret,
         };
         // SAFETY: as above.
-        let _ = unsafe { ImmSetCompositionWindow(self.context, &raw mut composition) };
+        let _ = unsafe { ImmSetCompositionWindow(self.context, &composition) };
     }
 
     /// Drops the composition being typed.
     fn cancel(&self) {
         // SAFETY: a plain notification to our window's context.
-        let _ =
-            unsafe { ImmNotifyIME(self.context, NI_COMPOSITIONSTR as u32, CPS_CANCEL as u32, 0) };
+        let _ = unsafe { ImmNotifyIME(self.context, NI_COMPOSITIONSTR, CPS_CANCEL, 0) };
     }
 }
 
@@ -393,7 +397,7 @@ impl<A: App> Shell<A> {
         let flags = if target.is_some() { IACE_DEFAULT } else { 0 };
         // SAFETY: our own window; no context of ours (null) with IACE_DEFAULT gives it back its
         // default one, and with no flag leaves it none, so keys elsewhere don't compose.
-        let _ = unsafe { ImmAssociateContextEx(window, std::ptr::null_mut(), flags as u32) };
+        let _ = unsafe { ImmAssociateContextEx(window, HIMC::default(), flags) };
         if target.is_some() {
             self.restart_caret();
         } else {
@@ -426,7 +430,7 @@ impl<A: App> Shell<A> {
     }
 
     /// A key for the box with the keyboard. Returns whether the box took it.
-    pub(super) fn edit_key(&mut self, key: i32) -> bool {
+    pub(super) fn edit_key(&mut self, key: VIRTUAL_KEY) -> bool {
         let Some(id) = self.edit_target() else {
             return false;
         };
@@ -718,7 +722,7 @@ impl<A: App> Shell<A> {
 
     /// A key while the menu is open: ↑↓ Home End move, Enter and Space pick, Escape and Tab
     /// close; any other key closes it and goes on. Returns whether the menu took the key.
-    pub(super) fn edit_menu_key_down(&mut self, key: i32) -> bool {
+    pub(super) fn edit_menu_key_down(&mut self, key: VIRTUAL_KEY) -> bool {
         let Some(menu) = &mut self.ui.edit_menu else {
             return false;
         };
@@ -752,11 +756,12 @@ impl<A: App> Shell<A> {
         unsafe {
             DefWindowProcW(
                 hwnd(self.hwnd),
-                windows::Win32::WM_IME_SETCONTEXT as u32,
-                wparam,
-                lparam,
+                WM_IME_SETCONTEXT,
+                WPARAM(wparam),
+                LPARAM(lparam),
             )
         }
+        .0
     }
 
     /// Places the IME's candidate list at the caret of the box with the keyboard.
@@ -786,7 +791,7 @@ impl<A: App> Shell<A> {
         let Some(context) = ImeContext::of(hwnd(self.hwnd)) else {
             return;
         };
-        if flags & GCS_RESULTSTR as isize != 0 {
+        if flags & GCS_RESULTSTR.0 as isize != 0 {
             let result = context.string(GCS_RESULTSTR);
             self.ui.composition = None;
             let typed = self
@@ -798,7 +803,7 @@ impl<A: App> Shell<A> {
                 self.edit_changed(id, text);
             }
         }
-        if flags & GCS_COMPSTR as isize != 0 {
+        if flags & GCS_COMPSTR.0 as isize != 0 {
             let text = context.string(GCS_COMPSTR);
             let cursor = byte_offset(&text, context.cursor());
             self.ui.composition = (!text.is_empty()).then_some(Composition { id, text, cursor });
@@ -824,7 +829,7 @@ mod tests {
     #[test]
     fn keys_map_to_what_a_text_box_does() {
         use EditAction::*;
-        let key = |code: u8| i32::from(code);
+        let key = |code: u8| VIRTUAL_KEY(u16::from(code));
         assert_eq!(
             edit_action(VK_LEFT, false, false),
             Some(Move(Motion::Left, false))

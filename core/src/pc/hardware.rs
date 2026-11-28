@@ -23,13 +23,16 @@
 
 use super::smbios::{self, MemoryModule};
 use crate::{Error, Result};
-use windows::Win32::{
-    ALL_PROCESSOR_GROUPS, DISPLAY_DEVICEW, DRIVE_FIXED, EnumDisplayDevicesW,
-    GetActiveProcessorCount, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW,
-    GetLogicalProcessorInformationEx, GetVolumeInformationW, GlobalMemoryStatusEx, MEMORYSTATUSEX,
-    RelationProcessorCore,
+use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
+use windows::Win32::Storage::FileSystem::{
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
 };
-use windows::core::{HSTRING, PCWSTR, PWSTR};
+use windows::Win32::System::SystemInformation::{
+    GetLogicalProcessorInformationEx, GlobalMemoryStatusEx, MEMORYSTATUSEX, RelationProcessorCore,
+};
+use windows::Win32::System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount};
+use windows::Win32::System::WindowsProgramming::DRIVE_FIXED;
+use windows::core::{HSTRING, PCWSTR};
 use windows_registry::{Key, LOCAL_MACHINE};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,7 +133,7 @@ pub(super) fn cpu() -> Result<Cpu> {
         .get_string("ProcessorNameString")
         .map_or_else(|_| "Unknown processor".to_owned(), |name| collapse(&name));
     // SAFETY: no pointers; counts the processors of every group.
-    let threads = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS as u16) };
+    let threads = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
     Ok(Cpu {
         name,
         cores: physical_cores(),
@@ -157,7 +160,7 @@ fn physical_cores() -> u32 {
             &mut length,
         )
     };
-    if !read.as_bool() {
+    if read.is_err() {
         return 0;
     }
     let bytes: Vec<u8> = buffer.iter().flat_map(|word| word.to_le_bytes()).collect();
@@ -325,9 +328,7 @@ pub(super) fn memory() -> Result<Memory> {
         ..Default::default()
     };
     // SAFETY: `status` is initialized with its size set.
-    unsafe { GlobalMemoryStatusEx(&mut status) }
-        .ok()
-        .map_err(Error::windows("The memory's size"))?;
+    unsafe { GlobalMemoryStatusEx(&mut status) }.map_err(Error::windows("The memory's size"))?;
     Ok(Memory {
         total: status.ullTotalPhys,
         available: status.ullAvailPhys,
@@ -386,16 +387,15 @@ pub(crate) fn windows_name(product: &str, build: &str, display_version: &str) ->
 
 pub(super) fn drives() -> Result<Vec<Drive>> {
     // SAFETY: no buffer: asks for the length the list needs.
-    let needed = unsafe { GetLogicalDriveStringsW(0, None) };
+    let needed = unsafe { GetLogicalDriveStringsW(None) };
     if needed == 0 {
         return Err(Error::windows("The drives")(
             windows::core::Error::from_thread(),
         ));
     }
     let mut buffer = vec![0u16; needed as usize + 1];
-    // SAFETY: `buffer` holds `buffer.len()` characters, the size given.
-    let written =
-        unsafe { GetLogicalDriveStringsW(buffer.len() as u32, Some(PWSTR(buffer.as_mut_ptr()))) };
+    // SAFETY: `buffer` holds `buffer.len()` characters.
+    let written = unsafe { GetLogicalDriveStringsW(Some(&mut buffer)) };
     let list = &buffer[..(written as usize).min(buffer.len())];
     Ok(list
         .split(|&c| c == 0)
@@ -408,37 +408,26 @@ pub(super) fn drives() -> Result<Vec<Drive>> {
 fn drive(root: &str) -> Option<Drive> {
     let path = HSTRING::from(root);
     // SAFETY: a null-terminated path.
-    if unsafe { GetDriveTypeW(&path) } != DRIVE_FIXED as u32 {
+    if unsafe { GetDriveTypeW(&path) } != DRIVE_FIXED {
         return None;
     }
     let (mut free, mut total) = (0u64, 0u64);
-    // SAFETY: a null-terminated path and two u64s for the ULARGE_INTEGERs.
-    unsafe {
-        GetDiskFreeSpaceExW(
-            &path,
-            Some((&raw mut free).cast()),
-            Some((&raw mut total).cast()),
-            None,
-        )
-    }
-    .ok()
-    .ok()?;
+    // SAFETY: a null-terminated path and two valid out-pointers.
+    unsafe { GetDiskFreeSpaceExW(&path, Some(&mut free), Some(&mut total), None) }.ok()?;
     let mut label = [0u16; 261];
     let mut file_system = [0u16; 261];
-    // SAFETY: a null-terminated path and two buffers of the sizes given; the rest is not asked.
+    // SAFETY: a null-terminated path and two buffers; the rest is not asked.
     let named = unsafe {
         GetVolumeInformationW(
             &path,
-            Some(PWSTR(label.as_mut_ptr())),
-            label.len() as u32,
+            Some(&mut label),
             None,
             None,
             None,
-            Some(PWSTR(file_system.as_mut_ptr())),
-            file_system.len() as u32,
+            Some(&mut file_system),
         )
     };
-    let (label, file_system) = if named.as_bool() {
+    let (label, file_system) = if named.is_ok() {
         (wide(&label), wide(&file_system))
     } else {
         (String::new(), String::new())

@@ -25,73 +25,37 @@
 
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
-use windows::Win32::{
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::System::Com::SAFEARRAY;
+use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement};
+use windows::Win32::System::Variant::{VARIANT, VT_I4};
+use windows::Win32::UI::Accessibility::{
     ExpandCollapseState, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
-    ExpandCollapseState_LeafNode, HWND, IExpandCollapseProvider, IExpandCollapseProvider_Impl,
+    ExpandCollapseState_LeafNode, IExpandCollapseProvider, IExpandCollapseProvider_Impl,
     IInvokeProvider, IInvokeProvider_Impl, IRangeValueProvider, IRangeValueProvider_Impl,
     IRawElementProviderFragment, IRawElementProviderFragment_Impl, IRawElementProviderFragmentRoot,
     IRawElementProviderFragmentRoot_Impl, IRawElementProviderSimple,
     IRawElementProviderSimple_Impl, ISelectionItemProvider, ISelectionItemProvider_Impl,
     IToggleProvider, IToggleProvider_Impl, IValueProvider, IValueProvider_Impl, NavigateDirection,
     NavigateDirection_FirstChild, NavigateDirection_LastChild, NavigateDirection_NextSibling,
-    NavigateDirection_Parent, NavigateDirection_PreviousSibling, PATTERNID, PROPERTYID,
-    PostMessageW, ProviderOptions, ProviderOptions_ServerSideProvider,
-    ProviderOptions_UseComThreading, SAFEARRAY, SafeArrayCreateVector, SafeArrayDestroy,
-    SafeArrayPutElement, ToggleState, ToggleState_Off, ToggleState_On,
-    UIA_AutomationFocusChangedEventId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
-    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_EditControlTypeId,
-    UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId,
-    UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsContentElementPropertyId,
-    UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId,
-    UIA_IsOffscreenPropertyId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
-    UIA_NamePropertyId, UIA_RangeValuePatternId, UIA_SelectionItemPatternId,
-    UIA_SliderControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
-    UIA_ValuePatternId, UiaAppendRuntimeId, UiaHostProviderFromHwnd, UiaRaiseAutomationEvent,
-    UiaRect, UiaReturnRawElementProvider, UiaRootObjectId, VARENUM, VARIANT, VT_BOOL, VT_BSTR,
-    VT_I4, WM_APP, tagVARIANT_0, tagVARIANT_0_0, tagVARIANT_0_0_0,
+    NavigateDirection_Parent, NavigateDirection_PreviousSibling, ProviderOptions,
+    ProviderOptions_ServerSideProvider, ProviderOptions_UseComThreading, ToggleState,
+    ToggleState_Off, ToggleState_On, UIA_AutomationFocusChangedEventId, UIA_ButtonControlTypeId,
+    UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
+    UIA_EditControlTypeId, UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId,
+    UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
+    UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId,
+    UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId, UIA_ListItemControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID,
+    UIA_RangeValuePatternId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId, UIA_ValuePatternId,
+    UiaAppendRuntimeId, UiaHostProviderFromHwnd, UiaRaiseAutomationEvent, UiaRect,
+    UiaReturnRawElementProvider, UiaRootObjectId,
 };
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::{
     BOOL, BSTR, ComObjectInterface, Error, HRESULT, IUnknown, Interface, PCWSTR, Result, implement,
 };
-
-/// A VARIANT holding `value` as `vt` (the raw union, built without unsafe).
-fn variant(vt: VARENUM, value: tagVARIANT_0_0_0) -> VARIANT {
-    VARIANT {
-        Anonymous: tagVARIANT_0 {
-            Anonymous: std::mem::ManuallyDrop::new(tagVARIANT_0_0 {
-                vt: vt as u16,
-                wReserved1: 0,
-                wReserved2: 0,
-                wReserved3: 0,
-                Anonymous: value,
-            }),
-        },
-    }
-}
-
-fn variant_i32(value: i32) -> VARIANT {
-    variant(VT_I4, tagVARIANT_0_0_0 { lVal: value })
-}
-
-fn variant_bool(value: bool) -> VARIANT {
-    // VARIANT_TRUE is -1.
-    variant(
-        VT_BOOL,
-        tagVARIANT_0_0_0 {
-            boolVal: if value { -1 } else { 0 },
-        },
-    )
-}
-
-/// UI Automation takes the string with the VARIANT and frees it.
-fn variant_str(value: &str) -> VARIANT {
-    variant(
-        VT_BSTR,
-        tagVARIANT_0_0_0 {
-            bstrVal: std::mem::ManuallyDrop::new(BSTR::from(value)),
-        },
-    )
-}
 
 use super::el::{El, Font, Kind, Rect, Role};
 use super::input::Frame;
@@ -99,7 +63,7 @@ use super::layout::Placed;
 
 /// Posted to the window when UI Automation acts on an element: `wparam` is an `Action`,
 /// `lparam` the element's id.
-pub const WM_UIA_ACTION: i32 = WM_APP + 2;
+pub const WM_UIA_ACTION: u32 = WM_APP + 2;
 
 /// What UI Automation asked an element to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +93,9 @@ impl Action {
         .find(|action| *action as usize == value & 0xFF)
     }
 }
+
+/// UIA_E_ELEMENTNOTENABLED: the element is disabled.
+const ELEMENT_NOT_ENABLED: HRESULT = HRESULT(0x8004_0200_u32 as i32);
 
 /// UIA_E_ELEMENTNOTAVAILABLE: the element is gone from the window.
 const ELEMENT_NOT_AVAILABLE: HRESULT = HRESULT(0x8004_0201_u32 as i32);
@@ -311,10 +278,10 @@ impl Shared {
         // the call fail, which is ignored.
         let _ = unsafe {
             PostMessageW(
-                Some(self.hwnd as HWND),
-                WM_UIA_ACTION as u32,
-                action as usize | (value as usize) << 8,
-                id as isize,
+                Some(HWND(self.hwnd as *mut _)),
+                WM_UIA_ACTION,
+                WPARAM(action as usize | (value as usize) << 8),
+                LPARAM(id as isize),
             )
         };
     }
@@ -388,7 +355,9 @@ impl Uia {
         }
         // SAFETY: passing wParam=0, lParam=0, el=None is Microsoft's documented teardown call for
         // disconnecting server-side UIA providers when `hwnd` is destroyed.
-        let _ = unsafe { UiaReturnRawElementProvider(hwnd as HWND, 0, 0, None) };
+        let _ = unsafe {
+            UiaReturnRawElementProvider(HWND(hwnd as *mut _), WPARAM(0), LPARAM(0), None)
+        };
     }
 
     /// The text SetValue gave text box `id` (`Action::SetText`), taken once.
@@ -440,9 +409,15 @@ impl Uia {
             return None;
         }
         // SAFETY: the window's own handle and the message's parameters, with a live provider.
-        let result =
-            unsafe { UiaReturnRawElementProvider(hwnd as HWND, wparam, lparam, &self.root) };
-        Some(result)
+        let result = unsafe {
+            UiaReturnRawElementProvider(
+                HWND(hwnd as *mut _),
+                WPARAM(wparam),
+                LPARAM(lparam),
+                &self.root,
+            )
+        };
+        Some(result.0)
     }
 
     /// Whether a `WM_GETOBJECT` `lparam` asks for the UI Automation fragment root.
@@ -485,11 +460,11 @@ impl IRawElementProviderSimple_Impl for Root_Impl {
         Ok(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading)
     }
 
-    fn GetPatternProvider(&self, _pattern: PATTERNID) -> Result<IUnknown> {
+    fn GetPatternProvider(&self, _pattern: UIA_PATTERN_ID) -> Result<IUnknown> {
         Err(Error::empty())
     }
 
-    fn GetPropertyValue(&self, _property: PROPERTYID) -> Result<VARIANT> {
+    fn GetPropertyValue(&self, _property: UIA_PROPERTY_ID) -> Result<VARIANT> {
         // The window's own name and type come from its host provider.
         Ok(VARIANT::default())
     }
@@ -520,7 +495,7 @@ impl IRawElementProviderFragment_Impl for Root_Impl {
         Ok(std::ptr::null_mut())
     }
 
-    fn get_BoundingRectangle(&self) -> Result<UiaRect> {
+    fn BoundingRectangle(&self) -> Result<UiaRect> {
         // The host provider gives the window's.
         Ok(UiaRect::default())
     }
@@ -529,8 +504,8 @@ impl IRawElementProviderFragment_Impl for Root_Impl {
         Ok(std::ptr::null_mut())
     }
 
-    fn SetFocus(&self) -> HRESULT {
-        HRESULT(0)
+    fn SetFocus(&self) -> Result<()> {
+        Ok(())
     }
 
     fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
@@ -593,10 +568,8 @@ impl Node_Impl {
 }
 
 fn host_of(hwnd: isize) -> Result<IRawElementProviderSimple> {
-    let mut host = None;
-    // SAFETY: `hwnd` is a window of this process and `host` a valid out-pointer.
-    unsafe { UiaHostProviderFromHwnd(hwnd as HWND, &mut host) }.ok()?;
-    host.ok_or_else(Error::empty)
+    // SAFETY: `hwnd` is a window of this process.
+    unsafe { UiaHostProviderFromHwnd(HWND(hwnd as *mut _)) }
 }
 
 impl IRawElementProviderSimple_Impl for Node_Impl {
@@ -604,7 +577,7 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
         Ok(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading)
     }
 
-    fn GetPatternProvider(&self, pattern: PATTERNID) -> Result<IUnknown> {
+    fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> {
         let node = self.node()?;
         let supported = match node.role {
             Role::Button | Role::MenuItem => pattern == UIA_InvokePatternId,
@@ -641,29 +614,32 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
         Ok(unknown)
     }
 
-    fn GetPropertyValue(&self, property: PROPERTYID) -> Result<VARIANT> {
+    fn GetPropertyValue(&self, property: UIA_PROPERTY_ID) -> Result<VARIANT> {
         let node = self.node()?;
         let focus = self.shared.with(|tree| tree.focus);
         Ok(match property {
-            UIA_ControlTypePropertyId => variant_i32(match node.role {
-                Role::Button => UIA_ButtonControlTypeId,
-                Role::ListItem | Role::GridItem => UIA_ListItemControlTypeId,
-                Role::Tab => UIA_TabItemControlTypeId,
-                Role::CheckBox => UIA_CheckBoxControlTypeId,
-                Role::ComboBox => UIA_ComboBoxControlTypeId,
-                Role::Edit => UIA_EditControlTypeId,
-                Role::Group => UIA_GroupControlTypeId,
-                Role::Slider => UIA_SliderControlTypeId,
-                Role::MenuItem => UIA_MenuItemControlTypeId,
-                Role::Text | Role::None => UIA_TextControlTypeId,
-            }),
-            UIA_NamePropertyId => variant_str(&node.name),
-            UIA_HelpTextPropertyId if !node.help.is_empty() => variant_str(&node.help),
-            UIA_IsEnabledPropertyId => variant_bool(node.enabled),
-            UIA_IsKeyboardFocusablePropertyId => variant_bool(node.focusable && node.enabled),
-            UIA_HasKeyboardFocusPropertyId => variant_bool(focus == Some(node.id)),
-            UIA_IsOffscreenPropertyId => variant_bool(node.offscreen),
-            UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId => variant_bool(true),
+            UIA_ControlTypePropertyId => VARIANT::from(
+                match node.role {
+                    Role::Button => UIA_ButtonControlTypeId,
+                    Role::ListItem | Role::GridItem => UIA_ListItemControlTypeId,
+                    Role::Tab => UIA_TabItemControlTypeId,
+                    Role::CheckBox => UIA_CheckBoxControlTypeId,
+                    Role::ComboBox => UIA_ComboBoxControlTypeId,
+                    Role::Edit => UIA_EditControlTypeId,
+                    Role::Group => UIA_GroupControlTypeId,
+                    Role::Slider => UIA_SliderControlTypeId,
+                    Role::MenuItem => UIA_MenuItemControlTypeId,
+                    Role::Text | Role::None => UIA_TextControlTypeId,
+                }
+                .0,
+            ),
+            UIA_NamePropertyId => VARIANT::from(node.name.as_str()),
+            UIA_HelpTextPropertyId if !node.help.is_empty() => VARIANT::from(node.help.as_str()),
+            UIA_IsEnabledPropertyId => VARIANT::from(node.enabled),
+            UIA_IsKeyboardFocusablePropertyId => VARIANT::from(node.focusable && node.enabled),
+            UIA_HasKeyboardFocusPropertyId => VARIANT::from(focus == Some(node.id)),
+            UIA_IsOffscreenPropertyId => VARIANT::from(node.offscreen),
+            UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId => VARIANT::from(true),
             _ => VARIANT::default(),
         })
     }
@@ -696,10 +672,14 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
     }
 
     fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
-        let parts = [UiaAppendRuntimeId, self.id as i32, (self.id >> 32) as i32];
+        let parts = [
+            UiaAppendRuntimeId as i32,
+            self.id as i32,
+            (self.id >> 32) as i32,
+        ];
         // SAFETY: a one-dimensional array of 3 four-byte integers; freed by `guard` on error or by
         // UI Automation once returned.
-        let array = unsafe { SafeArrayCreateVector(VT_I4 as u16, 0, parts.len() as u32) };
+        let array = unsafe { SafeArrayCreateVector(VT_I4, 0, parts.len() as u32) };
         if array.is_null() {
             return Err(Error::from_hresult(HRESULT(0x8007_000E_u32 as i32)));
         }
@@ -707,13 +687,12 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
         for (index, part) in parts.iter().enumerate() {
             let index = index as i32;
             // SAFETY: `index` is inside the array just created, which holds 4-byte integers.
-            unsafe { SafeArrayPutElement(guard.0, &index, std::ptr::from_ref(part).cast()) }
-                .ok()?;
+            unsafe { SafeArrayPutElement(guard.0, &index, std::ptr::from_ref(part).cast()) }?;
         }
         Ok(guard.into_raw())
     }
 
-    fn get_BoundingRectangle(&self) -> Result<UiaRect> {
+    fn BoundingRectangle(&self) -> Result<UiaRect> {
         let node = self.node()?;
         if node.offscreen {
             return Ok(UiaRect::default());
@@ -725,15 +704,13 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
         Ok(std::ptr::null_mut())
     }
 
-    fn SetFocus(&self) -> HRESULT {
-        match self.node() {
-            Ok(node) if node.enabled => {
-                self.shared.post(Action::Focus, self.id);
-                HRESULT(0)
-            }
-            Ok(_) => HRESULT(0x8004_0200_u32 as i32),
-            Err(error) => error.code(),
+    fn SetFocus(&self) -> Result<()> {
+        let node = self.node()?;
+        if !node.enabled {
+            return Err(Error::from_hresult(ELEMENT_NOT_ENABLED));
         }
+        self.shared.post(Action::Focus, self.id);
+        Ok(())
     }
 
     fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
@@ -745,27 +722,25 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
 }
 
 impl IInvokeProvider_Impl for Node_Impl {
-    fn Invoke(&self) -> HRESULT {
-        match self.node() {
-            Ok(node) if node.enabled => {
-                self.shared.post(Action::Invoke, self.id);
-                HRESULT(0)
-            }
-            Ok(_) => HRESULT(0x8004_0200_u32 as i32),
-            Err(error) => error.code(),
+    fn Invoke(&self) -> Result<()> {
+        let node = self.node()?;
+        if !node.enabled {
+            return Err(Error::from_hresult(ELEMENT_NOT_ENABLED));
         }
+        self.shared.post(Action::Invoke, self.id);
+        Ok(())
     }
 }
 
 impl ISelectionItemProvider_Impl for Node_Impl {
-    fn Select(&self) -> HRESULT {
+    fn Select(&self) -> Result<()> {
         IInvokeProvider_Impl::Invoke(self)
     }
-    fn AddToSelection(&self) -> HRESULT {
+    fn AddToSelection(&self) -> Result<()> {
         IInvokeProvider_Impl::Invoke(self)
     }
-    fn RemoveFromSelection(&self) -> HRESULT {
-        HRESULT(0)
+    fn RemoveFromSelection(&self) -> Result<()> {
+        Ok(())
     }
     fn IsSelected(&self) -> Result<BOOL> {
         Ok(self.node()?.selected.into())
@@ -776,7 +751,7 @@ impl ISelectionItemProvider_Impl for Node_Impl {
 }
 
 impl IToggleProvider_Impl for Node_Impl {
-    fn Toggle(&self) -> HRESULT {
+    fn Toggle(&self) -> Result<()> {
         IInvokeProvider_Impl::Invoke(self)
     }
     fn ToggleState(&self) -> Result<ToggleState> {
@@ -789,24 +764,18 @@ impl IToggleProvider_Impl for Node_Impl {
 }
 
 impl IExpandCollapseProvider_Impl for Node_Impl {
-    fn Expand(&self) -> HRESULT {
-        match self.node() {
-            Ok(node) if node.enabled => {
-                self.shared.post(Action::Expand, self.id);
-                HRESULT(0)
-            }
-            Ok(_) => HRESULT(0x8004_0200_u32 as i32),
-            Err(error) => error.code(),
+    fn Expand(&self) -> Result<()> {
+        let node = self.node()?;
+        if !node.enabled {
+            return Err(Error::from_hresult(ELEMENT_NOT_ENABLED));
         }
+        self.shared.post(Action::Expand, self.id);
+        Ok(())
     }
-    fn Collapse(&self) -> HRESULT {
-        match self.node() {
-            Ok(_) => {
-                self.shared.post(Action::Collapse, self.id);
-                HRESULT(0)
-            }
-            Err(error) => error.code(),
-        }
+    fn Collapse(&self) -> Result<()> {
+        let _ = self.node()?;
+        self.shared.post(Action::Collapse, self.id);
+        Ok(())
     }
     fn ExpandCollapseState(&self) -> Result<ExpandCollapseState> {
         let node = self.node()?;
@@ -824,23 +793,23 @@ const INVALID_OPERATION: HRESULT = HRESULT(0x8013_1509_u32 as i32);
 impl IValueProvider_Impl for Node_Impl {
     /// A text box takes the text as if typed over its own (`Action::SetText`); a drop-down's
     /// item is picked through ExpandCollapse instead.
-    fn SetValue(&self, value: &PCWSTR) -> HRESULT {
+    fn SetValue(&self, value: &PCWSTR) -> Result<()> {
         let editable = self
             .node()
             .is_ok_and(|node| node.role == Role::Edit && node.enabled);
         if !editable {
-            return INVALID_OPERATION;
+            return Err(Error::from_hresult(INVALID_OPERATION));
         }
         // SAFETY: UI Automation passes a valid, null-terminated wide string for the call.
         let Ok(text) = (unsafe { value.to_string() }) else {
-            return INVALID_OPERATION;
+            return Err(Error::from_hresult(INVALID_OPERATION));
         };
         match self.shared.texts.lock() {
             Ok(mut texts) => texts.push((self.id, text)),
             Err(poisoned) => poisoned.into_inner().push((self.id, text)),
         }
         self.shared.post(Action::SetText, self.id);
-        HRESULT(0)
+        Ok(())
     }
     fn Value(&self) -> Result<BSTR> {
         let node = self.node()?;
@@ -863,20 +832,20 @@ impl Node_Impl {
 
 impl IRangeValueProvider_Impl for Node_Impl {
     /// Like dragging the slider there and letting go.
-    fn SetValue(&self, value: f64) -> HRESULT {
-        match self.node() {
-            Ok(node) if node.enabled => match node.range {
-                Some((_, min, max)) if value >= f64::from(min) && value <= f64::from(max) => {
-                    self.shared
-                        .post_value(Action::SetValue, self.id, value.round() as u32);
-                    HRESULT(0)
-                }
-                // E_INVALIDARG: outside the range.
-                Some(_) => HRESULT(0x8007_0057_u32 as i32),
-                None => INVALID_OPERATION,
-            },
-            Ok(_) => HRESULT(0x8004_0200_u32 as i32),
-            Err(error) => error.code(),
+    fn SetValue(&self, value: f64) -> Result<()> {
+        let node = self.node()?;
+        if !node.enabled {
+            return Err(Error::from_hresult(ELEMENT_NOT_ENABLED));
+        }
+        match node.range {
+            Some((_, min, max)) if value >= f64::from(min) && value <= f64::from(max) => {
+                self.shared
+                    .post_value(Action::SetValue, self.id, value.round() as u32);
+                Ok(())
+            }
+            // E_INVALIDARG: outside the range.
+            Some(_) => Err(Error::from_hresult(HRESULT(0x8007_0057_u32 as i32))),
+            None => Err(Error::from_hresult(INVALID_OPERATION)),
         }
     }
     fn Value(&self) -> Result<f64> {
