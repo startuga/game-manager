@@ -207,6 +207,9 @@ fn walk<M>(
                 items, selected, ..
             } => selected.and_then(|i| items.get(i)).cloned(),
             Kind::Slider { value, unit, .. } => Some(format!("{value}{unit}")),
+            Kind::Pad {
+                label: Some(text), ..
+            } => Some(text.to_string()),
             Kind::Edit { text, .. } => Some(text.clone()),
             _ => None,
         };
@@ -587,7 +590,10 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
                 pattern == UIA_ExpandCollapsePatternId || pattern == UIA_ValuePatternId
             }
             Role::Edit => pattern == UIA_ValuePatternId,
-            Role::Slider => pattern == UIA_RangeValuePatternId || pattern == UIA_ValuePatternId,
+            Role::Slider => {
+                (pattern == UIA_RangeValuePatternId && node.range.is_some())
+                    || (pattern == UIA_ValuePatternId && node.value.is_some())
+            }
             _ => false,
         };
         if !supported {
@@ -866,5 +872,43 @@ impl IRangeValueProvider_Impl for Node_Impl {
     }
     fn SmallChange(&self) -> Result<f64> {
         Ok(1.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::el::{El, Rect, col, pad};
+    use crate::ui::layout::{Layout, Measure};
+    use std::collections::HashMap;
+
+    struct ZeroMeasure;
+    impl Measure for ZeroMeasure {
+        fn text(&self, _spec: &crate::ui::el::TextSpec, _max_width: f32) -> (f32, f32) {
+            (0.0, 0.0)
+        }
+    }
+
+    #[test]
+    fn pad_with_value_exposes_slider_role_and_value_in_uia_snapshot() {
+        let root: El<()> = col([pad("hue", (0.6, 0.5), |_, _, _| {}, |_| ())
+            .horizontal_only()
+            .pad_value("217°")
+            .role(Role::Slider)
+            .name("Accent hue")
+            .size(200.0, 18.0)]);
+        let scrolls = HashMap::new();
+        let placed =
+            Layout::new(&ZeroMeasure, &scrolls).place(&root, Rect::new(0.0, 0.0, 300.0, 100.0));
+        let frame = Frame { root, placed };
+        let tree = snapshot(&frame, None, None);
+        let node = tree
+            .nodes
+            .iter()
+            .find(|n| n.name == "Accent hue")
+            .expect("pad node present");
+        assert_eq!(node.role, Role::Slider);
+        assert_eq!(node.value.as_deref(), Some("217°"));
+        assert_eq!(node.range, None);
     }
 }

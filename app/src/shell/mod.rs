@@ -64,7 +64,7 @@ pub mod instance;
 mod text_input;
 pub mod window;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -223,6 +223,8 @@ pub fn run<A: App>(
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     // SAFETY: a plain query; the first size uses the system's DPI until the window has its own.
     let scale = unsafe { GetDpiForSystem() } as f32 / 96.0;
+    let ui_scale_percent = Rc::new(Cell::new(options.look.ui_scale_percent));
+    let route_ui_scale = Rc::clone(&ui_scale_percent);
     let window = Window::new(&options.title)
         .client_size(
             (options.size.0 * scale) as i32,
@@ -233,18 +235,26 @@ pub fn run<A: App>(
         .no_redirection_bitmap()
         .visible(false)
         .on_message(move |hwnd, message, wparam, lparam| {
-            route(&handler, hwnd as isize, message, wparam, lparam, min)
+            route(
+                &handler,
+                hwnd as isize,
+                message,
+                wparam,
+                lparam,
+                min,
+                &route_ui_scale,
+            )
         })
         .create()?;
     let handle = window.hwnd() as isize;
     ctx.set_window(handle);
     // Before any message reaches `update`: the app sizes its pictures with it.
-    ctx.set_scale(window::dpi(handle) as f32 / 96.0);
+    ctx.set_scale(window::dpi(handle) as f32 * options.look.ui_scale() / 96.0);
     window::setup(handle);
     let transparent = window::set_look(handle, options.look);
     // SAFETY: our window accepts files dropped from Explorer.
     unsafe { DragAcceptFiles(hwnd(handle), true) };
-    let mut shell = Shell::new(app, Rc::clone(&ctx), receiver, handle);
+    let mut shell = Shell::new(app, Rc::clone(&ctx), receiver, handle, options.look);
     shell.transparent = transparent;
     *state.borrow_mut() = Some(shell);
     let show = if options.minimized {
@@ -266,9 +276,24 @@ pub fn run<A: App>(
                     }
                 }
                 Effect::Window(WindowCommand::Look(look)) => {
-                    let transparent = window::set_look(handle, look);
-                    if let Some(shell) = state.borrow_mut().as_mut() {
-                        shell.set_transparent(transparent);
+                    let (previous, was_transparent) = state
+                        .borrow()
+                        .as_ref()
+                        .map_or((None, false), |shell| (Some(shell.look), shell.transparent));
+                    ui_scale_percent.set(look.ui_scale_percent);
+                    let transparent = window::apply_look(handle, previous, look, was_transparent);
+                    let grew_scale = {
+                        let mut guard = state.borrow_mut();
+                        guard.as_mut().and_then(|shell| {
+                            let prev_scale = shell.look.ui_scale_percent;
+                            shell.apply_look(look, transparent);
+                            (look.ui_scale_percent > prev_scale).then(|| shell.scale())
+                        })
+                    };
+                    // Run outside `state.borrow_mut()` so synchronous WM_GETMINMAXINFO / WM_SIZE
+                    // updates `shell.size` cleanly.
+                    if let Some(effective_scale) = grew_scale {
+                        window::enforce_min_size(handle, min, effective_scale);
                     }
                 }
                 Effect::Window(command) => window::command(handle, command),
@@ -306,11 +331,14 @@ fn route<A: App>(
     wparam: usize,
     lparam: isize,
     min: (f32, f32),
+    ui_scale_percent: &Cell<u16>,
 ) -> Option<isize> {
     match message {
         WM_NCCALCSIZE => return window::nc_calc_size(handle, wparam, lparam),
         WM_GETMINMAXINFO => {
-            window::min_size(handle, lparam, min);
+            let ui_scale = f32::from(ui_scale_percent.get().clamp(50, 200)) / 100.0;
+            let scale = window::dpi(handle) as f32 * ui_scale / 96.0;
+            window::min_size(lparam, min, scale);
             return Some(0);
         }
         WM_ERASEBKGND => return Some(1),
@@ -336,6 +364,8 @@ struct Shell<A: App> {
     renderer: Option<Renderer>,
     uia: Uia,
     dpi: u32,
+    /// Last applied window look (used to diff DWM attributes and track `ui_scale_percent`).
+    look: window::Look,
     /// The client area in pixels.
     size: (u32, u32),
     /// The view must be built and laid out again.
@@ -399,6 +429,7 @@ impl<A: App> Shell<A> {
         ctx: Rc<Ctx<A::Message>>,
         receiver: Receiver<A::Message>,
         handle: isize,
+        look: window::Look,
     ) -> Self {
         Self {
             app,
@@ -411,6 +442,7 @@ impl<A: App> Shell<A> {
             renderer: None,
             uia: Uia::new(handle),
             dpi: window::dpi(handle),
+            look,
             size: (0, 0),
             stale: true,
             redraw: true,
@@ -459,8 +491,13 @@ impl<A: App> Shell<A> {
         }
     }
 
+    /// Monitor DPI scaled by the user's Interface scale choice (`UiScale`).
+    fn effective_dpi(&self) -> f32 {
+        self.dpi as f32 * self.look.ui_scale()
+    }
+
     fn scale(&self) -> f32 {
-        self.dpi as f32 / 96.0
+        self.effective_dpi() / 96.0
     }
 
     /// Client pixels to DIPs.
@@ -580,11 +617,21 @@ impl<A: App> Shell<A> {
         }
     }
 
-    /// Whether Windows' backdrop shows behind the window now; the next frame is drawn so.
-    fn set_transparent(&mut self, transparent: bool) {
-        self.transparent = transparent;
-        if let Some(renderer) = &mut self.renderer {
-            renderer.set_transparent(transparent);
+    /// Updates cached look, backdrop transparency, and logical UI scale from `WindowCommand::Look`.
+    fn apply_look(&mut self, look: window::Look, transparent: bool) {
+        let prev_scale = self.look.ui_scale_percent;
+        self.look = look;
+        if self.transparent != transparent {
+            self.transparent = transparent;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_transparent(transparent);
+            }
+        }
+        if prev_scale != look.ui_scale_percent {
+            self.ctx.set_scale(self.scale());
+            let message = self.app.scale_changed(self.scale());
+            self.dispatch_some(message);
+            self.stale = true;
         }
         self.redraw = true;
     }
@@ -613,7 +660,7 @@ impl<A: App> Shell<A> {
                     self.hwnd,
                     self.size.0,
                     self.size.1,
-                    self.dpi as f32,
+                    self.effective_dpi(),
                     self.transparent,
                 )
             }?;
@@ -621,10 +668,11 @@ impl<A: App> Shell<A> {
             renderer.set_play(self.in_front && self.animations_shown);
             self.renderer = Some(renderer);
         }
+        let dpi = self.effective_dpi();
         let (Some(renderer), Some(frame)) = (self.renderer.as_mut(), self.frame.as_ref()) else {
             return Ok(false);
         };
-        if let Err(error) = renderer.resize(self.size.0, self.size.1, self.dpi as f32) {
+        if let Err(error) = renderer.resize(self.size.0, self.size.1, dpi) {
             if is_device_lost(error.code()) {
                 self.renderer = None;
                 self.redraw = true;
@@ -1107,9 +1155,10 @@ impl<A: App> Shell<A> {
         let Some(frame) = &self.frame else {
             return;
         };
-        self.ui.pointer_down(frame, x, y, button);
+        let (_, message) = self.ui.pointer_down(frame, x, y, button);
         // A press on a scrollbar or a list opening changes the layout or what is drawn on top.
         self.stale = true;
+        self.dispatch_some(message);
     }
 
     fn pointer_up(&mut self, x: f32, y: f32, button: Button) {

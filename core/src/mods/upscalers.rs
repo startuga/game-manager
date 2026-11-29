@@ -34,8 +34,8 @@
 //!   removes only the stale backups.
 
 use super::{
-    BACKUP_SUFFIX, FileOp, Installed, InstalledFile, ModsFile, Plan, apply, get_json, plan, update,
-    with_suffix,
+    BACKUP_SUFFIX, FileOp, Installed, InstalledFile, ModsFile, Plan, all_writable, apply, get_json,
+    plan, run, update, with_suffix,
 };
 use crate::{Arch, Error, Game, Result, config, http, json_file, pe, seven_zip, signature};
 use serde::{Deserialize, Serialize};
@@ -245,8 +245,13 @@ fn matches(pattern: &str, name: &str) -> bool {
 pub fn catalog() -> Result<Catalog> {
     let file = config::shipped_file(Path::new(CATALOG_FILE))
         .ok_or_else(|| Error::ToolMissing(PathBuf::from(CATALOG_FILE)))?;
-    let text = fs::read_to_string(&file).map_err(Error::io(&file))?;
-    serde_json::from_str(&text).map_err(Error::json(CATALOG_FILE))
+    catalog_from_file(&file)
+}
+
+/// Reads an upscaler catalog from a JSON file (`upscalers.json`).
+pub fn catalog_from_file(file: &Path) -> Result<Catalog> {
+    let text = fs::read_to_string(file).map_err(Error::io(file))?;
+    serde_json::from_str(&text).map_err(Error::json(file))
 }
 
 /// A version as vendors tag it: numbers and an optional letter (`3.1.0a`), ordered by number.
@@ -1049,6 +1054,251 @@ pub fn restore(game: &Game, kind: &str, folder: &Path) -> Result<ModsFile> {
     })
 }
 
+/// Swaps multiple upscaler rows of `game` in one job, caching every requested version first and
+/// combining protected folder operations so Windows prompts for administrator rights at most once.
+/// Rows that succeed are recorded in `mods.json`; if any row could not be swapped alongside others
+/// that succeeded, returns `Error::Incomplete`.
+pub fn swap_many(game: &Game, items: &[(Found, Available)]) -> Result<ModsFile> {
+    if items.is_empty() {
+        return super::load();
+    }
+    let catalog = catalog()?;
+    let mods = super::load()?;
+    let mut prepared: Vec<(String, Plan, Swap)> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    for (found, available) in items {
+        let Some(kind) = catalog.kind(&found.kind) else {
+            failed.push(format!("{} is not an upscaler.", found.kind));
+            continue;
+        };
+        if !found.x64 {
+            failed.push(format!(
+                "{}: not a 64-bit DLL; only 64-bit builds are offered.",
+                kind.name
+            ));
+            continue;
+        }
+        if !kind.fits(found.game_version(), available) {
+            failed.push(format!(
+                "{}: {} is not compatible with this game's {}.",
+                kind.name,
+                available.version,
+                found.game_version().unwrap_or("unknown version")
+            ));
+            continue;
+        }
+        let rec = record(&mods, &game.id, &kind.id, &found.folder);
+        let cache = match ensure(kind, available, &found.files) {
+            Ok(cache) => cache,
+            Err(error) => {
+                failed.push(format!("{}: {error}", kind.name));
+                continue;
+            }
+        };
+        let mut files = Vec::new();
+        let mut missing = None;
+        for name in &found.files {
+            match find_in(&cache, name) {
+                Some(source) => files.push((name.clone(), source)),
+                None => {
+                    missing = Some(format!(
+                        "{}: {} has no {name}, which this game uses.",
+                        kind.name, available.version
+                    ));
+                    break;
+                }
+            }
+        }
+        if let Some(problem) = missing {
+            failed.push(problem);
+            continue;
+        }
+        let original = match rec {
+            Some(swap) if swap.is_current() => swap.original.clone(),
+            _ => found.version.clone(),
+        };
+        let planned = match swap_plan(rec, &found.folder, &files) {
+            Ok(planned) => planned,
+            Err(error) => {
+                failed.push(format!("{}: {error}", kind.name));
+                continue;
+            }
+        };
+        let swap = Swap {
+            kind: kind.id.clone(),
+            original,
+            installed: Installed {
+                version: available.version.to_string(),
+                page: kind.page(available),
+                folder: found.folder.clone(),
+                files: planned.files.clone(),
+                backups: planned.backups.clone(),
+            },
+        };
+        prepared.push((kind.name.clone(), planned, swap));
+    }
+
+    let mut saved = mods;
+    let mut succeeded = 0usize;
+    let mut protected: Vec<(String, Plan, Swap)> = Vec::new();
+    for (name, planned, swap) in prepared {
+        match all_writable(&planned.ops) {
+            Ok(true) => match run(&planned.ops) {
+                Ok(()) => match record_swap(&game.id, swap) {
+                    Ok(mods) => {
+                        saved = mods;
+                        succeeded += 1;
+                    }
+                    Err(error) => failed.push(format!("{name}: {error}")),
+                },
+                Err(error) => failed.push(format!("{name}: {error}")),
+            },
+            Ok(false) => protected.push((name, planned, swap)),
+            Err(error) => failed.push(format!("{name}: {error}")),
+        }
+    }
+    if !protected.is_empty() {
+        let ops: Vec<FileOp> = protected
+            .iter()
+            .flat_map(|(_, planned, _)| planned.ops.iter().cloned())
+            .collect();
+        match apply(&ops) {
+            Ok(()) => {
+                let swaps: Vec<Swap> = protected.into_iter().map(|(_, _, swap)| swap).collect();
+                let count = swaps.len();
+                match record_swaps(&game.id, swaps) {
+                    Ok(mods) => {
+                        saved = mods;
+                        succeeded += count;
+                    }
+                    Err(error) => failed.push(error.to_string()),
+                }
+            }
+            Err(error) => {
+                for (name, _, _) in protected {
+                    failed.push(format!("{name}: {error}"));
+                }
+            }
+        }
+    }
+    if failed.is_empty() {
+        Ok(saved)
+    } else if succeeded > 0 {
+        Err(Error::Incomplete(format!(
+            "Some upscalers were swapped, but not all of them:\n{}",
+            failed.join("\n")
+        )))
+    } else {
+        Err(Error::NotInstallable(failed.join("\n")))
+    }
+}
+
+/// Restores multiple swapped upscaler rows of `game` in one job, combining protected folder
+/// operations so Windows prompts for administrator rights at most once.
+pub fn restore_many(game: &Game, items: &[(String, PathBuf)]) -> Result<ModsFile> {
+    if items.is_empty() {
+        return super::load();
+    }
+    let mods = super::load()?;
+    let mut writable: Vec<(String, PathBuf, Vec<FileOp>)> = Vec::new();
+    let mut protected: Vec<(String, PathBuf, Vec<FileOp>)> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    for (kind, folder) in items {
+        let Some(swap) = record(&mods, &game.id, kind, folder) else {
+            continue;
+        };
+        let ops = match restore_ops(swap) {
+            Ok(ops) => ops,
+            Err(error) => {
+                failed.push(format!("{kind}: {error}"));
+                continue;
+            }
+        };
+        match all_writable(&ops) {
+            Ok(true) => writable.push((kind.clone(), folder.clone(), ops)),
+            Ok(false) => protected.push((kind.clone(), folder.clone(), ops)),
+            Err(error) => failed.push(format!("{kind}: {error}")),
+        }
+    }
+    let mut saved = mods;
+    let mut succeeded = 0usize;
+    for (kind, folder, ops) in writable {
+        match run(&ops) {
+            Ok(()) => match remove_swaps(&game.id, &[(kind.clone(), folder)]) {
+                Ok(mods) => {
+                    saved = mods;
+                    succeeded += 1;
+                }
+                Err(error) => failed.push(format!("{kind}: {error}")),
+            },
+            Err(error) => failed.push(format!("{kind}: {error}")),
+        }
+    }
+    if !protected.is_empty() {
+        let ops: Vec<FileOp> = protected
+            .iter()
+            .flat_map(|(_, _, ops)| ops.iter().cloned())
+            .collect();
+        match apply(&ops) {
+            Ok(()) => {
+                let keys: Vec<(String, PathBuf)> = protected
+                    .into_iter()
+                    .map(|(kind, folder, _)| (kind, folder))
+                    .collect();
+                let count = keys.len();
+                match remove_swaps(&game.id, &keys) {
+                    Ok(mods) => {
+                        saved = mods;
+                        succeeded += count;
+                    }
+                    Err(error) => failed.push(error.to_string()),
+                }
+            }
+            Err(error) => {
+                for (kind, _, _) in protected {
+                    failed.push(format!("{kind}: {error}"));
+                }
+            }
+        }
+    }
+    if failed.is_empty() {
+        Ok(saved)
+    } else if succeeded > 0 {
+        Err(Error::Incomplete(format!(
+            "Some upscalers were restored, but not all of them:\n{}",
+            failed.join("\n")
+        )))
+    } else {
+        Err(Error::NotInstallable(failed.join("\n")))
+    }
+}
+
+fn record_swap(game_id: &str, swap: Swap) -> Result<ModsFile> {
+    record_swaps(game_id, vec![swap])
+}
+
+fn record_swaps(game_id: &str, swaps: Vec<Swap>) -> Result<ModsFile> {
+    update(game_id, |entry| {
+        for swap in swaps {
+            entry.upscalers.retain(|other| {
+                !(other.kind == swap.kind
+                    && same_folder(&other.installed.folder, &swap.installed.folder))
+            });
+            entry.upscalers.push(swap);
+        }
+    })
+}
+
+fn remove_swaps(game_id: &str, keys: &[(String, PathBuf)]) -> Result<ModsFile> {
+    update(game_id, |entry| {
+        for (kind, folder) in keys {
+            entry.upscalers.retain(|other| {
+                !(other.kind == *kind && same_folder(&other.installed.folder, folder))
+            });
+        }
+    })
+}
+
 /// The operations that put `files` (name in `folder`, source) in place of the DLLs there, with
 /// the record of them. `record` is an earlier swap here: still in place, it is replaced and the
 /// game's backups stay; replaced by the game since, its stale backups go and the game's new DLLs
@@ -1571,6 +1821,69 @@ mod tests {
             "the game's 1.5"
         );
         assert!(!game.join("libxess.dll.gm-backup").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn batch_swap_and_restore_ops_combine_multiple_kinds_cleanly() {
+        let dir = temp_dir("upscaler-batch");
+        let game = dir.join("game");
+        let cache = dir.join("cache");
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+
+        let dlss = game.join("nvngx_dlss.dll");
+        let xess = game.join("libxess.dll");
+        let new_dlss = cache.join("nvngx_dlss.dll");
+        let new_xess = cache.join("libxess.dll");
+        fs::write(&dlss, b"game-dlss-3.7").unwrap();
+        fs::write(&xess, b"game-xess-1.3").unwrap();
+        fs::write(&new_dlss, b"new-dlss-310").unwrap();
+        fs::write(&new_xess, b"new-xess-2.0").unwrap();
+
+        let plan_dlss = swap_plan(None, &game, &[("nvngx_dlss.dll".into(), new_dlss)]).unwrap();
+        let plan_xess = swap_plan(None, &game, &[("libxess.dll".into(), new_xess)]).unwrap();
+        let mut combined_ops = plan_dlss.ops.clone();
+        combined_ops.extend(plan_xess.ops.clone());
+        run(&combined_ops).unwrap();
+
+        assert_eq!(fs::read(&dlss).unwrap(), b"new-dlss-310");
+        assert_eq!(fs::read(&xess).unwrap(), b"new-xess-2.0");
+        assert!(game.join("nvngx_dlss.dll.gm-backup").is_file());
+        assert!(game.join("libxess.dll.gm-backup").is_file());
+
+        let swap_dlss = Swap {
+            kind: "dlss".into(),
+            original: Some("3.7.0".into()),
+            installed: Installed {
+                version: "310.2.1".into(),
+                page: String::new(),
+                folder: game.clone(),
+                files: plan_dlss.files,
+                backups: plan_dlss.backups,
+            },
+        };
+        let swap_xess = Swap {
+            kind: "xess".into(),
+            original: Some("1.3.0".into()),
+            installed: Installed {
+                version: "2.0.0".into(),
+                page: String::new(),
+                folder: game.clone(),
+                files: plan_xess.files,
+                backups: plan_xess.backups,
+            },
+        };
+
+        let mut restore_all = restore_ops(&swap_dlss).unwrap();
+        restore_all.extend(restore_ops(&swap_xess).unwrap());
+        run(&restore_all).unwrap();
+
+        assert_eq!(fs::read(&dlss).unwrap(), b"game-dlss-3.7");
+        assert_eq!(fs::read(&xess).unwrap(), b"game-xess-1.3");
+        assert!(!game.join("nvngx_dlss.dll.gm-backup").exists());
+        assert!(!game.join("libxess.dll.gm-backup").exists());
+
         fs::remove_dir_all(dir).unwrap();
     }
 

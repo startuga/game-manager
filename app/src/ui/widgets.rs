@@ -14,11 +14,13 @@
 //!   `BUTTON_MIN_WIDTH` wide and never stretched across a column; Reset to … has `glyph::RESET`
 //!   (Refresh keeps its own). A button busy with its job becomes `working_button`, as wide as
 //!   `busy_width` keeps it.
-//! - **The rest**: errors are an `error_card`; key and value lists are `facts`; folding headers
-//!   are `fold_header`, other group headers `group_row`; searches `search_box`; a check box
-//!   alone is `check_button` (with a label, `checkbox` or `tri_checkbox`); a button over a
-//!   picture is `picture_icon_button`; chips are `chip`s in sentence case. A page's blocks are
-//!   `space::L` apart, and a card's parts `card`'s own gap.
+//! - **The rest**: errors are an `error_card`; inline notices and warnings are a `callout`
+//!   (tinted wash + stroke + optional right-side action); key and value lists are `facts`; folding
+//!   headers are `fold_header`, other group headers `group_row`; tabs support `TabBadge` activity
+//!   dots and counts; searches `search_box`; a check box alone is `check_button` (with a label,
+//!   `checkbox` or `tri_checkbox`); a button over a picture is `picture_icon_button`; chips are
+//!   `chip`s in sentence case. A page's blocks are `space::L` apart, and a card's parts `card`'s own
+//!   gap.
 //!
 //! `theme::tests::views_use_the_shared_controls` fails on a hover or pressed fill, a card's fill
 //! or an inline `link` made in a view, outside the few exceptions it lists with why.
@@ -282,47 +284,6 @@ pub fn busy_width<M>(button: El<M>) -> El<M> {
         .justify(Align::Center)
 }
 
-/// A choice among a few items, one per line, each with a round mark.
-pub fn radio_group<M>(
-    title: &str,
-    items: Vec<String>,
-    selected: Option<usize>,
-    on_select: impl Fn(usize) -> M,
-) -> El<M> {
-    let mut lines = vec![section_label(title)];
-    for (index, item) in items.into_iter().enumerate() {
-        let chosen = selected == Some(index);
-        let mark = paint(
-            move |painter: &mut Painter<'_>, rect: Rect, _: Interaction| {
-                let ring = Rect::new(rect.x, rect.y + (rect.h - 18.0) / 2.0, 18.0, 18.0);
-                if chosen {
-                    painter.fill_rounded(ring, 9.0, theme::accent());
-                    painter.fill_rounded(
-                        Rect::new(ring.x + 5.0, ring.y + 5.0, 8.0, 8.0),
-                        4.0,
-                        theme::text(),
-                    );
-                } else {
-                    painter.stroke_rounded(ring, 9.0, theme::text_tertiary(), 1.0);
-                }
-            },
-        )
-        .size(18.0, 22.0);
-        lines.push(
-            row([mark, text(item.clone()).fill_width()])
-                .gap(8.0)
-                .pad_xy(4.0, 3.0)
-                .radius(theme::RADIUS_CONTROL)
-                .hover_bg(theme::subtle_hover())
-                .role(Role::ListItem)
-                .selected(chosen)
-                .name(item)
-                .on_click(on_select(index)),
-        );
-    }
-    col(lines).gap(2.0)
-}
-
 /// A small label on its tint's wash, in sentence case: a store, an API, an upscaler's version,
 /// "Main display".
 pub fn chip<M>(label: impl Into<String>, tint: ColorF) -> El<M> {
@@ -333,6 +294,7 @@ pub fn chip<M>(label: impl Into<String>, tint: ColorF) -> El<M> {
     .pad_xy(7.0, 2.0)
     .bg(theme::wash(tint))
     .radius(theme::RADIUS_CHIP)
+    .halign(Align::Start)
 }
 
 /// A card: a translucent panel with a faint outline.
@@ -499,12 +461,26 @@ pub fn fold_header<M>(open: bool, label: El<M>, detail: Option<El<M>>, message: 
         .on_click(message)
 }
 
+/// An optional activity indicator beside a tab's label.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TabBadge {
+    #[default]
+    None,
+    /// Something is active on this tab: a small accent dot.
+    Active,
+    /// A count of active items on this tab (swapped upscalers, NVIDIA overrides).
+    Count(usize),
+    /// An update, overwrite or mismatch needs attention: an amber dot.
+    Attention,
+}
+
 /// One tab of a tab strip.
 pub struct Tab<M> {
     pub icon: &'static str,
     pub tint: ColorF,
     pub label: String,
     pub selected: bool,
+    pub badge: TabBadge,
     pub message: M,
 }
 
@@ -519,7 +495,28 @@ pub fn tabs<M>(tabs: Vec<Tab<M>>) -> El<M> {
             } else {
                 theme::text_secondary()
             });
-        let face = row([icon_square(tab.icon, tab.tint, 20.0), label])
+        let mut parts = vec![icon_square(tab.icon, tab.tint, 20.0), label];
+        match tab.badge {
+            TabBadge::None => {}
+            TabBadge::Active => {
+                parts.push(col([]).size(6.0, 6.0).radius(3.0).bg(theme::accent()));
+            }
+            TabBadge::Attention => {
+                parts.push(col([]).size(6.0, 6.0).radius(3.0).bg(theme::amber()));
+            }
+            TabBadge::Count(count) => {
+                parts.push(
+                    row([text(count.to_string())
+                        .text_size(theme::TEXT_CAPTION)
+                        .weight(700)
+                        .color(theme::accent())])
+                    .pad_xy(5.0, 1.0)
+                    .bg(theme::wash(theme::accent()))
+                    .radius(theme::RADIUS_CHIP),
+                );
+            }
+        }
+        let face = row(parts)
             .gap(7.0)
             .padding(super::el::Edges::new(8.0, 5.0, 13.0, 6.0))
             .radius(theme::RADIUS_TAB)
@@ -791,9 +788,36 @@ pub fn resize_grip<M>(name: &str, on_drag: impl Fn(f32) -> M + 'static) -> El<M>
     .on_drag(move |(x, _)| on_drag(x))
 }
 
-/// Pills switching between a tab's views (the ReShade tab's ReShade, Shaders and Add-ons): left
-/// aligned in a faint track, the selected one filled. They are tabs to UI Automation.
-pub fn segmented<M>(items: Vec<(&str, bool, M)>) -> El<M> {
+/// A tinted inline callout strip: glyph, wrapping message, and an optional action button at the
+/// right. Used for conflicts, scope notices, and cross-tab pointers inside cards and views.
+pub fn callout<M>(
+    icon: &str,
+    tint: ColorF,
+    message: impl Into<String>,
+    action: Option<El<M>>,
+) -> El<M> {
+    let mut parts = vec![
+        glyph(icon, theme::ICON_SIZE).color(tint),
+        text(message)
+            .text_size(theme::TEXT_SMALL)
+            .color(theme::text())
+            .wrap()
+            .fill_width(),
+    ];
+    if let Some(action) = action {
+        parts.push(action);
+    }
+    row(parts)
+        .gap(theme::space::M)
+        .pad_xy(theme::space::M, theme::space::S)
+        .bg(theme::wash(tint))
+        .stroke(theme::with_alpha(tint, 0x4D), 1.0)
+        .radius(theme::RADIUS_CONTROL)
+}
+
+/// Pills switching between a tab's views or options: left aligned in a faint track, the selected
+/// one filled. They are tabs to UI Automation.
+pub fn segmented<S: Into<String>, M>(items: Vec<(S, bool, M)>) -> El<M> {
     row(items.into_iter().map(|(label, selected, message)| {
         row([text(label)
             .weight(if selected { 600 } else { 400 })
@@ -802,7 +826,7 @@ pub fn segmented<M>(items: Vec<(&str, bool, M)>) -> El<M> {
             } else {
                 theme::text_secondary()
             })])
-        .pad_xy(16.0, 0.0)
+        .pad_xy(14.0, 0.0)
         .height(28.0)
         .radius(14.0)
         .hover_bg(theme::subtle_hover())
@@ -880,6 +904,7 @@ fn draw_play(
 ) {
     const CORNER: f32 = 6.0;
     let color = theme::play();
+    let fg = theme::text_on_play();
     let lift = if interaction.pressed {
         1.0
     } else if interaction.hover {
@@ -902,14 +927,14 @@ fn draw_play(
     painter.fill_gradient(
         gloss,
         CORNER,
-        theme::with_alpha(theme::text(), 0x1F),
-        theme::with_alpha(theme::text(), 0x05),
+        theme::with_alpha(ColorF::WHITE, 0x1F),
+        theme::with_alpha(ColorF::WHITE, 0x05),
     );
     // The crisp edge: lighter on top, darker at the bottom.
     painter.line(
         (face.x + CORNER + 4.0, face.y + 1.0),
         (face.right() - CORNER - 4.0, face.y + 1.0),
-        theme::with_alpha(theme::text(), 0x59),
+        theme::with_alpha(ColorF::WHITE, 0x59),
         1.0,
     );
     painter.line(
@@ -921,14 +946,14 @@ fn draw_play(
     if interaction.pressed {
         painter.fill_rounded(face, CORNER, theme::with_alpha(ColorF::BLACK, 0x1A));
     } else if interaction.hover {
-        painter.fill_rounded(face, CORNER, theme::with_alpha(theme::text(), 0x14));
+        painter.fill_rounded(face, CORNER, theme::with_alpha(ColorF::WHITE, 0x14));
     }
     let word = TextSpec {
         text: label.to_owned(),
         size: 19.0,
         weight: 600,
         font: Font::Display,
-        color: theme::text(),
+        color: fg,
         wrap: false,
         align: TextAlign::Start,
     };
@@ -939,7 +964,7 @@ fn draw_play(
     match state {
         PlayState::Play => {
             painter.text(
-                &glyph_spec(theme::glyph::PLAY, 18.0, theme::text()),
+                &glyph_spec(theme::glyph::PLAY, 18.0, fg),
                 Rect::new(x, face.y, icon_w, face.h),
             );
         }
@@ -949,7 +974,7 @@ fn draw_play(
                 painter.fill_rounded(
                     dot(i as f32),
                     2.5,
-                    theme::with_alpha(theme::text(), 0x99 + i as u8 * 0x20),
+                    theme::with_alpha(fg, 0x99 + i as u8 * 0x20),
                 );
             }
         }
@@ -958,7 +983,7 @@ fn draw_play(
             painter.fill_rounded(
                 Rect::new(x + 5.0, face.y + face.h / 2.0 - 5.0, 10.0, 10.0),
                 5.0,
-                theme::text(),
+                fg,
             );
         }
     }

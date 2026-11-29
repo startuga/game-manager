@@ -14,8 +14,8 @@ holds the rules and facts that span them.
   - `lib.rs` (`Game`, `Launch`, `Arch`, `scan_all`, `complete_game`).
   - `config.rs` (shipped `games.json`, the user's `game-settings.json`: edits, hidden games,
     the `pinned` list in pin order, into which older favorites are moved, each game's `display`
-    while it plays (`DisplayChoice`), and `library`, how the lists are sorted and filtered
-    (`LibraryView`); `apply`).
+    while it plays (`DisplayChoice`), and `library`, how the lists are sorted, filtered and sized
+    (`LibraryView`, including `cover_size` `50`–`140`%); `apply`).
   - `snapshot.rs` (last scan, for a fast start).
   - `play/mod.rs` (play tracking: sessions from what runs, `Tracker`, `play-history.json`,
     Steam's history merged by the larger of each, `merged`), `play/processes.rs` (which games
@@ -77,20 +77,21 @@ holds the rules and facts that span them.
   - `mods/mod.rs` (`mods.json`, `FileOp` plans that undo themselves, `apply`; `CopyTree` and
     `DeleteFiles` move a folder of files as one operation; `scratch` folders, removed however a
     step ends: a job's staging, a download being unpacked).
-  - `mods/dxvk.rs` (Stable, Development, HDR-mod).
+  - `mods/dxvk.rs` (Stable, Development, HDR-mod; `install_with`, `save_settings`).
   - `mods/laa.rs` (Large Address Aware for 32-bit programs: status, enable, restore; the patched
     program is recorded in `mods.json` under `laa`).
   - `mods/reshade.rs` (Stable, Development, No Addons; the DLL, `ReShade.ini`, the
-    `reshade-shaders` folder, `deploy`) and `mods/reshade_layer.rs` (ReShade's global Vulkan
-    layer, shared with ReShade's own setup).
+    `reshade-shaders` folder, `install_variant`, `migrate_to_layer_with_dxvk`, `deploy`) and
+    `mods/reshade_layer.rs` (ReShade's global Vulkan layer, shared with ReShade's own setup).
   - `mods/shader_packs.rs` (ReShade ▸ Shaders: the shipped `config/reshade-shaders.json`, the pack
     cache, layout and staging) and `mods/reshade_settings.rs` (`reshade.json`: the shared
     selection and add-ons, games' own ones, and profiles).
   - `mods/reshade_addons.rs` (ReShade ▸ Addons: ReShade's `Addons.ini`, the shipped
     `config/reshade-addons.json` and the user's own; the add-on cache).
   - `mods/upscalers.rs` (DLSS, Streamline, FSR 3.1+, XeSS DLLs: the shipped
-    `config/upscalers.json`, the vendors' versions, the cache, `scan`, `swap`, `restore`; swaps
-    are recorded in `mods.json` under `upscalers`; `update_for`, a swapped DLL's newer version)
+    `config/upscalers.json`, the vendors' versions, the cache, `scan`, `swap`, `swap_many`,
+    `restore`, `restore_many`; swaps are recorded in `mods.json` under `upscalers`; `update_for`, a
+    swapped DLL's newer version)
     and `signature.rs` (`WinVerifyTrust`, and the signer's name, which must be the kind's vendor;
     ReShade's files and add-ons are refused only for a broken signature, `reject_broken`).
   - `mods/updates.rs` (update notices: the installed ReShade or DXVK line, `Line`, its latest
@@ -128,10 +129,11 @@ holds the rules and facts that span them.
   - `bytes.rs` (little-endian numbers in file data, `None` past the end).
   - `picture_cache.rs` (a folder of downloaded pictures kept byte for byte, with week-long
     misses, for covers and page art).
-  - `appearance.rs` (how the window looks: the user's choice of theme, background and accent,
-    and when animated covers play (`AnimatedCovers`), saved by `config::save_appearance` under
-    `appearance`; Windows' light or dark apps,
-    transparency effects, accent palette and whether it has Mica, read from the registry).
+  - `appearance.rs` (how the window looks: theme including OLED Black, background including
+    Acrylic, surface tint, Windows or custom RGB accent with HEX/HSV helpers and preset swatches,
+    Play button colour, Windows 11 corners & frame border, interface scale, and `AnimatedCovers`,
+    saved by `config::save_appearance` under `appearance`; Windows' light/dark apps, transparency,
+    Windows 11 build capabilities, and accent palette read from the registry).
   - `security.rs` (the user's SID, whether elevated, handle-based granting and rollback DACL
     restoration rejecting symlink/mount-point reparse tags via `reject_link_handle` while allowing
     CompactOS/OneDrive files, `owner_is_admin`).

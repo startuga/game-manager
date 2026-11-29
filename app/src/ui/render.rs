@@ -611,6 +611,50 @@ impl Painter<'_> {
             .fill_rounded_rect(&RoundedRect::uniform(to_canvas(rect), radius), &gradient);
     }
 
+    /// A rounded rectangle filled with a linear gradient along `from` → `to` (fractions of `rect`).
+    pub fn fill_linear_rounded(
+        &self,
+        rect: Rect,
+        radius: f32,
+        from: (f32, f32),
+        to: (f32, f32),
+        stops: &[(f32, ColorF)],
+    ) {
+        let at = |(x, y): (f32, f32)| Vector2::new(rect.x + rect.w * x, rect.y + rect.h * y);
+        let stops: Vec<GradientStop> = stops
+            .iter()
+            .map(|&(offset, c)| {
+                GradientStop::new(offset, ColorF::new(c.r, c.g, c.b, c.a * self.alpha))
+            })
+            .collect();
+        if let Ok(gradient) = self
+            .session
+            .create_linear_gradient(at(from), at(to), &stops)
+        {
+            if radius <= 0.0 {
+                self.session.fill_rect(&to_canvas(rect), &gradient);
+            } else {
+                self.session
+                    .fill_rounded_rect(&RoundedRect::uniform(to_canvas(rect), radius), &gradient);
+            }
+        }
+    }
+
+    pub fn fill_circle(&self, center: (f32, f32), radius: f32, color: ColorF) {
+        self.session.fill_ellipse(
+            &Ellipse::circle(Vector2::new(center.0, center.1), radius),
+            self.paint(color),
+        );
+    }
+
+    pub fn stroke_circle(&self, center: (f32, f32), radius: f32, color: ColorF, width: f32) {
+        self.session.draw_ellipse(
+            &Ellipse::circle(Vector2::new(center.0, center.1), radius),
+            self.paint(color),
+            width,
+        );
+    }
+
     /// A rectangle filled with a gradient along the line from `from` to `to` (in its own
     /// fractions: (0, 0) is its top-left corner, (1, 1) its bottom-right), through `stops` (an
     /// offset along that line, and the colour there). The game page's art fades into the page this
@@ -1056,7 +1100,7 @@ impl Painter<'_> {
             } => {
                 self.dropdown_face(rect, items, *selected, hover, pressed);
             }
-            Kind::Paint(painter) => {
+            Kind::Paint(painter) | Kind::Pad { painter, .. } => {
                 let interaction = Interaction {
                     hover,
                     pressed,

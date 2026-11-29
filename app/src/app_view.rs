@@ -146,22 +146,6 @@ pub(crate) enum Modal {
 }
 
 impl GameManager {
-    /// The open `ModDialog`, when `self.modal` holds one.
-    pub(crate) fn mod_dialog(&self) -> Option<&ModDialog> {
-        match &self.modal {
-            Some(Modal::Mod(dialog)) => Some(dialog),
-            _ => None,
-        }
-    }
-
-    /// Mutable access to the open `ModDialog`, when `self.modal` holds one.
-    pub(crate) fn mod_dialog_mut(&mut self) -> Option<&mut ModDialog> {
-        match &mut self.modal {
-            Some(Modal::Mod(dialog)) => Some(dialog),
-            _ => None,
-        }
-    }
-
     /// What Escape sends to cancel the topmost open modal dialog, in the same priority order as
     /// `dialog_layer`: display mode trial, then `self.modal`, then Artwork.
     pub(crate) fn dialog_escape(&self) -> Option<Message> {

@@ -1,11 +1,13 @@
 //! The window's design tokens: colours, sizes and fonts, in one place so the views never spell a
 //! colour or a size of their own.
 //!
-//! Two palettes, dark and light (`DARK`, `LIGHT`): a base, translucent layers for the sidebar,
-//! cards and controls, rimless controls, three shades of text, and a tint palette whose 15%
-//! "washes" back chips and icon squares. The app sets the one the user's choice and Windows ask for
-//! (`set_palette`), with Windows' accent or Game Manager's red (`with_accent`); views read each
-//! colour when they are built (`theme::text()`), so a change shows at the next frame.
+//! Three base palettes, dark, OLED black, and light (`DARK`, `OLED`, `LIGHT`): a base,
+//! translucent layers for the sidebar, cards and controls, rimless controls, three shades of text,
+//! and a tint palette whose 15% "washes" back chips and icon squares. The app sets the one the
+//! user's choice and Windows ask for (`set_palette`), with Windows' accent or a user-chosen custom
+//! accent (`with_accent`), optional surface tinting (`with_surface_tint`), and Play button colour
+//! (`with_play_color`); views read each colour when they are built (`theme::text()`), so a change
+//! shows at the next frame.
 //!
 //! Sizes keep the compact density the WinUI window had: controls about 24–32 DIPs high, spaced on
 //! a 4-point scale (`space`: 4–8 within a group, 12–24 between groups), text on one ramp (caption
@@ -78,6 +80,8 @@ pub struct Palette {
     pub red: ColorF,
     /// The Play button's face.
     pub play: ColorF,
+    /// Text and glyph on the Play button: black on a light face, white on a dark one (`on_color`).
+    pub text_on_play: ColorF,
     /// The dimmed backdrop behind a dialog or panel.
     pub scrim: ColorF,
     /// Menus, drop-down lists and dialogs.
@@ -86,9 +90,6 @@ pub struct Palette {
     /// Tooltips.
     pub tooltip: ColorF,
 }
-
-/// Game Manager's own accent, when the user chooses it over Windows'.
-pub const GAME_MANAGER_ACCENT: ColorF = argb(0xFFD7_143A);
 
 /// The dark theme: a near-black base, translucent white layers, text at 100/85/68% white.
 pub const DARK: Palette = Palette {
@@ -107,8 +108,8 @@ pub const DARK: Palette = Palette {
     text: argb(0xFFFF_FFFF),
     text_secondary: argb(0xD9FF_FFFF),
     text_tertiary: argb(0xADFF_FFFF),
-    accent: GAME_MANAGER_ACCENT,
-    text_on_accent: argb(0xFFFF_FFFF),
+    accent: argb(0xFF4C_C2FF),
+    text_on_accent: argb(0xFF00_0000),
     critical: argb(0xFFFF_6B6B),
     error_fill: argb(0x33C4_2B1C),
     amber: argb(0xFFFF_C857),
@@ -121,10 +122,24 @@ pub const DARK: Palette = Palette {
     green: argb(0xFF3F_C26A),
     red: argb(0xFFE5_484D),
     play: argb(0xFF2F_8CF0),
+    text_on_play: argb(0xFFFF_FFFF),
     scrim: argb(0x9900_0000),
     flyout: argb(0xFF24_252B),
     flyout_stroke: argb(0x29FF_FFFF),
     tooltip: argb(0xFF2C_2D33),
+};
+
+/// Pure-black OLED dark theme: true `#000000` base with crisp hairline outlines so cards and
+/// flyouts stay distinct on OLED displays.
+pub const OLED: Palette = Palette {
+    base: argb(0xFF00_0000),
+    layer: argb(0x0EFF_FFFF),
+    card: argb(0x0AFF_FFFF),
+    card_stroke: argb(0x17FF_FFFF),
+    input: argb(0xFF0D_0E11),
+    flyout: argb(0xFF10_1114),
+    tooltip: argb(0xFF16_171B),
+    ..DARK
 };
 
 /// The light theme: a light grey base, white layers, translucent black controls (rimless, as in
@@ -145,7 +160,7 @@ pub const LIGHT: Palette = Palette {
     text: argb(0xE6_000000),
     text_secondary: argb(0xBF_000000),
     text_tertiary: argb(0x99_000000),
-    accent: GAME_MANAGER_ACCENT,
+    accent: argb(0xFF00_67C0),
     text_on_accent: argb(0xFFFF_FFFF),
     critical: argb(0xFFC4_2B1C),
     error_fill: argb(0x29C4_2B1C),
@@ -159,6 +174,7 @@ pub const LIGHT: Palette = Palette {
     green: argb(0xFF0F_7B0F),
     red: argb(0xFFC4_2B1C),
     play: argb(0xFF2F_8CF0),
+    text_on_play: argb(0xFFFF_FFFF),
     scrim: argb(0x4D00_0000),
     flyout: argb(0xFFF9_F9F9),
     flyout_stroke: argb(0x1F_000000),
@@ -180,9 +196,9 @@ pub fn palette() -> Palette {
     CURRENT.with(|current| *current.borrow())
 }
 
-/// `palette` with `accent`, and the text that reads on it: black on a light accent, white on a
-/// dark one (by its relative luminance, as WCAG works it out).
-pub fn with_accent(palette: Palette, accent: ColorF) -> Palette {
+/// Readable foreground text colour over `color`: black on a light fill, white on a dark one
+/// (by its relative luminance, as WCAG computes it).
+pub fn on_color(color: ColorF) -> ColorF {
     let linear = |c: f32| {
         if c <= 0.04045 {
             c / 12.92
@@ -190,16 +206,65 @@ pub fn with_accent(palette: Palette, accent: ColorF) -> Palette {
             ((c + 0.055) / 1.055).powf(2.4)
         }
     };
-    let luminance =
-        0.2126 * linear(accent.r) + 0.7152 * linear(accent.g) + 0.0722 * linear(accent.b);
+    let luminance = 0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b);
+    if luminance > 0.4 {
+        argb(0xFF00_0000)
+    } else {
+        argb(0xFFFF_FFFF)
+    }
+}
+
+/// `palette` with `accent`, and the text that reads on it (`on_color`).
+pub fn with_accent(palette: Palette, accent: ColorF) -> Palette {
     Palette {
         accent,
-        text_on_accent: if luminance > 0.4 {
-            argb(0xFF00_0000)
-        } else {
-            argb(0xFFFF_FFFF)
-        },
+        text_on_accent: on_color(accent),
         ..palette
+    }
+}
+
+/// `palette` with `play` as the hero Play button colour and matching high-contrast label text.
+pub fn with_play_color(palette: Palette, play: ColorF) -> Palette {
+    Palette {
+        play,
+        text_on_play: on_color(play),
+        ..palette
+    }
+}
+
+/// Gently washes `palette`'s surfaces (base, sidebar/title layer, cards, inputs, flyouts, tooltips)
+/// with its active `accent` colour while preserving transparency and text contrast.
+pub fn with_surface_tint(palette: Palette, dark: bool) -> Palette {
+    let mix = |base: ColorF, amount: f32| {
+        ColorF::new(
+            base.r + (palette.accent.r - base.r) * amount,
+            base.g + (palette.accent.g - base.g) * amount,
+            base.b + (palette.accent.b - base.b) * amount,
+            base.a,
+        )
+    };
+    if dark {
+        Palette {
+            base: mix(palette.base, 0.06),
+            layer: mix(palette.layer, 0.45),
+            card: mix(palette.card, 0.38),
+            card_stroke: mix(palette.card_stroke, 0.35),
+            input: mix(palette.input, 0.07),
+            flyout: mix(palette.flyout, 0.08),
+            tooltip: mix(palette.tooltip, 0.08),
+            ..palette
+        }
+    } else {
+        Palette {
+            base: mix(palette.base, 0.045),
+            layer: mix(palette.layer, 0.06),
+            card: mix(palette.card, 0.04),
+            card_stroke: mix(palette.card_stroke, 0.25),
+            input: mix(palette.input, 0.025),
+            flyout: mix(palette.flyout, 0.035),
+            tooltip: mix(palette.tooltip, 0.035),
+            ..palette
+        }
     }
 }
 
@@ -245,6 +310,7 @@ colors!(
     green,
     red,
     play,
+    text_on_play,
     scrim,
     flyout,
     flyout_stroke,
@@ -379,7 +445,9 @@ pub mod glyph {
     pub const CHEVRON_RIGHT: &str = "\u{E76C}";
     pub const CHECK: &str = "\u{E73E}";
     pub const INFO: &str = "\u{E946}";
+    pub const WARNING: &str = "\u{E7BA}";
     pub const ERROR: &str = "\u{E783}";
+    pub const DOCUMENT: &str = "\u{E8A5}";
     pub const LINK: &str = "\u{E71B}";
     pub const LIBRARY: &str = "\u{E8F1}";
     pub const BRUSH: &str = "\u{E790}";

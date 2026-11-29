@@ -7,47 +7,48 @@
 //!   in the sidebar is folded here too: both headers send `ToggleStore`. While searching every
 //!   store shows open, and the headers can't fold. The caption over the count names the filters
 //!   or the collection that is on ("LIBRARY · STEAM, GOG").
-//! - **A tile**: the game's 200 × 300 cover with rounded corners (`covers.rs`); without one, its
-//!   icon made into one as Steam makes covers from wide pictures (the icon across the top part,
-//!   its edges drawn out around it and blurred: `picture::capsule`), and its icon on a card until
-//!   that is ready. A pin on a dark chip when it is pinned, and its name on one line under it
-//!   (whole in the tooltip). An animated cover plays as Settings ▸ Appearance ▸ Animated covers
-//!   says: the first on screen up to a limit and the one under the pointer (Automatic), all on
-//!   screen (Always), only under the pointer, or never. Under the pointer a light tint goes over all of it
-//!   (`hover_overlay`: the picture would hide a fill). A click opens the game's page; a
-//!   right-click (or the Menu key) its menu, as in the sidebar (`game_menu.rs`). Tiles are
-//!   `Role::GridItem`: the arrows move between them without opening one; Enter opens it.
-//! - **The grid**: as many tiles a row as the page's width holds (`library::columns`): 4 at the
-//!   window's first size, more when it is wider. A tile's name line has a fixed height
-//!   (`NAME_HEIGHT`), so a row's is known (`ROW_HEIGHT`).
+//! - **Cover size slider**: sits on the right side of the header (`50%`–`140%`, default `100%` =
+//!   `200 × 300` DIP), resizing the grid live while dragging (`LibraryCoverSizePreview`) and saving
+//!   `LibraryView::cover_size` to `game-settings.json` once on release (`LibraryCoverSize`). Below
+//!   75% (`TileMetrics::compact`), gutters, pin badge padding and title text tighten cleanly so
+//!   more covers fit in the same space.
+//! - **A tile**: the game's 2:3 cover with rounded corners (`covers.rs`, scaled on the GPU by
+//!   Direct2D with no re-decoding); without one, its icon made into one as Steam makes covers from
+//!   wide pictures (`picture::capsule`), and its icon on a card until that is ready. A pin on a
+//!   dark chip when it is pinned, and its name on one line under it (whole in the tooltip). An
+//!   animated cover plays as Settings ▸ Appearance ▸ Animated covers says. Under the pointer a
+//!   light tint goes over all of it (`hover_overlay`: the picture would hide a fill). A click opens
+//!   the game's page; a right-click (or the Menu key) its menu, as in the sidebar (`game_menu.rs`).
+//!   Tiles are `Role::GridItem`: the arrows move between them without opening one; Enter opens it.
+//! - **The grid**: as many tiles a row as the page's width holds (`library::columns`), recomputed
+//!   from the current cover size. A tile's name line has a fixed height (`NAME_HEIGHT` /
+//!   `COMPACT_NAME_HEIGHT`), so every row's height is known before layout.
 //! - **A long list** (over `library::VIRTUAL_FROM` games shown) builds only the rows near the
 //!   screen (`library::grid_rows_to_build`, retaining viewport keys across column resizes and page
 //!   switches, and clearing them whenever search/filter/sort changes): the others are placeholders
-//!   of a row's height keyed by their first game (`ROW_KEY`). Measured at 1,900 games (2026-11-19,
-//!   optimized build): about 2,600 elements in the whole window instead of 15,600 on the Library
-//!   alone, a scroll step's rebuild about 1.6 ms instead of 15, and 222 MB of private memory
-//!   instead of about 450.
+//!   of the current row height keyed by their first game (`ROW_KEY`).
 
-use crate::covers::{COVER_HEIGHT, COVER_WIDTH};
+use crate::covers::COVER_WIDTH;
 use crate::game_menu::MenuMessage;
-use crate::library;
+use crate::library::{self, DEFAULT_COVER_SIZE, MAX_COVER_SIZE, MIN_COVER_SIZE, TileMetrics};
 use crate::shell::WindowInfo;
-use crate::ui::el::{Align, Edges, El, Play, col, glyph, image, layers, row, text};
+use crate::ui::el::{Align, Edges, El, Play, col, glyph, image, layers, row, slider, text};
 use crate::ui::theme::{self, glyph as g};
-use crate::ui::widgets::{hint, page_header, working};
+use crate::ui::widgets::{hint, icon_button, page_header, working};
 use crate::{GameManager, Message};
 use gm_core::Game;
 use gm_core::appearance::AnimatedCovers;
 
-/// The space between tiles: 4 fit across at the window's first size.
-const TILE_GAP: f32 = theme::space::L;
+/// Width of the Cover size slider in the Library header.
+const SLIDER_WIDTH: f32 = 180.0;
 /// A tile's name line, its height fixed so a row's height is known before it is laid out.
 const NAME_HEIGHT: f32 = 20.0;
-/// A row of tiles: the cover, the gap and the name; a row not built is a placeholder this high.
-const ROW_HEIGHT: f32 = COVER_HEIGHT + theme::space::S + NAME_HEIGHT;
+const COMPACT_NAME_HEIGHT: f32 = 18.0;
+/// Size of the pin glyph over a pinned cover.
+const PIN_GLYPH_SIZE: f32 = 11.0;
 /// A row's key: this, then its first game's id.
 pub(crate) const ROW_KEY: &str = "tiles:";
-/// Until the shell says which rows are near the screen, how many a long list builds.
+/// Minimum number of rows built on a long list before `NearScreen` arrives.
 const FIRST_ROWS: usize = 4;
 
 /// A section's header, and whether it is folded.
@@ -72,7 +73,36 @@ impl GameManager {
             Some(what) => format!("Library · {what}"),
             None => "Library".to_owned(),
         };
-        let header = page_header(&caption, shown, None, Vec::new());
+        let cover_size = self.view.clamped_cover_size();
+        let header_actions = if self.games.is_empty() {
+            Vec::new()
+        } else {
+            // Keep Reset permanently in place (disabled at 100%) so the slider track never shifts
+            // horizontally mid-drag when crossing 100%.
+            vec![
+                row([
+                    text("Cover size")
+                        .text_size(theme::TEXT_SMALL)
+                        .color(theme::text_tertiary()),
+                    slider(
+                        "library:cover-size",
+                        cover_size,
+                        (MIN_COVER_SIZE, MAX_COVER_SIZE),
+                        "%",
+                        Message::LibraryCoverSize,
+                    )
+                    .on_input(Message::LibraryCoverSizePreview)
+                    .name("Cover size")
+                    .tooltip("Adjust Library cover size")
+                    .width(SLIDER_WIDTH),
+                    icon_button(g::RESET, "Reset cover size")
+                        .enabled(cover_size != DEFAULT_COVER_SIZE)
+                        .on_click(Message::LibraryCoverSize(DEFAULT_COVER_SIZE)),
+                ])
+                .gap(theme::space::S),
+            ]
+        };
+        let header = page_header(&caption, shown, None, header_actions);
         if self.games.is_empty() {
             return col([
                 header,
@@ -88,7 +118,19 @@ impl GameManager {
             let nothing = library::empty_hint(&self.view, &self.query);
             return col([header, hint(nothing)]).gap(theme::space::L);
         }
-        let columns = library::columns(self.page_width(window), COVER_WIDTH, TILE_GAP);
+        let metrics = library::tile_metrics(cover_size, COVER_WIDTH);
+        let tile_gap = if metrics.compact {
+            theme::space::M
+        } else {
+            theme::space::L
+        };
+        let name_height = if metrics.compact {
+            COMPACT_NAME_HEIGHT
+        } else {
+            NAME_HEIGHT
+        };
+        let row_height = metrics.height + theme::space::S + name_height;
+        let columns = library::columns(self.page_width(window), metrics.width, tile_gap);
         // The sidebar's sections, folded as there, each in rows of `columns` tiles.
         let sections: Vec<(Header, Vec<Line>)> = sections
             .iter()
@@ -99,8 +141,8 @@ impl GameManager {
                 (header, lines)
             })
             .collect();
-        // A long list builds only the rows near the screen (`library::rows_to_build`), the others
-        // placeholders of a row's height with its key.
+        // A long list builds only the rows near the screen (`library::grid_rows_to_build`), the
+        // others placeholders of `row_height` with their key.
         let line_key = |line: &[&Game]| {
             format!(
                 "{ROW_KEY}{}",
@@ -119,13 +161,14 @@ impl GameManager {
         } else {
             &self.library_near_rows
         };
+        let first_rows = ((window.size.1 / row_height).ceil() as usize + 2).max(FIRST_ROWS);
         let mut build = library::grid_rows_to_build(
             &flat_lines,
             &keys,
             near_rows,
             &self.library_near_games,
             long,
-            FIRST_ROWS,
+            first_rows,
         )
         .into_iter();
         let mut rows = vec![header];
@@ -137,13 +180,13 @@ impl GameManager {
             for line in lines {
                 let key = line_key(&line);
                 rows.push(if build.next().unwrap_or(true) {
-                    row(line.iter().map(|game| self.tile(game)))
-                        .gap(TILE_GAP)
+                    row(line.iter().map(|game| self.tile(game, metrics)))
+                        .gap(tile_gap)
                         .halign(Align::Start)
                         .key(key)
                         .watch()
                 } else {
-                    col(Vec::new()).height(ROW_HEIGHT).key(key).watch()
+                    col(Vec::new()).height(row_height).key(key).watch()
                 });
             }
         }
@@ -152,7 +195,7 @@ impl GameManager {
 
     /// A game's tile: its cover (or its icon made into one), a pin on a dark chip when it is
     /// pinned, and its name on one line under it. A click opens its page.
-    fn tile(&self, game: &Game) -> El<Message> {
+    fn tile(&self, game: &Game, metrics: TileMetrics) -> El<Message> {
         let id = game.id.clone();
         let cover_play = match self.appearance.animated_covers {
             AnimatedCovers::Automatic => Some(Play::Limited),
@@ -182,36 +225,48 @@ impl GameManager {
                 .stroke(theme::card_stroke(), 1.0)
                 .radius(theme::RADIUS_CARD),
         };
-        let mut cover = vec![art.size(COVER_WIDTH, COVER_HEIGHT)];
+        let mut cover = vec![art.size(metrics.width, metrics.height)];
         if game.pinned.is_some() {
-            let chip = row([glyph(g::PIN, 11.0).color(theme::accent())])
-                .pad(theme::space::S)
+            let pin_pad = if metrics.compact {
+                theme::space::XS
+            } else {
+                theme::space::S
+            };
+            let chip = row([glyph(g::PIN, PIN_GLYPH_SIZE).color(theme::accent())])
+                .pad(pin_pad)
                 .bg(theme::OVER_PICTURE_CHIP)
                 .radius(theme::RADIUS_CHIP);
             cover.push(
                 col([chip])
-                    .pad(theme::space::S)
+                    .pad(pin_pad)
                     .halign(Align::End)
                     .valign(Align::Start),
             );
         }
-        col([
-            layers(cover).size(COVER_WIDTH, COVER_HEIGHT),
-            // One line, cut with "…"; the tooltip has it whole.
-            text(game.name.clone())
-                .padding(Edges::new(theme::space::XS, 0.0, theme::space::XS, 0.0))
-                .height(NAME_HEIGHT),
-        ])
-        .gap(theme::space::S)
-        .width(COVER_WIDTH)
-        .radius(theme::RADIUS_CARD)
-        .hover_overlay(theme::OVER_PICTURE_HOVER)
-        .role(crate::ui::el::Role::GridItem)
-        .key(format!("{}{}", crate::covers::TILE_KEY, game.id))
-        .watch()
-        .name(game.name.clone())
-        .tooltip(game.name.clone())
-        .on_click(Message::Select(Some(game.id.clone())))
-        .on_context(move |at| MenuMessage::Open(id.clone(), at).into())
+        let name_height = if metrics.compact {
+            COMPACT_NAME_HEIGHT
+        } else {
+            NAME_HEIGHT
+        };
+        let label = text(game.name.clone())
+            .text_size(if metrics.compact {
+                theme::TEXT_SMALL
+            } else {
+                theme::TEXT_SIZE
+            })
+            .padding(Edges::new(theme::space::XS, 0.0, theme::space::XS, 0.0))
+            .height(name_height);
+        col([layers(cover).size(metrics.width, metrics.height), label])
+            .gap(theme::space::S)
+            .width(metrics.width)
+            .radius(theme::RADIUS_CARD)
+            .hover_overlay(theme::OVER_PICTURE_HOVER)
+            .role(crate::ui::el::Role::GridItem)
+            .key(format!("{}{}", crate::covers::TILE_KEY, game.id))
+            .watch()
+            .name(game.name.clone())
+            .tooltip(game.name.clone())
+            .on_click(Message::Select(Some(game.id.clone())))
+            .on_context(move |at| MenuMessage::Open(id.clone(), at).into())
     }
 }

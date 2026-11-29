@@ -989,13 +989,20 @@ fn incomplete(done: &str, failed: &[String]) -> Error {
 /// folder or the Vulkan layer needs it). Shader packs that cannot be downloaded are left out, and
 /// named in an `Error::Incomplete` after the install.
 pub fn install(game: &Game, api: GraphicsApi) -> Result<ModsFile> {
+    let (_, state) = state(game)?;
+    install_variant(game, api, state.variant)
+}
+
+/// Saves `variant` and installs its latest ReShade build for `api` in one job, returning
+/// `mods.json` as saved.
+pub fn install_variant(game: &Game, api: GraphicsApi, variant: ReshadeVariant) -> Result<ModsFile> {
     let (mods, state) = state(game)?;
     let target = target(game, Some(api), dxvk_present(game, &mods))
         .map_err(|blocked| Error::NotInstallable(blocked.to_string()))?;
-    let build = latest(state.variant)?;
+    let build = latest(variant)?;
     // The latest build, known now for its update notices (`updates`).
-    super::updates::remember(super::updates::Line::Reshade(state.variant), &build);
-    let cache = cached_build(state.variant, &build)?;
+    super::updates::remember(super::updates::Line::Reshade(variant), &build);
+    let cache = cached_build(variant, &build)?;
     let staging = fresh_staging("reshade")?;
     let effects = staging.join("effects");
     let catalog = shader_packs::catalog()?;
@@ -1029,7 +1036,7 @@ pub fn install(game: &Game, api: GraphicsApi) -> Result<ModsFile> {
     )?;
     // The chosen add-ons, for the build being installed.
     let built = ReshadeState {
-        built: Some(state.variant),
+        built: Some(variant),
         ..state.clone()
     };
     let (ops, addons) = addon_ops(
@@ -1042,21 +1049,167 @@ pub fn install(game: &Game, api: GraphicsApi) -> Result<ModsFile> {
     prepared.job.ops.extend(ops);
     run_job(&prepared.job)?;
     let mut installed = prepared.installed;
-    if state.variant == ReshadeVariant::NoAddons {
+    if variant == ReshadeVariant::NoAddons {
         installed.version = format!("{} (no add-ons)", installed.version);
     }
     let saved = update(&game.id, |mods| {
         let reshade = mods.reshade.get_or_insert_with(Default::default);
+        reshade.variant = variant;
         reshade.installed = Some(installed);
         reshade.layer = prepared.layer;
         reshade.effects = Some(prepared.effects);
-        reshade.built = Some(state.variant);
+        reshade.built = Some(variant);
         reshade.addons = addons;
     })?;
     if failed.is_empty() {
         Ok(saved)
     } else {
         Err(incomplete("ReShade is installed", &failed))
+    }
+}
+
+/// Plans removing only ReShade's graphics DLL (and restoring its `.gm-backup`, if any) while
+/// leaving `ReShade.ini`, `ReShadePreset.ini`, `ReShade.log`, `reshade-shaders` and add-ons
+/// untouched. Returns the file operations and the updated `Installed` record without the DLL.
+fn remove_dll_preserving_config(state: &ReshadeState) -> Result<(Vec<FileOp>, Option<Installed>)> {
+    let Some(installed) = &state.installed else {
+        return Ok((Vec::new(), None));
+    };
+    let is_dll = |name: &str| {
+        !name.contains('\\') && !name.contains('/') && name.to_ascii_lowercase().ends_with(".dll")
+    };
+    let (dll_files, kept_files): (Vec<_>, Vec<_>) = installed
+        .files
+        .iter()
+        .cloned()
+        .partition(|file| is_dll(&file.name));
+    let (dll_backups, kept_backups): (Vec<_>, Vec<_>) = installed
+        .backups
+        .iter()
+        .cloned()
+        .partition(|name| is_dll(name));
+    if dll_files.is_empty() && dll_backups.is_empty() {
+        return Ok((Vec::new(), Some(installed.clone())));
+    }
+    let dll_only = Installed {
+        files: dll_files,
+        backups: dll_backups,
+        ..installed.clone()
+    };
+    let ops = plan(Some(&dll_only), &installed.folder, &[])?.ops;
+    let remaining = Installed {
+        files: kept_files,
+        backups: kept_backups,
+        ..installed.clone()
+    };
+    Ok((ops, Some(remaining)))
+}
+
+/// Installs DXVK while safely migrating an existing DLL-mode ReShade install on `game` to
+/// ReShade's Vulkan layer in one job, without deleting `ReShade.ini`, `ReShadePreset.ini`,
+/// `reshade-shaders` or add-ons. Both builds are downloaded and cached before touching the game's
+/// folder. If DXVK installation fails after removing ReShade's DLL, the DLL is reinstalled; if
+/// enabling the Vulkan layer fails after DXVK is installed, an `Error::Incomplete` describes the
+/// exact state left on disk instead of colliding with DXVK.
+pub fn migrate_to_layer_with_dxvk(
+    game: &Game,
+    api: GraphicsApi,
+    dxvk_variant: super::dxvk::DxvkVariant,
+    dxvk_config: super::dxvk::DxvkConfig,
+    dxvk_nvidia: crate::nvidia::NvidiaChoice,
+) -> Result<ModsFile> {
+    let (_, reshade_state) = state(game)?;
+    let _dxvk_target = super::dxvk::target(game, Some(api))
+        .map_err(|blocked| Error::NotInstallable(blocked.to_string()))?;
+    let _layer_target = target(game, Some(api), true)
+        .map_err(|blocked| Error::NotInstallable(blocked.to_string()))?;
+
+    // Cache both builds before mutating the game's folder so network errors leave disk untouched.
+    super::dxvk::ensure_cached(dxvk_variant)?;
+    let reshade_build = latest(reshade_state.variant)?;
+    super::updates::remember(
+        super::updates::Line::Reshade(reshade_state.variant),
+        &reshade_build,
+    );
+    let _ = cached_build(reshade_state.variant, &reshade_build)?;
+
+    // 1. Remove only ReShade's conflicting DLL, keeping ReShade.ini, presets, shaders and add-ons.
+    let (remove_ops, remaining_installed) = remove_dll_preserving_config(&reshade_state)?;
+    let removed_dll = !remove_ops.is_empty();
+    if removed_dll {
+        super::apply(&remove_ops)?;
+        update(&game.id, |mods| {
+            if let Some(reshade) = &mut mods.reshade {
+                reshade.installed = remaining_installed;
+            }
+        })?;
+    }
+
+    // 2. Install DXVK, then 3. enable ReShade's Vulkan layer, recovering or reporting state clearly.
+    finish_migration_steps(
+        removed_dll,
+        || super::dxvk::install_with(game, api, dxvk_variant, dxvk_config, dxvk_nvidia).map(|_| ()),
+        || {
+            super::load()
+                .is_ok_and(|mods| mods.dxvk(&game.id).is_some_and(|s| s.installed.is_some()))
+        },
+        || install_variant(game, api, reshade_state.variant),
+        || install_variant(game, api, reshade_state.variant).map(|_| ()),
+    )
+}
+
+/// Runs steps 2 (DXVK install) and 3 (ReShade Vulkan layer) of [`migrate_to_layer_with_dxvk`].
+///
+/// - If step 2 fails *before* DXVK is installed, rolls back ReShade's DLL so the game stays working.
+/// - If step 2 fails *after* DXVK is already persisted (for example, only the optional NVIDIA
+///   profile update failed), skips DLL rollback and still runs step 3 so ReShade finishes moving
+///   to the Vulkan layer, then reports the partial error via [`Error::Incomplete`].
+/// - If step 3 fails after DXVK is installed, leaves DXVK intact (no DLL collision) and reports
+///   the exact state via [`Error::Incomplete`].
+fn finish_migration_steps<T>(
+    removed_dll: bool,
+    install_dxvk: impl FnOnce() -> Result<()>,
+    dxvk_installed: impl FnOnce() -> bool,
+    install_layer: impl FnOnce() -> Result<T>,
+    rollback_dll: impl FnOnce() -> Result<()>,
+) -> Result<T> {
+    let post_dxvk_err = match install_dxvk() {
+        Ok(()) => None,
+        Err(dxvk_err) if dxvk_installed() => Some(dxvk_err),
+        Err(dxvk_err) => {
+            if !removed_dll {
+                return Err(dxvk_err);
+            }
+            return match rollback_dll() {
+                Ok(()) => Err(Error::Incomplete(format!(
+                    "DXVK installation failed ({dxvk_err}). ReShade's DLL was restored so the game \
+                     remains unchanged."
+                ))),
+                Err(rollback_err) => Err(Error::Incomplete(format!(
+                    "DXVK installation failed ({dxvk_err}), and restoring ReShade's DLL also failed \
+                     ({rollback_err}). Your ReShade settings and shaders were kept; open the ReShade \
+                     tab and click Install."
+                ))),
+            };
+        }
+    };
+
+    match (install_layer(), post_dxvk_err) {
+        (Ok(mods), None) => Ok(mods),
+        (Ok(_), Some(dxvk_err)) => Err(Error::Incomplete(format!(
+            "DXVK and ReShade's Vulkan layer were installed, but finishing DXVK's driver settings \
+             failed: {dxvk_err}."
+        ))),
+        (Err(layer_err), None) => Err(Error::Incomplete(format!(
+            "DXVK was installed and ReShade's conflicting DLL was removed (your ReShade settings, \
+             shaders and add-ons were kept), but enabling ReShade's Vulkan layer failed: \
+             {layer_err}. Open the ReShade tab and click Install to finish."
+        ))),
+        (Err(layer_err), Some(dxvk_err)) => Err(Error::Incomplete(format!(
+            "DXVK was installed, but finishing its driver settings failed ({dxvk_err}) and \
+             enabling ReShade's Vulkan layer also failed ({layer_err}). Your ReShade settings and \
+             shaders were kept; open the ReShade tab and click Install to finish."
+        ))),
     }
 }
 
@@ -1720,5 +1873,185 @@ mod tests {
         };
         assert_eq!(removal(&state).unwrap().layer, None);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn remove_dll_preserving_config_keeps_presets_shaders_and_addons() {
+        let dir = temp_dir("reshade-migrate-dll");
+        let folder = dir.join("game");
+        fs::create_dir_all(folder.join(r"reshade-shaders\Shaders")).unwrap();
+        let dll = folder.join("d3d9.dll");
+        let backup = folder.join("d3d9.dll.gm-backup");
+        let ini = folder.join("ReShade.ini");
+        let preset = folder.join("ReShadePreset.ini");
+        let shader = folder.join(r"reshade-shaders\Shaders\Custom.fx");
+        let addon = folder.join("AutoHDR.addon64");
+
+        fs::write(&dll, b"reshade-dll-bytes").unwrap();
+        fs::write(&backup, b"original-game-d3d9").unwrap();
+        fs::write(&ini, b"[GENERAL]\nPerformanceMode=1\n").unwrap();
+        fs::write(&preset, b"Techniques=Custom\n").unwrap();
+        fs::write(&shader, b"shader").unwrap();
+        fs::write(&addon, b"addon").unwrap();
+
+        let state = ReshadeState {
+            installed: Some(Installed {
+                version: "6.8.0".into(),
+                page: String::new(),
+                folder: folder.clone(),
+                files: vec![
+                    InstalledFile::of("d3d9.dll", &dll).unwrap(),
+                    InstalledFile::of("ReShade.ini", &ini).unwrap(),
+                ],
+                backups: vec!["d3d9.dll".to_owned()],
+            }),
+            ..ReshadeState::default()
+        };
+
+        let (ops, remaining) = remove_dll_preserving_config(&state).unwrap();
+        assert!(!ops.is_empty());
+        run(&ops).unwrap();
+
+        // Game's original d3d9.dll is restored and its backup is gone.
+        assert_eq!(fs::read(&dll).unwrap(), b"original-game-d3d9");
+        assert!(!backup.exists());
+
+        // User config, preset, shaders, and add-on are completely untouched.
+        assert_eq!(fs::read(&ini).unwrap(), b"[GENERAL]\nPerformanceMode=1\n");
+        assert_eq!(fs::read(&preset).unwrap(), b"Techniques=Custom\n");
+        assert!(shader.is_file());
+        assert!(addon.is_file());
+
+        // Updated record drops the DLL and keeps ReShade.ini so dxvk::reshade_dll sees None.
+        let remaining = remaining.unwrap();
+        assert!(remaining.files.iter().all(|f| !f.name.ends_with(".dll")));
+        assert!(remaining.files.iter().any(|f| f.name == "ReShade.ini"));
+        assert!(remaining.backups.is_empty());
+        let updated_state = ReshadeState {
+            installed: Some(remaining),
+            ..state
+        };
+        assert_eq!(updated_state.dll(), None);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn finish_migration_steps_recovers_on_dxvk_error_and_reports_partial_layer_state() {
+        // 1. Both succeed -> returns the layer result without invoking rollback.
+        let mut rolled_back = false;
+        let ok = finish_migration_steps(
+            true,
+            || Ok(()),
+            || true,
+            || Ok(42u32),
+            || {
+                rolled_back = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(ok, 42);
+        assert!(!rolled_back);
+
+        // 2. Step 2 (DXVK) fails before DXVK was installed and rollback succeeds -> Error::Incomplete
+        // confirming ReShade's DLL was restored.
+        let mut rolled_back = false;
+        let err = finish_migration_steps(
+            true,
+            || Err(Error::ElevationRefused),
+            || false,
+            || Ok(()),
+            || {
+                rolled_back = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(rolled_back);
+        assert!(matches!(err, Error::Incomplete(ref msg) if msg.contains("restored")));
+
+        // 3. Step 2 (DXVK) fails before DXVK was installed and rollback also fails.
+        let err = finish_migration_steps(
+            true,
+            || Err(Error::NotInstallable("dxvk fail".into())),
+            || false,
+            || Ok(()),
+            || Err(Error::ElevationRefused),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Incomplete(ref msg)
+                if msg.contains("dxvk fail") && msg.contains("restoring ReShade's DLL also failed")
+        ));
+
+        // 4. Step 2 fails when no DLL was removed -> returns original error without rollback.
+        let mut rolled_back = false;
+        let err = finish_migration_steps(
+            false,
+            || Err(Error::ElevationRefused),
+            || false,
+            || Ok(()),
+            || {
+                rolled_back = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(!rolled_back);
+        assert!(matches!(err, Error::ElevationRefused));
+
+        // 5. Step 2 fails *after* DXVK was already installed (e.g. only NVIDIA profile failed) ->
+        // skips DLL rollback, still runs step 3 (Vulkan layer), and reports Incomplete honestly.
+        let mut rolled_back = false;
+        let mut layer_ran = false;
+        let err = finish_migration_steps(
+            true,
+            || {
+                Err(Error::Nvapi {
+                    action: "save",
+                    status: -1,
+                })
+            },
+            || true,
+            || {
+                layer_ran = true;
+                Ok(())
+            },
+            || {
+                rolled_back = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(!rolled_back);
+        assert!(layer_ran);
+        assert!(matches!(
+            err,
+            Error::Incomplete(ref msg)
+                if msg.contains("Vulkan layer were installed") && msg.contains("driver settings")
+        ));
+
+        // 6. Step 3 (Vulkan layer) fails after DXVK succeeded -> does NOT roll back DLL on top of
+        // DXVK, and reports explicit partial state.
+        let mut rolled_back = false;
+        let err = finish_migration_steps(
+            true,
+            || Ok(()),
+            || true,
+            || Err::<(), _>(Error::ElevationRefused),
+            || {
+                rolled_back = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(!rolled_back);
+        assert!(matches!(
+            err,
+            Error::Incomplete(ref msg)
+                if msg.contains("DXVK was installed") && msg.contains("Vulkan layer failed")
+        ));
     }
 }

@@ -14,9 +14,10 @@
 //!   does.
 //! - **The form**: each group of the catalog has a `section_label`, and each setting the driver
 //!   knows a `setting_row` (its description as the hint) with a drop-down whose first item is
-//!   "Original: …" (as in DXVK settings). Reset to original, at the left of the form's buttons,
-//!   sets every one back to it; Save, at the right, runs `dlss_override::save` as a mod job (`ModKind::Overrides`),
-//!   after which the draft is made again from the profile.
+//!   "Original: …" (as in DXVK settings). Reset to original sits at the left of the form's row;
+//!   Save and Discard sit at the right (enabled only when dirty, or when `changed_elsewhere` lets
+//!   Save re-apply), running `dlss_override::save` as a mod job (`ModKind::Overrides`), after
+//!   which the draft is made again from the profile. Info opens from a compact `?` icon button.
 //! - **Changed elsewhere**: the NVIDIA app writes the same settings (resetting its DLSS override
 //!   writes them all as Off or N/A), and may delete a profile. When the profile no longer holds
 //!   what Game Manager set (`OverrideState::changed_elsewhere`), a warning names each setting with
@@ -27,8 +28,8 @@ use crate::shell::ctx::Ctx;
 use crate::ui::el::{El, col, dropdown, row, spacer, text};
 use crate::ui::theme::{self, glyph as g};
 use crate::ui::widgets::{
-    accent_button, busy_width, button, card, error_card, hint, icon_text_button, section_label,
-    setting_row, working, working_button,
+    TabBadge, accent_button, busy_width, button, callout, card, chip, error_card, hint,
+    icon_button, icon_text_button, section_label, setting_row, working, working_button,
 };
 use crate::upscalers_view::UpscalerMessage;
 use crate::{GameManager, GameTab, Message, Page};
@@ -86,7 +87,7 @@ fn changed_warning(state: &OverrideState, catalog: &Catalog) -> Option<El<Messag
         return None;
     }
     let message = if state.profile.name.is_none() {
-        "⚠ The driver profile Game Manager set these in is gone: the NVIDIA app or another tool \
+        "The driver profile Game Manager set these in is gone: the NVIDIA app or another tool \
          deleted it. Save creates it again with them; Reset to original and Save forget them."
             .to_owned()
     } else {
@@ -107,12 +108,12 @@ fn changed_warning(state: &OverrideState, catalog: &Catalog) -> Option<El<Messag
             })
             .collect();
         format!(
-            "⚠ Changed since Game Manager set them, by the NVIDIA app or another tool: {}. Save \
+            "Changed since Game Manager set them, by the NVIDIA app or another tool: {}. Save \
              sets them again; Reset to original and Save put back what the profile held first.",
             settings.join(", ")
         )
     };
-    Some(text(message).wrap().color(theme::amber()))
+    Some(callout(g::WARNING, theme::amber(), message, None))
 }
 
 impl GameManager {
@@ -137,6 +138,29 @@ impl GameManager {
     /// The NVIDIA overrides tab is listed: an NVIDIA driver was found, or reading it failed.
     pub(crate) fn nvidia_tab_shown(&self) -> bool {
         matches!(self.upscalers.driver.get(), Some(Ok(Some(_)) | Err(_)))
+    }
+
+    /// Activity indicator for the NVIDIA overrides tab.
+    pub(crate) fn nvidia_tab_badge(&self, game: &Game) -> TabBadge {
+        if self
+            .upscalers
+            .overrides
+            .as_ref()
+            .filter(|draft| draft.game == game.id)
+            .and_then(OverrideDraft::loaded)
+            .is_some_and(|state| !state.changed_elsewhere().is_empty())
+        {
+            return TabBadge::Attention;
+        }
+        let set = self
+            .mods
+            .dlss_override(&game.id)
+            .map_or(0, |record| record.choice.len());
+        if set > 0 {
+            TabBadge::Count(set)
+        } else {
+            TabBadge::None
+        }
     }
 
     /// While the NVIDIA overrides tab shows a game its draft wasn't made for: a new draft from
@@ -237,6 +261,14 @@ impl GameManager {
                     draft.choice.clear();
                 }
             }
+            UpscalerMessage::DiscardOverrides => {
+                if let Some(draft) = &mut self.upscalers.overrides {
+                    draft.choice = self
+                        .mods
+                        .dlss_override(&draft.game)
+                        .map_or_default(|record| record.choice.clone());
+                }
+            }
             _ => {}
         }
     }
@@ -326,9 +358,8 @@ impl GameManager {
             title: "NVIDIA overrides",
             status: text(status).color(theme::text_secondary()),
             actions: vec![
-                button("Info")
+                icon_button(g::INFO, "NVIDIA overrides information")
                     .enabled(!self.dialog_open())
-                    .name("NVIDIA overrides information")
                     .on_click(UpscalerMessage::ShowOverridesInfo.into()),
             ],
             hint: hint_text,
@@ -346,28 +377,43 @@ impl GameManager {
             return col([header, working("Reading the game's driver profile…")])
                 .gap(theme::space::L);
         };
+        let dirty = record.map_or(!draft.choice.is_empty(), |record| {
+            draft.choice != record.choice
+        });
+        let changed_elsewhere = draft
+            .loaded()
+            .is_some_and(|state| !state.changed_elsewhere().is_empty());
         let save = if saving {
             working_button()
         } else {
             busy_width(accent_button("Save"))
-                .enabled(draft.loaded().is_some() && !self.mods_busy())
+                .enabled(
+                    draft.loaded().is_some() && !self.mods_busy() && (dirty || changed_elsewhere),
+                )
                 .name("Save NVIDIA overrides")
                 .tooltip("Set these in the game's driver profile")
                 .on_click(UpscalerMessage::SaveOverrides.into())
         };
         let mut form = self.overrides_form(draft);
-        // The form's buttons: Reset apart, Save at the right.
-        form.push(
-            row([
-                icon_text_button(g::RESET, "Reset to original")
-                    .enabled(draft.loaded().is_some() && !draft.choice.is_empty() && !saving)
-                    .name("Reset NVIDIA overrides to original")
-                    .on_click(UpscalerMessage::ResetOverrides.into()),
-                spacer(),
-                save,
-            ])
-            .gap(theme::space::S),
-        );
+        // The form's buttons: Reset and dirty state at the left, Save and Discard at the right.
+        let mut actions = vec![
+            icon_text_button(g::RESET, "Reset to original")
+                .enabled(draft.loaded().is_some() && !draft.choice.is_empty() && !saving)
+                .name("Reset NVIDIA overrides to original")
+                .on_click(UpscalerMessage::ResetOverrides.into()),
+        ];
+        if dirty {
+            actions.push(chip("Unsaved changes", theme::amber()));
+        }
+        actions.extend([
+            spacer(),
+            save,
+            busy_width(button("Discard"))
+                .enabled(draft.loaded().is_some() && !self.mods_busy() && dirty)
+                .name("Discard NVIDIA override changes")
+                .on_click(UpscalerMessage::DiscardOverrides.into()),
+        ]);
+        form.push(row(actions).gap(theme::space::S));
         col([header, card(form)]).gap(theme::space::L)
     }
 

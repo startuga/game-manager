@@ -107,9 +107,22 @@ pub struct GameSettings {
     other: serde_json::Map<String, serde_json::Value>,
 }
 
+/// Bounds and default for the Library tile cover size (percentage of the default 200×300 tile).
+pub const MIN_COVER_SIZE: u32 = 50;
+pub const DEFAULT_COVER_SIZE: u32 = 100;
+pub const MAX_COVER_SIZE: u32 = 140;
+
+fn default_cover_size() -> u32 {
+    DEFAULT_COVER_SIZE
+}
+
+fn is_default_cover_size(size: &u32) -> bool {
+    *size == DEFAULT_COVER_SIZE
+}
+
 /// How the library's lists are sorted and filtered: the choices of the sidebar's Sort and
-/// filters, kept under `library` in `game-settings.json`. What each choice shows is the app's
-/// business (`app/src/library.rs`).
+/// filters, plus the Library grid's cover size, kept under `library` in `game-settings.json`. What
+/// each choice shows is the app's business (`app/src/library.rs`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LibraryView {
@@ -125,6 +138,19 @@ pub struct LibraryView {
     /// The Smart Collection picked, if one is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collection: Option<Collection>,
+    /// Library tile cover size as a percentage (`MIN_COVER_SIZE..=MAX_COVER_SIZE`, default `100`).
+    #[serde(
+        default = "default_cover_size",
+        skip_serializing_if = "is_default_cover_size"
+    )]
+    pub cover_size: u32,
+}
+
+impl LibraryView {
+    /// The cover size percentage clamped to `MIN_COVER_SIZE..=MAX_COVER_SIZE`.
+    pub fn clamped_cover_size(&self) -> u32 {
+        self.cover_size.clamp(MIN_COVER_SIZE, MAX_COVER_SIZE)
+    }
 }
 
 impl Default for LibraryView {
@@ -135,6 +161,7 @@ impl Default for LibraryView {
             stores: Vec::new(),
             hidden: false,
             collection: None,
+            cover_size: DEFAULT_COVER_SIZE,
         }
     }
 }
@@ -450,15 +477,19 @@ fn save_appearance_in(file: &Path, appearance: &Appearance) -> Result<()> {
 
 fn load_library_view_from(file: &Path) -> Result<LibraryView> {
     let saved = load_settings_from(file)?.library;
-    Ok(saved
+    let mut view: LibraryView = saved
         .and_then(|value| serde_json::from_value(value).ok())
-        .unwrap_or_default())
+        .unwrap_or_default();
+    view.cover_size = view.clamped_cover_size();
+    Ok(view)
 }
 
 fn save_library_view_in(file: &Path, view: &LibraryView) -> Result<()> {
+    let mut normalized = view.clone();
+    normalized.cover_size = normalized.clamped_cover_size();
     // The default leaves no entry, like a game with nothing changed.
-    let value = (*view != LibraryView::default())
-        .then(|| serde_json::to_value(view).ok())
+    let value = (normalized != LibraryView::default())
+        .then(|| serde_json::to_value(&normalized).ok())
         .flatten();
     update_settings(file, |settings| settings.library = value)
 }
@@ -1075,6 +1106,7 @@ mod tests {
             stores: vec![Store::Steam, Store::Gog],
             hidden: true,
             collection: Some(Collection::Bits32),
+            cover_size: 70,
         };
         save_library_view_in(&file, &view).unwrap();
         assert_eq!(
@@ -1084,7 +1116,8 @@ mod tests {
                 "groupByStore": false,
                 "stores": ["Steam", "Gog"],
                 "hidden": true,
-                "collection": "bits32"
+                "collection": "bits32",
+                "coverSize": 70
             })
         );
         assert_eq!(load_library_view_from(&file).unwrap(), view);
@@ -1105,6 +1138,17 @@ mod tests {
             serde_json::json!({ "sort": "nameDescending", "groupByStore": true })
         );
         assert_eq!(load_library_view_from(&file).unwrap(), sorted);
+        // Out-of-range coverSize values in JSON are clamped to MIN..=MAX on load.
+        fs::write(&file, r#"{ "library": { "coverSize": 10 } }"#).unwrap();
+        assert_eq!(
+            load_library_view_from(&file).unwrap().cover_size,
+            MIN_COVER_SIZE
+        );
+        fs::write(&file, r#"{ "library": { "coverSize": 999 } }"#).unwrap();
+        assert_eq!(
+            load_library_view_from(&file).unwrap().cover_size,
+            MAX_COVER_SIZE
+        );
         // A newer version's choice: the default, and the games' settings still load.
         fs::write(
             &file,
@@ -1124,7 +1168,10 @@ mod tests {
 
     #[test]
     fn the_appearance_is_saved_with_the_other_choices() {
-        use crate::appearance::{Accent, AnimatedCovers, Backdrop, Theme};
+        use crate::appearance::{
+            Accent, AnimatedCovers, Backdrop, PlayButtonStyle, SurfaceTint, Theme, UiScale,
+            WindowBorder, WindowCorners,
+        };
         let dir = temp_dir("appearance");
         let file = dir.join(SETTINGS_FILE);
         assert_eq!(load_appearance_from(&file).unwrap(), Appearance::default());
@@ -1132,35 +1179,60 @@ mod tests {
         let saved = || -> serde_json::Value {
             serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap()
         };
-        let light = Appearance {
-            theme: Theme::Light,
-            backdrop: Backdrop::Solid,
-            accent: Accent::GameManager,
+        let custom = Appearance {
+            theme: Theme::Oled,
+            backdrop: Backdrop::Acrylic,
+            accent: Accent::Custom([0x10, 0xB9, 0x81]),
+            surface_tint: SurfaceTint::Subtle,
+            play_button: PlayButtonStyle::Accent,
+            window_corners: WindowCorners::Square,
+            window_border: WindowBorder::Accent,
+            ui_scale: UiScale::Compact,
             animated_covers: AnimatedCovers::Hovered,
         };
-        save_appearance_in(&file, &light).unwrap();
+        save_appearance_in(&file, &custom).unwrap();
         assert_eq!(
             saved()["appearance"],
             serde_json::json!({
-                "theme": "light",
-                "backdrop": "solid",
-                "accent": "gameManager",
+                "theme": "oled",
+                "backdrop": "acrylic",
+                "accent": "#10B981",
+                "surfaceTint": "subtle",
+                "playButton": "accent",
+                "windowCorners": "square",
+                "windowBorder": "accent",
+                "uiScale": "compact",
                 "animatedCovers": "hovered"
             })
         );
-        assert_eq!(load_appearance_from(&file).unwrap(), light);
+        assert_eq!(load_appearance_from(&file).unwrap(), custom);
         // The rest of the file stays; the library view keeps it.
         assert_eq!(saved()["later"], 1);
         save_library_view_in(&file, &LibraryView::default()).unwrap();
-        assert_eq!(load_appearance_from(&file).unwrap(), light);
-        // A file from before the choice existed: covers play as the app decides.
-        fs::write(&file, r#"{ "appearance": { "theme": "dark" } }"#).unwrap();
+        assert_eq!(load_appearance_from(&file).unwrap(), custom);
+        // A file from before newer choices existed: missing fields default and legacy
+        // `"gameManager"` accent migrates cleanly to a custom colour.
+        fs::write(
+            &file,
+            r#"{ "appearance": { "theme": "dark", "accent": "gameManager" } }"#,
+        )
+        .unwrap();
         let older = load_appearance_from(&file).unwrap();
         assert_eq!(
-            (older.theme, older.animated_covers),
-            (Theme::Dark, AnimatedCovers::Automatic)
+            (
+                older.theme,
+                older.accent,
+                older.ui_scale,
+                older.animated_covers
+            ),
+            (
+                Theme::Dark,
+                Accent::Custom([0xD7, 0x14, 0x3A]),
+                UiScale::Standard,
+                AnimatedCovers::Automatic
+            )
         );
-        // A newer version's choice: the default; back to the default, the entry goes.
+        // A newer version's unknown choice: the default; back to the default, the entry goes.
         fs::write(&file, r#"{ "appearance": { "theme": "sepia" } }"#).unwrap();
         assert_eq!(load_appearance_from(&file).unwrap(), Appearance::default());
         save_appearance_in(&file, &Appearance::default()).unwrap();

@@ -387,6 +387,12 @@ impl GameManager {
     /// Closes the flyout, and saves the view if it changed since it was read or saved.
     fn close_filters(&mut self, context: &Ctx<Message>) {
         self.filters.open = false;
+        self.save_library_view(context);
+    }
+
+    /// Saves `self.view` to `game-settings.json` in the background if it differs from the last
+    /// loaded or saved view (shared by the Sort & filters flyout and the Library cover size slider).
+    pub(crate) fn save_library_view(&mut self, context: &Ctx<Message>) {
         if self.view == self.filters.saved {
             return;
         }

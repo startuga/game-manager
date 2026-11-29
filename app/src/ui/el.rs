@@ -235,14 +235,29 @@ pub enum Kind<M> {
     },
     /// Drawn by a painter of its own.
     Paint(Painter),
+    /// A custom-painted interactive 2D surface (such as a colour picker's saturation/value square
+    /// or hue spectrum bar). Press and drag emit normalized `(x, y)` in `0.0..=1.0` to `on_input`;
+    /// release and arrow/Home/End/Page keys commit `(x, y)` to `on_change`.
+    Pad {
+        value: (f32, f32),
+        horizontal_only: bool,
+        /// Optional UI Automation value text (e.g. `"217°"` or `"#3B82F6 (76%, 96%)"`), stored as
+        /// `Box<str>` so `Kind` stays within `elements_stay_small`.
+        label: Option<Box<str>>,
+        painter: Painter,
+        on_input: Option<OnValue<M, (f32, f32)>>,
+        on_change: OnValue<M, (f32, f32)>,
+    },
     /// A slider from `min` to `max`, showing its value with `unit` ("60%"). Dragging moves it
-    /// (`input::UiState::sliding`) and `on_change` gets the value on release; the arrows,
-    /// Page Up/Down, Home and End send it at once.
+    /// (`input::UiState::sliding`) and `on_change` gets the value on release; when `on_input` is
+    /// set it also fires live on press and value-changing drag moves; the arrows, Page Up/Down,
+    /// Home and End send `on_change` at once.
     Slider {
         value: u32,
         min: u32,
         max: u32,
         unit: &'static str,
+        on_input: Option<OnValue<M, u32>>,
         on_change: OnValue<M, u32>,
     },
 }
@@ -614,7 +629,7 @@ impl<M> El<M> {
             || self.on_drag.is_some()
             || matches!(
                 self.kind,
-                Kind::DropDown { .. } | Kind::Edit { .. } | Kind::Slider { .. }
+                Kind::DropDown { .. } | Kind::Edit { .. } | Kind::Slider { .. } | Kind::Pad { .. }
             )
     }
 
@@ -754,8 +769,30 @@ pub fn paint<M>(
     El::new(Kind::Paint(Rc::new(painter)))
 }
 
+/// An interactive custom-painted 2D pad (`key` keeps a drag going across frame rebuilds). `value`
+/// is the current normalized `(x, y)` in `0.0..=1.0` used for keyboard stepping; release and keys
+/// send normalized `(x, y)` to `on_change`. Chain `.on_pad_input(...)` for live updates while
+/// pressing or dragging.
+pub fn pad<M>(
+    key: impl Into<String>,
+    value: (f32, f32),
+    painter: impl Fn(&mut super::render::Painter<'_>, Rect, Interaction) + 'static,
+    on_change: impl Fn((f32, f32)) -> M + 'static,
+) -> El<M> {
+    El::new(Kind::Pad {
+        value: (value.0.clamp(0.0, 1.0), value.1.clamp(0.0, 1.0)),
+        horizontal_only: false,
+        label: None,
+        painter: Rc::new(painter),
+        on_input: None,
+        on_change: Rc::new(on_change),
+    })
+    .key(key)
+}
+
 /// A slider from `min` to `max` with its value written after it in `unit`. `key` keeps a drag
-/// going across frames; `on_change` gets the value picked.
+/// going across frames; `on_change` gets the committed value (release, keyboard, UIA). Chain
+/// `.on_input(...)` for live preview messages while dragging.
 pub fn slider<M>(
     key: impl Into<String>,
     value: u32,
@@ -768,6 +805,7 @@ pub fn slider<M>(
         min,
         max: max.max(min),
         unit,
+        on_input: None,
         on_change: Rc::new(on_change),
     })
     .key(key)
@@ -776,6 +814,44 @@ pub fn slider<M>(
 }
 
 impl<M> El<M> {
+    /// Live preview callback for a `slider` while the user presses or drags it (the committed
+    /// value still arrives through `on_change` on release).
+    pub fn on_input(mut self, handler: impl Fn(u32) -> M + 'static) -> Self {
+        if let Kind::Slider { on_input, .. } = &mut self.kind {
+            *on_input = Some(Rc::new(handler));
+        }
+        self
+    }
+
+    /// Live preview callback for a `pad` while the user presses or drags inside it (the committed
+    /// coordinates still arrive through `on_change` on release).
+    pub fn on_pad_input(mut self, handler: impl Fn((f32, f32)) -> M + 'static) -> Self {
+        if let Kind::Pad { on_input, .. } = &mut self.kind {
+            *on_input = Some(Rc::new(handler));
+        }
+        self
+    }
+
+    /// Marks a `pad` as 1D horizontal (such as a Hue spectrum bar) so `↑`/`↓` arrows do not emit
+    /// redundant vertical steps.
+    pub fn horizontal_only(mut self) -> Self {
+        if let Kind::Pad {
+            horizontal_only, ..
+        } = &mut self.kind
+        {
+            *horizontal_only = true;
+        }
+        self
+    }
+
+    /// Sets the accessible UI Automation value text for a `pad` (e.g. `"217°"` or `"#3B82F6"`).
+    pub fn pad_value(mut self, text: impl Into<String>) -> Self {
+        if let Kind::Pad { label, .. } = &mut self.kind {
+            *label = Some(text.into().into_boxed_str());
+        }
+        self
+    }
+
     /// A text box's Enter.
     pub fn on_enter(mut self, message: M) -> Self {
         if let Kind::Edit { on_enter, .. } = &mut self.kind {

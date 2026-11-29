@@ -131,6 +131,7 @@ impl<'a, T: Measure> Layout<'a, T> {
             | Kind::Spinner
             | Kind::Edit { .. }
             | Kind::Paint(_)
+            | Kind::Pad { .. }
             | Kind::Slider { .. } => (0.0, 0.0),
         };
         let width = match el.width {

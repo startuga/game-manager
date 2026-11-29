@@ -70,10 +70,10 @@ use gm_core::mods::{ModsFile, dxvk, updates};
 use gm_core::nvidia::ProfileState;
 use gm_core::{Game, Launch, Store};
 use library::LibraryView;
-use mods_view::{DxvkSettings, DxvkSettingsEdit, ModDialog, ModKind};
+use mods_view::{DxvkDraft, DxvkSettingsEdit, ModDialog, ModKind};
 use my_pc::{MyPcMessage, MyPcState};
 use page_art::{PageArtMessage, PageArtState};
-use reshade_panel::{AddonLibrary, ReshadePanel, ShaderLibrary};
+use reshade_panel::{AddonLibrary, ReshadePanel, ShaderFilter, ShaderLibrary};
 use settings_page::SettingsMessage;
 use shell::ctx::{Ctx, FilePicker, WindowCommand};
 use shell::{App, WindowInfo};
@@ -123,12 +123,10 @@ pub(crate) enum GameTab {
     Nvidia,
 }
 
-/// The ReShade tab's views.
+/// The ReShade tab's sub-views below the pinned ReShade Status & Build card.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ReshadeView {
-    /// Install, Reinstall, Uninstall and the settings.
     #[default]
-    Install,
     Shaders,
     Addons,
 }
@@ -151,6 +149,10 @@ enum Message {
     ClearSearch,
     /// The sidebar's Sort and filters button and its flyout (`filter_menu.rs`).
     Filter(FilterMessage),
+    /// Live cover size preview while dragging the Library header slider (no disk write).
+    LibraryCoverSizePreview(u32),
+    /// Committed cover size from the Library header slider or reset button (saved to settings).
+    LibraryCoverSize(u32),
     /// A store's group in the sidebar was folded or unfolded.
     ToggleStore(Store),
     /// The game menu and its Rename and Uninstall dialogs (`game_menu.rs`).
@@ -247,20 +249,27 @@ enum Message {
     ModsLoaded(Result<ModsFile, String>),
     /// A mod line's latest build (by request generation), for its update notice (`None`: not known).
     ModLatest(u64, updates::Line, Option<updates::Latest>),
-    /// Installs DXVK in the selected game, or reinstalls it.
+    /// Installs or switches DXVK in the selected game using its inline build & config draft.
     InstallDxvk,
     UninstallDxvk(String),
+    /// Installs DXVK while moving an existing DLL-mode ReShade to its Vulkan layer safely.
+    MigrateDxvkAndReshade,
+    /// Opens DXVK's folder (selecting `dxvk.conf` when present).
+    OpenDxvkConfig,
     /// A mod was installed, uninstalled or set up: `mods.json` as saved, or what failed.
     ModJobDone(Result<ModsFile, String>),
     /// Opens the web page a mod was downloaded from.
     OpenModPage(String),
     ShowDxvkInfo,
-    ShowDxvkSettings,
     DxvkSettingsEdited(DxvkSettingsEdit),
+    /// Saves the inline DXVK config (`dxvk.conf` & NVIDIA HDR settings).
+    SaveDxvkConfig,
+    /// Reverts unsaved inline DXVK config edits back to `mods.json`.
+    DiscardDxvkConfig,
     /// HDR-mod's own configs in its latest build (by request generation), or what failed.
     HdrModConfigsLoaded(u64, Result<Vec<String>, String>),
-    /// A game's NVIDIA driver profile, read for DXVK settings (by request generation; `None`: no
-    /// NVIDIA driver).
+    /// A game's NVIDIA driver profile, read for DXVK HDR settings (by request generation; `None`:
+    /// no NVIDIA driver).
     NvidiaLoaded(u64, String, Result<Option<ProfileState>, String>),
     /// A 32-bit game's Large Address Aware status (by probe generation).
     LaaLoaded(u64, String, Result<Laa, String>),
@@ -272,12 +281,15 @@ enum Message {
     /// What a game's ReShade row and graphics line read from the disk (by probe generation):
     /// DXVK in its folder, the Vulkan layer.
     ReshadeLoaded(u64, String, ReshadeStatus),
-    /// Installs ReShade in the selected game, or reinstalls it.
+    /// Installs or switches ReShade in the selected game using its inline Build pill.
     InstallReshade,
+    /// 1-click shortcut from Add-ons to switch a `No Addons` game to ReShade Stable.
+    SwitchReshadeStable,
     UninstallReshade(String),
+    /// Opens the folder where ReShade is installed.
+    OpenReshadeFolder,
     ShowReshadeInfo,
-    ShowReshadeSettings,
-    /// The variant picked in ReShade settings; `None` is ignored.
+    /// The build picked in the inline ReShade Build pills; `None` is ignored.
     ReshadeVariantChosen(Option<usize>),
     /// The shader pack list, the user's choices and the cached packs' effects, or what failed.
     ShaderLibraryLoaded(u64, Result<ShaderLibrary, String>),
@@ -290,6 +302,7 @@ enum Message {
     ShaderExpandAll,
     ShaderDeselectAll,
     ShaderSearch(String),
+    ShaderFilter(ShaderFilter),
     /// A pack downloaded for its effects, or what failed.
     ShaderPackDownloaded(String, Result<Vec<String>, String>),
     /// Saves the shader selection and deploys it to every game with ReShade.
@@ -381,6 +394,8 @@ struct GameManager {
     artwork: artwork::ArtworkState,
     /// How the window looks, as chosen in Settings.
     appearance: Appearance,
+    /// Transient HSV/hex UI state for Settings ▸ Appearance's custom accent picker.
+    accent_picker: settings_page::AccentPickerState,
     /// What Windows' personalization settings say (light or dark apps, accent, Mica).
     windows_look: WindowsLook,
     /// Graphics APIs by game id, once looked up (`None`: none found).
@@ -432,11 +447,15 @@ struct GameManager {
     /// Packs being downloaded to list their effects, and those that failed.
     packs_downloading: HashSet<String>,
     pack_errors: HashMap<String, String>,
-    /// HDR-mod's own configs, listed once the settings dialog shows HDR-mod (`Err`: what failed,
-    /// tried again when the dialog opens again).
+    /// Inline DXVK build & `dxvk.conf` draft while the DXVK & LAA tab shows.
+    dxvk_draft: Option<DxvkDraft>,
+    /// Inline ReShade build selection for the active game until installed or switched.
+    reshade_variant: Option<(String, ReshadeVariant)>,
+    /// HDR-mod's own configs, listed once the DXVK & LAA tab selects HDR-mod (`Err`: what failed,
+    /// retried when returning to the tab).
     hdr_mod_configs: AsyncSlot<Result<Vec<String>, String>>,
-    /// The selected game's NVIDIA driver profile, read when DXVK settings open, and its request
-    /// generation so slower reads from an earlier dialog open are dropped.
+    /// The selected game's NVIDIA driver profile, read while the DXVK & LAA tab shows, and its
+    /// request generation so slower reads from an earlier tab visit are dropped.
     nvidia_profile: Option<Result<Option<ProfileState>, String>>,
     nvidia_profile_gen: u64,
     /// The My PC page: the last snapshot and the changes running.
@@ -538,7 +557,8 @@ impl App for GameManager {
         self.want_icons(ctx);
         // The game page's background and logo, whenever another game shows.
         self.request_page_art(ctx);
-        // Whatever showed HDR-mod in DXVK settings, its configs are listed.
+        // Inline DXVK draft, NVIDIA driver profile read, and HDR-mod config list while on DXVK & LAA.
+        self.sync_dxvk_tab(ctx);
         self.request_hdr_mod_configs(ctx);
         // The Upscalers and NVIDIA overrides tabs' DLLs and the overrides' draft, while open.
         self.request_upscalers(ctx);
@@ -559,7 +579,7 @@ impl App for GameManager {
     }
 
     /// Escape closes the topmost of a dialog, the game menu, the Sort and filters flyout, then
-    /// leaves My PC or Settings, or Shaders and Add-ons for the ReShade view.
+    /// leaves My PC or Settings.
     fn escape(&self) -> Option<Message> {
         if let Some(message) = self
             .dialog_escape()
@@ -570,14 +590,7 @@ impl App for GameManager {
         } else {
             match self.page {
                 Page::MyPc | Page::Settings => Some(Message::Page(Page::Game)),
-                Page::Library => None,
-                Page::Game
-                    if self.tab == GameTab::Reshade
-                        && self.reshade_view != ReshadeView::Install =>
-                {
-                    Some(Message::ReshadeView(ReshadeView::Install))
-                }
-                Page::Game => None,
+                Page::Library | Page::Game => None,
             }
         }
     }
@@ -655,7 +668,7 @@ impl GameManager {
             selected: None,
             page: Page::Library,
             tab: GameTab::Overview,
-            reshade_view: ReshadeView::Install,
+            reshade_view: ReshadeView::Shaders,
             sidebar_width: ui::theme::SIDEBAR_WIDTH,
             launching: None,
             finding_nexus_mods: false,
@@ -663,6 +676,7 @@ impl GameManager {
             covers: CoverState::default(),
             page_art: PageArtState::default(),
             artwork: artwork::ArtworkState::default(),
+            accent_picker: settings_page::AccentPickerState::from_appearance(&appearance),
             appearance,
             windows_look,
             graphics: AsyncMap::default(),
@@ -690,6 +704,8 @@ impl GameManager {
             addon_library: None,
             packs_downloading: HashSet::new(),
             pack_errors: HashMap::new(),
+            dxvk_draft: None,
+            reshade_variant: None,
             hdr_mod_configs: AsyncSlot::default(),
             nvidia_profile: None,
             nvidia_profile_gen: 0,
@@ -869,14 +885,17 @@ impl GameManager {
             Some(Modal::Rename(rename)) => !ids.contains(rename.id.as_str()),
             Some(Modal::Uninstall(uninstall)) => !ids.contains(uninstall.id.as_str()),
             Some(Modal::RemoveGame(id)) => !ids.contains(id.as_str()),
-            Some(Modal::Mod(
-                ModDialog::Settings { game_id, .. } | ModDialog::ReshadeSettings { game_id, .. },
-            )) => !ids.contains(game_id.as_str()),
             _ => false,
         };
         if modal_gone {
             self.modal = None;
         }
+        let _ = self
+            .dxvk_draft
+            .take_if(|draft| !ids.contains(draft.game_id.as_str()));
+        let _ = self
+            .reshade_variant
+            .take_if(|(id, _)| !ids.contains(id.as_str()));
         let _ = self
             .menu
             .open
@@ -884,14 +903,16 @@ impl GameManager {
         self.artwork.close_if_game_missing(&ids);
     }
 
-    /// Shows another page. Leaving the game page leaves its Shaders or Add-ons view
-    /// (`leave_reshade_view`) and drops its decoded page art textures.
+    /// Shows another page. Leaving the game page drops unsaved ReShade/DXVK drafts and decoded
+    /// page art textures.
     fn go_to(&mut self, page: Page, context: &Ctx<Message>) {
         if page == self.page {
             return;
         }
         if self.page == Page::Game {
-            self.leave_reshade_view(context);
+            self.leave_reshade_view();
+            self.dxvk_draft = None;
+            self.nvidia_profile = None;
             self.page_art.clear_pictures();
         }
         self.page = page;
@@ -905,11 +926,14 @@ impl GameManager {
         }
     }
 
-    /// Selects a game and shows its page. Another game first leaves the Shaders or Add-ons view
-    /// of the one before (the view opens again for the new game).
+    /// Selects a game and shows its page. Another game drops unsaved ReShade/DXVK drafts of the
+    /// one before (the active view opens again for the new game).
     fn select(&mut self, id: String, context: &Ctx<Message>) {
         if self.selected.as_deref() != Some(id.as_str()) {
-            self.leave_reshade_view(context);
+            self.leave_reshade_view();
+            self.dxvk_draft = None;
+            self.nvidia_profile = None;
+            self.reshade_variant = None;
             // Its While playing card's displays (one may have been plugged in).
             self.play.forget_displays();
         }
@@ -929,7 +953,7 @@ impl GameManager {
         if let Some(panel) = &self.reshade_panel
             && panel.game.as_ref().map(|(id, _)| id.as_str()) != self.selected.as_deref()
         {
-            self.leave_reshade_view(context);
+            self.leave_reshade_view();
         }
         let deploying =
             matches!(self.mod_job, Some((_, ModKind::Deploy))) || self.queued_deploy.is_some();
@@ -944,7 +968,6 @@ impl GameManager {
         match self.reshade_view {
             ReshadeView::Shaders => self.open_reshade_panel("shaders", context),
             ReshadeView::Addons => self.open_reshade_panel("addons", context),
-            ReshadeView::Install => {}
         }
     }
 
@@ -1146,6 +1169,13 @@ impl GameManager {
                 }
             }
             Message::Filter(message) => self.handle_filter(message, context),
+            Message::LibraryCoverSizePreview(size) => {
+                self.view.cover_size = size.clamp(library::MIN_COVER_SIZE, library::MAX_COVER_SIZE);
+            }
+            Message::LibraryCoverSize(size) => {
+                self.view.cover_size = size.clamp(library::MIN_COVER_SIZE, library::MAX_COVER_SIZE);
+                self.save_library_view(context);
+            }
             Message::ToggleStore(store) => {
                 if !self.folded.remove(&store) {
                     self.folded.insert(store);
@@ -1160,7 +1190,11 @@ impl GameManager {
             Message::Page(page) => self.go_to(page, context),
             Message::Tab(tab) => {
                 if tab != GameTab::Reshade {
-                    self.leave_reshade_view(context);
+                    self.leave_reshade_view();
+                }
+                if tab != GameTab::Mods {
+                    self.dxvk_draft = None;
+                    self.nvidia_profile = None;
                 }
                 self.tab = tab;
                 // The game's upscaler DLLs are looked for only while these tabs show
@@ -1169,7 +1203,7 @@ impl GameManager {
             }
             Message::ReshadeView(view) => {
                 if view != self.reshade_view {
-                    self.leave_reshade_view(context);
+                    self.leave_reshade_view();
                     self.reshade_view = view;
                 }
             }
@@ -1243,6 +1277,8 @@ impl GameManager {
             Message::ModsLoaded(Ok(mods)) => {
                 self.mods = mods;
                 self.filters.mods_ready = true;
+                self.dxvk_draft = None;
+                self.reshade_variant = None;
                 // The LAA status depends on what mods.json says was patched, ReShade's on
                 // whether it lists DXVK, the upscalers' on what was swapped.
                 self.laa.clear();
@@ -1259,19 +1295,62 @@ impl GameManager {
                 self.error = Some(e);
             }
             Message::InstallDxvk => {
-                let Some(game) = self.selected_game() else {
+                let Some(game) = self.selected_game().cloned() else {
                     return;
                 };
-                let Some(api) = self.mod_api(game) else {
+                let Some(api) = self.mod_api(&game) else {
                     return;
                 };
-                let game = game.clone();
+                let draft = self.dxvk_draft_for(&game);
                 if !self.begin_mod_job(&game.id, ModKind::Dxvk) {
                     return;
                 }
                 context.spawn_background(move || {
-                    Message::ModJobDone(dxvk::install(&game, api).map_err(|e| e.to_string()))
+                    let done = dxvk::install_with(
+                        &game,
+                        api,
+                        draft.settings.variant,
+                        draft.settings.config,
+                        draft.settings.nvidia,
+                    );
+                    Message::ModJobDone(done.map_err(|e| e.to_string()))
                 });
+            }
+            Message::MigrateDxvkAndReshade => {
+                let Some(game) = self.selected_game().cloned() else {
+                    return;
+                };
+                let Some(api) = self.mod_api(&game) else {
+                    return;
+                };
+                let draft = self.dxvk_draft_for(&game);
+                if !self.begin_mod_job(&game.id, ModKind::Dxvk) {
+                    return;
+                }
+                context.spawn_background(move || {
+                    let done = reshade::migrate_to_layer_with_dxvk(
+                        &game,
+                        api,
+                        draft.settings.variant,
+                        draft.settings.config,
+                        draft.settings.nvidia,
+                    );
+                    Message::ModJobDone(done.map_err(|e| e.to_string()))
+                });
+            }
+            Message::OpenDxvkConfig => {
+                let Some(installed) = self
+                    .selected_game()
+                    .and_then(|game| self.mods.dxvk(&game.id))
+                    .and_then(|state| state.installed.as_ref())
+                else {
+                    return;
+                };
+                let conf = installed.folder.join("dxvk.conf");
+                let select = conf.is_file().then_some(conf.as_path());
+                self.error = gm_core::open_folder(&installed.folder, select)
+                    .err()
+                    .map(|e| e.to_string());
             }
             Message::UninstallDxvk(id) => {
                 let Some(game) = self.games.iter().find(|game| game.id == id).cloned() else {
@@ -1285,7 +1364,42 @@ impl GameManager {
                 });
             }
             Message::ModJobDone(done) => {
-                self.mod_job = None;
+                let finished = self.mod_job.take();
+                if let Some((job_game, job_kind)) = finished {
+                    if job_kind == ModKind::Dxvk
+                        && self
+                            .dxvk_draft
+                            .as_ref()
+                            .is_some_and(|draft| draft.game_id == job_game)
+                    {
+                        self.dxvk_draft = None;
+                    }
+                    if matches!(job_kind, ModKind::Dxvk | ModKind::Overrides)
+                        && self.selected.as_deref() == Some(job_game.as_str())
+                    {
+                        if self.page == Page::Game
+                            && self.tab == GameTab::Mods
+                            && self
+                                .dxvk_draft
+                                .as_ref()
+                                .is_some_and(|draft| draft.game_id == job_game)
+                            && let Some(game) = self.selected_game().cloned()
+                        {
+                            self.reload_dxvk_nvidia_profile(&game, context);
+                        } else {
+                            self.nvidia_profile = None;
+                            self.nvidia_profile_gen += 1;
+                        }
+                    }
+                    if matches!(job_kind, ModKind::Reshade | ModKind::Dxvk)
+                        && self
+                            .reshade_variant
+                            .as_ref()
+                            .is_some_and(|(id, _)| *id == job_game)
+                    {
+                        self.reshade_variant = None;
+                    }
+                }
                 if let Some((settings, to)) = self.queued_deploy.take() {
                     self.save_and_deploy(settings, to, context);
                 }
@@ -1336,47 +1450,60 @@ impl GameManager {
                     Message::ModJobDone(done.map_err(|e| e.to_string()))
                 });
             }
-            Message::ShowDxvkSettings => {
-                let Some(game) = self.selected_game() else {
-                    return;
-                };
-                let state = self.mods.dxvk(&game.id).cloned().unwrap_or_default();
-                let (id, program) = (game.id.clone(), game.program.clone());
-                // The driver profile as it is now, for the NVIDIA section.
-                self.nvidia_profile = None;
-                self.nvidia_profile_gen += 1;
-                let generation = self.nvidia_profile_gen;
-                if let Some(exe) = program.as_deref().and_then(Path::file_name) {
-                    let exe = exe.to_string_lossy().into_owned();
-                    let load_id = id.clone();
-                    context.spawn_background(move || {
-                        let read = gm_core::nvidia::read(&exe).map_err(|e| e.to_string());
-                        Message::NvidiaLoaded(generation, load_id, read)
-                    });
-                }
-                self.modal = Some(Modal::Mod(ModDialog::Settings {
-                    game_id: id,
-                    settings: DxvkSettings::new(state.variant, state.config, state.nvidia),
-                }));
-                // A list that failed (offline) is asked for again.
-                if matches!(self.hdr_mod_configs.get(), Some(Err(_))) {
-                    self.hdr_mod_configs.clear();
-                }
-            }
             Message::NvidiaLoaded(generation, id, read) => {
-                let matches_dialog = matches!(
-                    self.mod_dialog(),
-                    Some(ModDialog::Settings { game_id, .. }) if *game_id == id
-                );
-                if generation == self.nvidia_profile_gen && matches_dialog {
+                let matches_tab = self.page == Page::Game
+                    && self.tab == GameTab::Mods
+                    && self.selected.as_deref() == Some(id.as_str());
+                if generation == self.nvidia_profile_gen && matches_tab {
                     self.nvidia_profile = Some(read);
                 } else {
                     context.quiet();
                 }
             }
             Message::DxvkSettingsEdited(edit) => {
-                if let Some(ModDialog::Settings { settings, .. }) = self.mod_dialog_mut() {
-                    settings.edit(edit);
+                let Some(game) = self.selected_game().cloned() else {
+                    return;
+                };
+                let saved = self.mods.dxvk(&game.id).cloned().unwrap_or_default();
+                let draft = self
+                    .dxvk_draft
+                    .get_or_insert_with(|| DxvkDraft::for_game(&game.id, &saved));
+                if draft.game_id != game.id {
+                    *draft = DxvkDraft::for_game(&game.id, &saved);
+                }
+                draft.edit(edit);
+            }
+            Message::SaveDxvkConfig => {
+                let Some(game) = self.selected_game().cloned() else {
+                    return;
+                };
+                let draft = self.dxvk_draft_for(&game);
+                let api = self.mod_api(&game);
+                if !self.begin_mod_job(&game.id, ModKind::Dxvk) {
+                    return;
+                }
+                context.spawn_background(move || {
+                    let saved = dxvk::save_settings(
+                        &game,
+                        api,
+                        draft.settings.variant,
+                        draft.settings.config,
+                        draft.settings.nvidia,
+                    );
+                    Message::ModJobDone(saved.map_err(|e| e.to_string()))
+                });
+            }
+            Message::DiscardDxvkConfig => {
+                let Some(game) = self.selected_game().cloned() else {
+                    return;
+                };
+                let saved = self.mods.dxvk(&game.id).cloned().unwrap_or_default();
+                if let Some(draft) = self
+                    .dxvk_draft
+                    .as_mut()
+                    .filter(|draft| draft.game_id == game.id)
+                {
+                    draft.discard_config(&saved);
                 }
             }
             Message::HdrModConfigsLoaded(generation, configs) => {
@@ -1391,6 +1518,7 @@ impl GameManager {
             | Message::ShaderExpandAll
             | Message::ShaderDeselectAll
             | Message::ShaderSearch(_)
+            | Message::ShaderFilter(_)
             | Message::ShaderPackDownloaded(..)
             | Message::DeployShaders
             | Message::CloseReshadePanel
@@ -1455,18 +1583,38 @@ impl GameManager {
                 }
             }
             Message::InstallReshade => {
-                let Some(game) = self.selected_game() else {
+                let Some(game) = self.selected_game().cloned() else {
                     return;
                 };
-                let Some(api) = self.mod_api(game) else {
+                let Some(api) = self.mod_api(&game) else {
                     return;
                 };
-                let game = game.clone();
+                let variant = self.effective_reshade_variant(&game);
                 if !self.begin_mod_job(&game.id, ModKind::Reshade) {
                     return;
                 }
                 context.spawn_background(move || {
-                    Message::ModJobDone(reshade::install(&game, api).map_err(|e| e.to_string()))
+                    Message::ModJobDone(
+                        reshade::install_variant(&game, api, variant).map_err(|e| e.to_string()),
+                    )
+                });
+            }
+            Message::SwitchReshadeStable => {
+                let Some(game) = self.selected_game().cloned() else {
+                    return;
+                };
+                let Some(api) = self.mod_api(&game) else {
+                    return;
+                };
+                self.reshade_variant = Some((game.id.clone(), ReshadeVariant::Stable));
+                if !self.begin_mod_job(&game.id, ModKind::Reshade) {
+                    return;
+                }
+                context.spawn_background(move || {
+                    Message::ModJobDone(
+                        reshade::install_variant(&game, api, ReshadeVariant::Stable)
+                            .map_err(|e| e.to_string()),
+                    )
                 });
             }
             Message::UninstallReshade(id) => {
@@ -1480,25 +1628,25 @@ impl GameManager {
                     Message::ModJobDone(reshade::uninstall(&game).map_err(|e| e.to_string()))
                 });
             }
-            Message::ShowReshadeInfo => self.modal = Some(Modal::Mod(ModDialog::ReshadeInfo)),
-            Message::ShowReshadeSettings => {
-                let Some(game) = self.selected_game() else {
+            Message::OpenReshadeFolder => {
+                let Some(installed) = self
+                    .selected_game()
+                    .and_then(|game| self.mods.reshade(&game.id))
+                    .and_then(|state| state.installed.as_ref())
+                else {
                     return;
                 };
-                let variant = self
-                    .mods
-                    .reshade(&game.id)
-                    .map_or(ReshadeVariant::default(), |state| state.variant);
-                self.modal = Some(Modal::Mod(ModDialog::ReshadeSettings {
-                    game_id: game.id.clone(),
-                    variant,
-                }));
+                self.error = gm_core::open_folder(&installed.folder, None)
+                    .err()
+                    .map(|e| e.to_string());
             }
+            Message::ShowReshadeInfo => self.modal = Some(Modal::Mod(ModDialog::ReshadeInfo)),
             Message::ReshadeVariantChosen(index) => {
-                if let Some(ModDialog::ReshadeSettings { variant, .. }) = self.mod_dialog_mut()
-                    && let Some(&chosen) = index.and_then(|index| ReshadeVariant::ALL.get(index))
-                {
-                    *variant = chosen;
+                if let (Some(game), Some(&chosen)) = (
+                    self.selected_game(),
+                    index.and_then(|index| ReshadeVariant::ALL.get(index)),
+                ) {
+                    self.reshade_variant = Some((game.id.clone(), chosen));
                 }
             }
             Message::AskFirst(confirm) => {
@@ -1513,43 +1661,9 @@ impl GameManager {
                 if result != DialogResult::Primary {
                     return;
                 }
-                match dialog {
+                if let ModDialog::Confirm(confirm) = dialog {
                     // A removal said yes to: what it asked about now runs.
-                    ModDialog::Confirm(confirm) => self.handle(*confirm.then, context),
-                    ModDialog::Settings { game_id, settings } => {
-                        let Some(game) = self.games.iter().find(|game| game.id == game_id).cloned()
-                        else {
-                            return;
-                        };
-                        let api = self.mod_api(&game);
-                        if !self.begin_mod_job(&game.id, ModKind::Dxvk) {
-                            return;
-                        }
-                        context.spawn_background(move || {
-                            let saved = dxvk::save_settings(
-                                &game,
-                                api,
-                                settings.variant,
-                                settings.config,
-                                settings.nvidia,
-                            );
-                            Message::ModJobDone(saved.map_err(|e| e.to_string()))
-                        });
-                    }
-                    ModDialog::ReshadeSettings { game_id, variant } => {
-                        let Some(game) = self.games.iter().find(|game| game.id == game_id).cloned()
-                        else {
-                            return;
-                        };
-                        if !self.begin_mod_job(&game.id, ModKind::Reshade) {
-                            return;
-                        }
-                        context.spawn_background(move || {
-                            let saved = reshade::save_settings(&game, variant);
-                            Message::ModJobDone(saved.map_err(|e| e.to_string()))
-                        });
-                    }
-                    _ => {}
+                    self.handle(*confirm.then, context);
                 }
             }
             Message::EditField(field, value) => {
@@ -1843,7 +1957,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mod_dialog_targets_its_own_game_even_when_scan_changes_selection() {
+    fn inline_mod_drafts_prune_when_game_vanishes_and_confirm_targets_its_own_game() {
         let ctx = Ctx::headless();
         let mut app = GameManager::for_test();
         let alpha = test_game("steam:10", "Alpha", Store::Steam);
@@ -1853,34 +1967,37 @@ mod tests {
             &ctx,
         );
         app.update(Message::Select(Some(beta.id.clone())), &ctx);
+        app.update(Message::Tab(GameTab::Mods), &ctx);
         assert_eq!(app.selected.as_deref(), Some("steam:20"));
-
-        // Open DXVK settings for Beta, then an auto-scan removes Beta so selection moves to Alpha
-        // and the ghost modal closes automatically.
-        app.update(Message::ShowDxvkSettings, &ctx);
         assert!(matches!(
-            app.mod_dialog(),
-            Some(ModDialog::Settings { game_id, .. }) if game_id == "steam:20"
+            app.dxvk_draft.as_ref(),
+            Some(draft) if draft.game_id == "steam:20"
         ));
+
+        // Rescan removes Beta -> selection moves to Alpha and Beta's inline DXVK draft is pruned.
         app.update(Message::Scanned(vec![alpha.clone()], Vec::new()), &ctx);
         assert_eq!(app.selected.as_deref(), Some("steam:10"));
-        assert!(
-            app.modal.is_none(),
-            "modal targeting uninstalled game must close on scan"
-        );
+        assert!(matches!(
+            app.dxvk_draft.as_ref(),
+            Some(draft) if draft.game_id == "steam:10"
+        ));
 
-        // Confirming the closed dialog is a safe no-op and must NOT modify Alpha.
-        let _ = ctx.take_spawn_counts();
-        app.update(Message::ModDialogClosed(DialogResult::Primary), &ctx);
-        assert!(app.mod_job.is_none());
-
-        // When Beta is still present but selection changed to Alpha, confirming still targets Beta.
+        // When Beta is present and a Confirm uninstall dialog targets Beta, confirming still
+        // targets Beta even if selection moves to Alpha.
         app.update(
             Message::Scanned(vec![alpha.clone(), beta.clone()], Vec::new()),
             &ctx,
         );
         app.update(Message::Select(Some(beta.id.clone())), &ctx);
-        app.update(Message::ShowReshadeSettings, &ctx);
+        app.update(
+            Message::AskFirst(mods_view::Confirm {
+                title: "Uninstall ReShade?".into(),
+                text: String::new(),
+                action: "Uninstall",
+                then: Box::new(Message::UninstallReshade("steam:20".into())),
+            }),
+            &ctx,
+        );
         app.selected = Some(alpha.id.clone());
         app.update(Message::ModDialogClosed(DialogResult::Primary), &ctx);
         assert_eq!(app.mod_job, Some(("steam:20".to_owned(), ModKind::Reshade)));
@@ -2002,6 +2119,74 @@ mod tests {
         ] {
             app.tab = tab;
             layout_page(&app);
+        }
+    }
+
+    #[test]
+    fn cover_size_slider_stays_stationary_while_dragging_across_default() {
+        struct FixedMeasure;
+        impl ui::layout::Measure for FixedMeasure {
+            fn text(&self, spec: &ui::el::TextSpec, max_width: f32) -> (f32, f32) {
+                let width = spec.text.chars().count() as f32 * 7.0;
+                if !spec.wrap || width <= max_width {
+                    (width, 16.0)
+                } else {
+                    let lines = (width / max_width.max(7.0)).ceil();
+                    (max_width, lines * 16.0)
+                }
+            }
+        }
+
+        fn find_placed(placed: &ui::layout::Placed, id: u64) -> Option<ui::el::Rect> {
+            if placed.id == id {
+                return Some(placed.rect);
+            }
+            placed.children.iter().find_map(|c| find_placed(c, id))
+        }
+
+        fn find_by_name<'a>(
+            el: &'a ui::el::El<Message>,
+            name: &str,
+        ) -> Option<&'a ui::el::El<Message>> {
+            if el.name.as_deref() == Some(name) {
+                return Some(el);
+            }
+            el.children.iter().find_map(|c| find_by_name(c, name))
+        }
+
+        let ctx = Ctx::headless();
+        let mut app = GameManager::for_test();
+        let g1 = test_game("steam:220", "Half-Life 2", Store::Steam);
+        let g2 = test_game("epic:aw2", "Alan Wake II", Store::Epic);
+        app.update(Message::Scanned(vec![g1, g2], Vec::new()), &ctx);
+        app.page = Page::Library;
+
+        let window = WindowInfo {
+            size: (1180.0, 760.0),
+            maximized: false,
+        };
+        let scrolls = HashMap::new();
+        let slider_id = ui::layout::key_id("library:cover-size");
+        let measure_at = |app: &mut GameManager, size: u32| {
+            app.update(Message::LibraryCoverSizePreview(size), &ctx);
+            let root = app.view(&window);
+            let reset = find_by_name(&root, "Reset cover size").expect("reset button present");
+            let reset_enabled = reset.enabled;
+            let placed = ui::layout::Layout::new(&FixedMeasure, &scrolls)
+                .place(&root, ui::el::Rect::new(0.0, 0.0, 1180.0, 760.0));
+            let rect = find_placed(&placed, slider_id).expect("cover size slider placed");
+            (rect, reset_enabled)
+        };
+
+        let (rect_100, reset_100) = measure_at(&mut app, library::DEFAULT_COVER_SIZE);
+        assert!(!reset_100, "Reset button should be disabled at 100%");
+        for size in [99, 50, 101, 140] {
+            let (rect, reset_enabled) = measure_at(&mut app, size);
+            assert!(reset_enabled, "Reset button should be enabled at {size}%");
+            assert_eq!(
+                rect, rect_100,
+                "cover size slider rect must stay fixed at {size}% so live dragging never shifts"
+            );
         }
     }
 
@@ -2150,18 +2335,18 @@ mod tests {
     }
 
     #[test]
-    fn nvidia_profile_replies_are_guarded_by_generation_and_open_dialog() {
+    fn nvidia_profile_replies_are_guarded_by_generation_and_active_tab() {
         let ctx = Ctx::headless();
         let mut app = GameManager::for_test();
         let hl2 = test_game("steam:220", "Half-Life 2", Store::Steam);
         app.update(Message::Scanned(vec![hl2], Vec::new()), &ctx);
         app.update(Message::Select(Some("steam:220".into())), &ctx);
 
-        // Open DXVK settings once (gen 1), close it, then reopen (gen 2).
-        app.update(Message::ShowDxvkSettings, &ctx);
+        // Open DXVK & LAA once (gen 1), leave the tab, then reopen (gen 2).
+        app.update(Message::Tab(GameTab::Mods), &ctx);
         let gen1 = app.nvidia_profile_gen;
-        app.update(Message::ModDialogClosed(DialogResult::Cancel), &ctx);
-        app.update(Message::ShowDxvkSettings, &ctx);
+        app.update(Message::Tab(GameTab::Overview), &ctx);
+        app.update(Message::Tab(GameTab::Mods), &ctx);
         let gen2 = app.nvidia_profile_gen;
         assert!(gen2 > gen1);
 
@@ -2181,9 +2366,9 @@ mod tests {
         );
         assert!(matches!(app.nvidia_profile, Some(Ok(None))));
 
-        // Closing the dialog drops late replies even for the latest generation.
+        // Leaving DXVK & LAA drops late replies even for the latest generation.
         app.nvidia_profile = None;
-        app.update(Message::ModDialogClosed(DialogResult::Cancel), &ctx);
+        app.update(Message::Tab(GameTab::Overview), &ctx);
         let _ = ctx.take_quiet();
         app.update(
             Message::NvidiaLoaded(gen2, "steam:220".into(), Ok(None)),
@@ -2242,5 +2427,82 @@ mod tests {
         app.update(Message::Scanned(Vec::new(), Vec::new()), &ctx);
         assert!(app.modal.is_none());
         assert!(!app.artwork.is_open());
+    }
+
+    #[test]
+    fn mod_job_done_clears_only_the_finished_games_matching_drafts() {
+        let ctx = Ctx::headless();
+        let mut app = GameManager::for_test();
+        let g1 = test_game("steam:220", "Half-Life 2", Store::Steam);
+        let g2 = test_game("epic:aw2", "Alan Wake II", Store::Epic);
+        app.update(Message::Scanned(vec![g1.clone(), g2], Vec::new()), &ctx);
+        app.selected = Some("steam:220".into());
+        app.page = Page::Game;
+        app.tab = GameTab::Mods;
+
+        let mut dirty_draft =
+            mods_view::DxvkDraft::for_game("steam:220", &dxvk::DxvkState::default());
+        dirty_draft.settings.config.hdr = true;
+        app.dxvk_draft = Some(dirty_draft);
+        app.nvidia_profile = Some(Ok(None));
+        app.reshade_variant = Some(("steam:220".into(), ReshadeVariant::NoAddons));
+
+        // Unrelated LAA job on the same game preserves unsaved DXVK edits, NVIDIA profile, and
+        // ReShade variant.
+        app.mod_job = Some(("steam:220".into(), ModKind::Laa));
+        app.update(Message::ModJobDone(Ok(ModsFile::default())), &ctx);
+        assert!(
+            app.dxvk_draft
+                .as_ref()
+                .is_some_and(|d| d.settings.config.hdr)
+        );
+        assert!(app.nvidia_profile.is_some());
+        assert!(app.reshade_variant.is_some());
+
+        // DXVK job on a different game preserves steam:220's unsaved drafts.
+        app.mod_job = Some(("epic:aw2".into(), ModKind::Dxvk));
+        app.update(Message::ModJobDone(Ok(ModsFile::default())), &ctx);
+        assert!(
+            app.dxvk_draft
+                .as_ref()
+                .is_some_and(|d| d.settings.config.hdr)
+        );
+        assert!(app.nvidia_profile.is_some());
+        assert!(app.reshade_variant.is_some());
+
+        // ReShade job on steam:220 clears only reshade_variant, preserving unsaved DXVK edits.
+        app.mod_job = Some(("steam:220".into(), ModKind::Reshade));
+        app.update(Message::ModJobDone(Ok(ModsFile::default())), &ctx);
+        assert!(
+            app.dxvk_draft
+                .as_ref()
+                .is_some_and(|d| d.settings.config.hdr)
+        );
+        assert!(app.nvidia_profile.is_some());
+        assert!(app.reshade_variant.is_none());
+
+        // Overrides job finishing while already on DXVK & LAA preserves the existing DXVK draft
+        // and immediately re-requests the NVIDIA profile read instead of leaving it stuck at None.
+        let gen_before = app.nvidia_profile_gen;
+        app.mod_job = Some(("steam:220".into(), ModKind::Overrides));
+        app.update(Message::ModJobDone(Ok(ModsFile::default())), &ctx);
+        assert!(
+            app.dxvk_draft
+                .as_ref()
+                .is_some_and(|d| d.settings.config.hdr)
+        );
+        assert!(app.nvidia_profile.is_none());
+        assert!(app.nvidia_profile_gen > gen_before);
+
+        // DXVK job on steam:220 resets dxvk_draft (freshly reloaded clean on the active Mods tab)
+        // and clears nvidia_profile so it reloads cleanly.
+        app.mod_job = Some(("steam:220".into(), ModKind::Dxvk));
+        app.update(Message::ModJobDone(Ok(ModsFile::default())), &ctx);
+        assert!(
+            app.dxvk_draft
+                .as_ref()
+                .is_none_or(|d| !d.settings.config.hdr)
+        );
+        assert!(app.nvidia_profile.is_none());
     }
 }

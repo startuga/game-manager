@@ -1,40 +1,34 @@
-//! The ReShade tab's Shaders and Add-ons views (ReShade's shader packs and add-ons).
+//! The ReShade tab's Shaders and Add-ons sub-views (ReShade's shader packs and add-ons), rendered
+//! directly below the pinned ReShade Status & Build card (`mods_view.rs`).
 //!
-//! - **Shaders** edits a `ShadersDraft`, UI-free and unit-tested: whole packs (a card each: its
-//!   check, a fold header with its name, its description), or single effects of a pack
-//!   (unfolding it lists them, downloading the pack first). The search is a `search_box`. Every pack can be left out, Lilium's
-//!   too. Discard changes (or leaving the view) drops the draft; Deploy saves the selection and
-//!   brings it to the games (`reshade::deploy`). The Profiles card (load one, Save, New), Export,
-//!   Import and the custom folder (a `folder_button`) are in the column beside the list, each
-//!   button at its own width.
-//! - **Add-ons** lists every add-on in one card, each a `setting_row`: its name and what it does
-//!   (its version once downloaded), How to use (a `link_button`) and an On/Off `switch`. Custom
-//!   add-on files go in the folder its `folder_button` opens. A switch takes effect with Apply, or
-//!   when the view is left (another view, tab or game, or My PC): the choice is saved and
-//!   deployed like the shaders.
-//! - **The panel** (`ReshadePanel`) holds a view's game and draft. `main.rs` opens it when the
-//!   view shows and leaves it (`leave_reshade_view`) when anything else does. Deploy, Discard
-//!   changes and Apply close it; the view then opens it again, once a Deploy has finished, so it
-//!   shows what was saved. A list that fails to load sends the tab back to its ReShade view.
-//!
-//! **Apply to** (a `setting_row` at the top of each view): each view shows and applies either the own choice of the selected game ("Only
-//! <game>", the first item and the default; `ReshadeSettings::games`), or the shared choice ("All
-//! games with ReShade", leaving out the games with their own). A game without its own choice
-//! shows the shared one. "Use all games' selection" drops the game's own choice and deploys the
-//! shared one to it.
+//! - **Unified scope (`[ This game | Shared defaults ]`)**: both Shaders and Add-ons share a
+//!   segmented scope toggle right beside `[ Shaders | Add-ons ]`. Editing `This game` shows
+//!   whether it inherits shared defaults or has its own override (with `Revert to shared`);
+//!   editing `Shared defaults` shows an amber callout stating how many games will be affected.
+//! - **Unified Save / Apply model**: BOTH Shaders (`Deploy` & `Discard`) and Add-ons (`Apply` &
+//!   `Discard`) require explicit confirmation. `Deploy` / `Apply` stay enabled whenever the list is
+//!   loaded and idle so users can re-deploy or pick up files copied into the custom folders without
+//!   toggling a checkbox (and without creating a spurious per-game override when unchanged);
+//!   `Discard` and the `Unsaved changes` badge enable only when the selection differs from saved.
+//!   Leaving either sub-view, tab, or game drops unsaved edits cleanly — never silently deploying.
+//! - **Shaders** edits a `ShadersDraft`, UI-free and unit-tested, with `[ All | Selected | Cached ]`
+//!   filter pills, search, cached effect counts, and the `Profiles & Tools` column beside it.
+//! - **Add-ons** warns when the game uses the `No Addons` build (with a 1-click `Switch to Stable`
+//!   shortcut) and lists every add-on as a `setting_row` with `Open custom folder` in the header.
 
 use crate::mods_view::ModKind;
 use crate::shell::ctx::Ctx;
 use crate::shell::ctx::FilePicker;
-use crate::ui::el::{Align, El, col, dropdown, glyph, row, text};
+use crate::ui::el::{Align, Edges, El, col, glyph, row, spacer, text};
 use crate::ui::theme::{self, glyph as g};
 use crate::ui::widgets::{
-    accent_button, busy_width, button, card, card_header, check_button, divider, fold_header,
-    folder_button, hint, icon_button, link_button, remove_button, search_box, setting_row,
-    subtle_button, switch, text_box, working,
+    accent_button, busy_width, button, callout, card, card_header, card_header_with, check_button,
+    chip, divider, error_card, fold_header, folder_button, hint, icon_button, link_button,
+    remove_button, search_box, segmented, setting_row, subtle_button, switch, text_box, working,
 };
-use crate::{GameManager, Message, ReshadeView};
-use gm_core::mods::reshade::{self, DeployTo};
+use crate::{GameManager, Message};
+use gm_core::Game;
+use gm_core::mods::reshade::{self, DeployTo, ReshadeVariant};
 use gm_core::mods::reshade_addons::{self, Addon};
 use gm_core::mods::reshade_settings::{self, Part, ReshadeSettings};
 use gm_core::mods::shader_packs::{self, Catalog, Category, Pick, Selection};
@@ -44,6 +38,17 @@ use std::collections::{BTreeSet, HashMap};
 pub(crate) const CUSTOM: &str = "__custom__";
 /// The profiles column's width.
 const PROFILES_WIDTH: f32 = 260.0;
+/// Size of the green cached checkmark glyph beside a shader pack header.
+const CACHED_GLYPH_SIZE: f32 = 12.0;
+
+/// Filter pill for the Shaders pack list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ShaderFilter {
+    #[default]
+    All,
+    Selected,
+    Cached,
+}
 
 /// What the Shaders panel reads from the disk.
 #[derive(Clone)]
@@ -109,7 +114,7 @@ pub(crate) fn load_addons() -> Result<AddonLibrary, String> {
 
 /// The open panel.
 pub(crate) struct ReshadePanel {
-    /// The game selected when the panel opened (id, name), for "Only <game>". Another game
+    /// The game selected when the panel opened (id, name), for `This game`. Another game
     /// selected leaves the panel (`leave_reshade_view`), and the view opens one for it.
     pub game: Option<(String, String)>,
     /// The panel shows and applies the game's own choice, not the shared one.
@@ -118,9 +123,9 @@ pub(crate) struct ReshadePanel {
 }
 
 pub(crate) enum PanelKind {
-    /// Shaders; `None` while the library loads.
+    /// Shaders; `None` while the library loads (or if loading failed).
     Shaders(Option<ShadersDraft>),
-    /// Addons: the ids switched on; `None` while the list loads.
+    /// Addons: the ids switched on; `None` while the list loads (or if loading failed).
     Addons(Option<BTreeSet<String>>),
 }
 
@@ -179,6 +184,7 @@ fn shown_addons(settings: &ReshadeSettings, target: Option<&str>) -> BTreeSet<St
 pub(crate) struct ShadersDraft {
     pub selection: Selection,
     pub search: String,
+    pub filter: ShaderFilter,
     /// The packs whose effects are listed (`CUSTOM` too).
     pub expanded: BTreeSet<String>,
     /// The profile being renamed, and the name typed so far.
@@ -210,6 +216,20 @@ impl ShadersDraft {
             self.selection.packs.insert(id.to_owned(), pick);
         } else {
             self.selection.packs.remove(id);
+        }
+    }
+
+    /// How many packs (including Custom Shaders) have at least one shader selected.
+    pub(crate) fn selected_pack_count(&self) -> usize {
+        self.selection.packs.len() + usize::from(self.selection.custom.is_some())
+    }
+
+    /// Whether a pack passes the current `ShaderFilter`.
+    pub(crate) fn passes_filter(&self, id: &str, cached: bool) -> bool {
+        match self.filter {
+            ShaderFilter::All => true,
+            ShaderFilter::Selected => self.pick(id).is_some(),
+            ShaderFilter::Cached => cached,
         }
     }
 
@@ -283,16 +303,10 @@ fn effect_name(file: &str) -> &str {
 }
 
 impl GameManager {
-    /// Leaves the Shaders or Add-ons view: a changed add-on choice is saved and deployed, as
-    /// Apply does; a shader draft is dropped, as Discard changes does.
-    pub(crate) fn leave_reshade_view(&mut self, context: &Ctx<Message>) {
-        let addons = match &self.reshade_panel {
-            Some(panel) => matches!(panel.kind, PanelKind::Addons(_)),
-            None => return,
-        };
-        if addons {
-            self.apply_addons(context);
-        } else {
+    /// Leaves the Shaders or Add-ons sub-view, dropping any unsaved draft cleanly without
+    /// silently deploying to disk.
+    pub(crate) fn leave_reshade_view(&mut self) {
+        if self.reshade_panel.is_some() {
             self.reshade_panel_gen += 1;
             self.reshade_panel = None;
         }
@@ -323,14 +337,80 @@ impl GameManager {
         }
     }
 
-    /// "Apply to" and "Use all games' selection", in either panel.
+    /// Counts shown inside the `[ Shaders (N) | Add-ons (N) ]` pills.
+    pub(crate) fn reshade_subview_counts(&self, game: &Game) -> (Option<usize>, Option<usize>) {
+        let target = self
+            .reshade_panel
+            .as_ref()
+            .map_or(Some(game.id.as_str()), ReshadePanel::target);
+        let shaders = match &self.reshade_panel {
+            Some(ReshadePanel {
+                kind: PanelKind::Shaders(Some(draft)),
+                ..
+            }) => Some(draft.selected_pack_count()),
+            _ => self
+                .shader_library
+                .as_ref()
+                .and_then(|res| res.as_ref().ok())
+                .map(|library| {
+                    let sel = shown_shaders(library, target);
+                    sel.packs.len() + usize::from(sel.custom.is_some())
+                }),
+        };
+        let addons = match &self.reshade_panel {
+            Some(ReshadePanel {
+                kind: PanelKind::Addons(Some(enabled)),
+                ..
+            }) => Some(enabled.len()),
+            _ => self
+                .addon_library
+                .as_ref()
+                .and_then(|res| res.as_ref().ok())
+                .map(|library| shown_addons(&library.settings, target).len())
+                .or_else(|| {
+                    self.shader_library
+                        .as_ref()
+                        .and_then(|res| res.as_ref().ok())
+                        .map(|library| shown_addons(&library.settings, target).len())
+                }),
+        };
+        (shaders, addons)
+    }
+
+    /// The `[ This game | Shared defaults ]` scope switch placed opposite `[ Shaders | Add-ons ]`.
+    pub(crate) fn reshade_scope_toggle(&self) -> Option<El<Message>> {
+        let panel = self.reshade_panel.as_ref()?;
+        panel.game.as_ref()?;
+        Some(
+            row([
+                text("Scope:")
+                    .text_size(theme::TEXT_SMALL)
+                    .color(theme::text_tertiary()),
+                segmented(vec![
+                    (
+                        "This game",
+                        panel.only_game,
+                        Message::ReshadeTargetChosen(Some(0)),
+                    ),
+                    (
+                        "Shared defaults",
+                        !panel.only_game,
+                        Message::ReshadeTargetChosen(Some(1)),
+                    ),
+                ]),
+            ])
+            .gap(theme::space::S),
+        )
+    }
+
+    /// Scope switch (`This game` / `Shared defaults`) and `Revert to shared`, in either panel.
     pub(crate) fn handle_target(&mut self, message: Message, context: &Ctx<Message>) {
         match message {
             Message::ReshadeTargetChosen(Some(index)) => {
                 let Some(panel) = &mut self.reshade_panel else {
                     return;
                 };
-                // With a game selected, its item is first.
+                // 0 is This game, 1 is Shared defaults.
                 panel.only_game = index == 0 && panel.game.is_some();
                 let target = panel.target().map(str::to_owned);
                 match &mut panel.kind {
@@ -397,8 +477,8 @@ impl GameManager {
             DeployTo::Game(id) => id.clone(),
             DeployTo::Sharing(_) => String::new(),
         };
-        // Another job runs (e.g. leaving the Add-ons view while an install runs): hold the one
-        // pending deploy until `ModJobDone` (the UI keeps the panel closed until it finishes).
+        // Another job runs: hold the one pending deploy until `ModJobDone` (the UI keeps the
+        // panel closed until it finishes).
         if !self.begin_mod_job(&id, ModKind::Deploy) {
             self.queued_deploy = Some((settings, to));
             return;
@@ -419,22 +499,14 @@ impl GameManager {
                     context.quiet();
                     return;
                 }
-                match (&loaded, &mut self.reshade_panel) {
-                    (Ok(library), Some(panel)) if matches!(panel.kind, PanelKind::Addons(None)) => {
-                        panel.kind = PanelKind::Addons(Some(shown_addons(
-                            &library.settings,
-                            panel.target(),
-                        )));
-                    }
-                    (Err(error), _) => {
-                        self.error = Some(format!("ReShade add-ons: {error}"));
-                        self.reshade_panel_gen += 1;
-                        self.reshade_panel = None;
-                        // Not opened again until asked.
-                        self.reshade_view = ReshadeView::Install;
-                    }
-                    _ => {}
+                if let (Ok(library), Some(panel)) = (&loaded, &mut self.reshade_panel)
+                    && matches!(panel.kind, PanelKind::Addons(None))
+                {
+                    panel.kind =
+                        PanelKind::Addons(Some(shown_addons(&library.settings, panel.target())));
                 }
+                // Keep `reshade_panel` open on `Err` so `open_reshade_view` does not loop;
+                // `addons_page` renders an error card with Retry instead.
                 self.addon_library = Some(loaded);
             }
             Message::AddonSwitched(id, on) => {
@@ -461,7 +533,8 @@ impl GameManager {
         }
     }
 
-    /// Closes the Addons panel; a changed choice is saved and deployed to the games it applies to.
+    /// Applies the Add-ons panel's explicit changes (or re-deploys the current selection and any
+    /// updated files from the custom add-ons folder) to the active target.
     fn apply_addons(&mut self, context: &Ctx<Message>) {
         self.reshade_panel_gen += 1;
         let panel = self.reshade_panel.take();
@@ -472,18 +545,23 @@ impl GameManager {
         let PanelKind::Addons(Some(enabled)) = panel.kind else {
             return;
         };
-        if enabled == shown_addons(&library.settings, target.as_deref()) {
-            return;
-        }
+        let dirty = enabled != shown_addons(&library.settings, target.as_deref());
         let mut settings = library.settings.clone();
         let chosen: Vec<String> = enabled.into_iter().collect();
         let to = match target {
             Some(id) => {
-                settings.set_own_addons(&id, Some(chosen));
+                // Only create/update a per-game override when the selection changed or the game
+                // already has its own override; re-deploying unchanged inherited defaults keeps it
+                // linked to shared defaults.
+                if dirty || settings.has_own(&id, Part::Addons) {
+                    settings.set_own_addons(&id, Some(chosen));
+                }
                 DeployTo::Game(id)
             }
             None => {
-                settings.addons = chosen;
+                if dirty {
+                    settings.addons = chosen;
+                }
                 DeployTo::Sharing(Part::Addons)
             }
         };
@@ -514,13 +592,7 @@ impl GameManager {
                         panel.target(),
                     ))));
                 }
-                if let Err(error) = &loaded {
-                    self.error = Some(format!("ReShade shaders: {error}"));
-                    self.reshade_panel_gen += 1;
-                    self.reshade_panel = None;
-                    // Not opened again until asked.
-                    self.reshade_view = ReshadeView::Install;
-                }
+                // Keep `reshade_panel` open on `Err` so `open_reshade_view` does not loop.
                 self.shader_library = Some(loaded);
             }
             Message::ShaderPackChecked(id, Some(on)) => {
@@ -577,6 +649,11 @@ impl GameManager {
             Message::ShaderSearch(text) => {
                 if let Some(draft) = draft {
                     draft.search = text;
+                }
+            }
+            Message::ShaderFilter(filter) => {
+                if let Some(draft) = draft {
+                    draft.filter = filter;
                 }
             }
             Message::ShaderPackDownloaded(id, effects) => {
@@ -731,16 +808,14 @@ impl GameManager {
                     .map(|e| e.to_string());
             }
             Message::DeployShaders => self.deploy_shaders(context),
-            // Escape on the Addons panel closes it like its Close button: the switches apply.
-            Message::CloseReshadePanel
-                if self
-                    .reshade_panel
-                    .as_ref()
-                    .is_some_and(|panel| panel.part() == Part::Addons) =>
-            {
-                self.apply_addons(context);
-            }
+            // Discard unsaved edits (or retry a failed library load) on both Shaders and Add-ons.
             Message::CloseReshadePanel => {
+                if matches!(self.shader_library, Some(Err(_))) {
+                    self.shader_library = None;
+                }
+                if matches!(self.addon_library, Some(Err(_))) {
+                    self.addon_library = None;
+                }
                 self.reshade_panel_gen += 1;
                 self.reshade_panel = None;
             }
@@ -800,8 +875,8 @@ impl GameManager {
         });
     }
 
-    /// Saves the selection (the shared one, or the game's own) and deploys it to the games it
-    /// applies to.
+    /// Saves the selection when changed (the shared one, or the game's own) and deploys shaders
+    /// (including any files copied into the custom folder) to the games it applies to.
     fn deploy_shaders(&mut self, context: &Ctx<Message>) {
         let (Some(panel), Some(Ok(library))) = (&self.reshade_panel, &self.shader_library) else {
             return;
@@ -811,13 +886,21 @@ impl GameManager {
         };
         let mut settings = library.settings.clone();
         let selection = draft.selection.clone();
+        let dirty = selection != shown_shaders(library, panel.target());
         let to = match panel.target() {
             Some(id) => {
-                settings.set_own_shaders(id, Some(selection));
+                // Re-deploying an unchanged inherited selection (e.g. after copying files into the
+                // custom shaders folder) keeps the game inheriting shared defaults instead of
+                // detaching it into a redundant per-game override.
+                if dirty || settings.has_own(id, Part::Shaders) {
+                    settings.set_own_shaders(id, Some(selection));
+                }
                 DeployTo::Game(id.to_owned())
             }
             None => {
-                settings.shaders = Some(selection);
+                if dirty {
+                    settings.shaders = Some(selection);
+                }
                 DeployTo::Sharing(Part::Shaders)
             }
         };
@@ -827,121 +910,113 @@ impl GameManager {
 
 impl GameManager {
     /// The Shaders or Add-ons view, while its panel is open.
-    pub(crate) fn reshade_page(&self) -> Option<El<Message>> {
+    pub(crate) fn reshade_page(&self, game: &Game) -> Option<El<Message>> {
         let panel = self.reshade_panel.as_ref()?;
         Some(match &panel.kind {
             PanelKind::Shaders(draft) => self.shaders_page(panel, draft.as_ref()),
-            PanelKind::Addons(enabled) => self.addons_page(panel, enabled.as_ref()),
+            PanelKind::Addons(enabled) => self.addons_page(game, panel, enabled.as_ref()),
         })
     }
 
-    /// "Apply to", and under it what applying does: for every game with ReShade (but those with
-    /// their own choice), or for the selected game alone (with "Use all games' …" when it has its
-    /// own). The view's name is the pill above it.
-    fn target_header(
-        &self,
-        panel: &ReshadePanel,
-        settings: Option<&ReshadeSettings>,
-    ) -> El<Message> {
-        // "Only <game>" first, as the default.
-        let mut items = Vec::new();
-        if let Some((_, name)) = &panel.game {
-            items.push(format!("Only {name}"));
-        }
-        items.push("All games with ReShade".to_owned());
-        let selected = usize::from(panel.game.is_some() && !panel.only_game);
-        let apply_to = dropdown("reshade:apply-to", items, Some(selected), |i| {
-            Message::ReshadeTargetChosen(Some(i))
-        })
-        .enabled(panel.game.is_some() && settings.is_some())
-        .name("Apply to")
-        .width(theme::SETTING_CONTROL_WIDTH);
-        let mut rows = vec![setting_row(
-            "Apply to",
-            "Every game with ReShade, or the selected game alone",
-            Some(apply_to),
-        )];
-        if let Some(settings) = settings {
-            rows.push(self.target_line(panel, settings));
-        }
-        col(rows).gap(theme::space::S)
-    }
-
-    /// What applying the page's choice does, for its target.
-    fn target_line(&self, panel: &ReshadePanel, settings: &ReshadeSettings) -> El<Message> {
+    /// Scope context strip below `[ Shaders | Add-ons ]`: shows inheritance chip & `Revert to
+    /// shared` on `This game`, or an unmistakable amber callout on `Shared defaults`.
+    fn scope_banner(&self, panel: &ReshadePanel, settings: &ReshadeSettings) -> El<Message> {
         let part = panel.part();
         let has_reshade = |id: &str| {
             self.mods
                 .reshade(id)
                 .is_some_and(|state| state.installed.is_some())
         };
-        // What applying is called at the start of a sentence, and inside one.
-        let (what, applying, applying_inside) = match part {
-            Part::Shaders => ("selection", "Deploy", "Deploy"),
-            Part::Addons => ("add-ons", "Apply", "Apply"),
+        let (what, action_verb) = match part {
+            Part::Shaders => ("shaders", "Deploy"),
+            Part::Addons => ("add-ons", "Apply"),
         };
-        let (line, use_shared) = match (panel.target(), &panel.game) {
+        match (panel.target(), &panel.game) {
             (Some(id), Some((_, name))) => {
                 let own = settings.has_own(id, part);
-                let line = match (has_reshade(id), own) {
-                    (false, _) => format!(
-                        "ReShade is not installed in {name}: {applying_inside} saves its own \
-                         {what} for its install."
-                    ),
-                    (true, true) => {
-                        format!("{name} has its own {what}, which {applying_inside} updates.")
-                    }
-                    (true, false) => format!(
-                        "{applying} gives {name} its own {what}, which deploying to all games then \
-                         leaves alone."
-                    ),
-                };
-                (line, own)
+                if own {
+                    row([
+                        chip(format!("Custom for {name}"), theme::accent()),
+                        hint(format!(
+                            "Changes apply only to {name}; shared defaults leave it alone."
+                        ))
+                        .fill_width(),
+                        button("Revert to shared")
+                            .enabled(!self.mods_busy())
+                            .tooltip("Drop this game's custom override and deploy shared defaults")
+                            .on_click(Message::UseSharedChoice),
+                    ])
+                    .gap(theme::space::S)
+                } else {
+                    let note = if has_reshade(id) {
+                        format!(
+                            "Inheriting shared defaults. Changing selections and clicking \
+                             {action_verb} creates a custom {what} override for {name}."
+                        )
+                    } else {
+                        format!(
+                            "Inheriting shared defaults. Changing selections and clicking \
+                             {action_verb} saves custom {what} for when ReShade is installed."
+                        )
+                    };
+                    row([
+                        chip("Using shared defaults", theme::slate()),
+                        hint(note).fill_width(),
+                    ])
+                    .gap(theme::space::S)
+                }
             }
             _ => {
-                let own = settings
+                let shared_games = self
+                    .mods
                     .games
-                    .keys()
-                    .filter(|id| has_reshade(id) && settings.has_own(id, part))
+                    .iter()
+                    .filter(|(id, entry)| {
+                        entry
+                            .reshade
+                            .as_ref()
+                            .is_some_and(|state| state.installed.is_some())
+                            && !settings.has_own(id, part)
+                    })
                     .count();
-                let except = match own {
-                    0 => String::new(),
-                    1 => format!(", except the one with its own {what}"),
-                    n => format!(", except the {n} with their own {what}"),
+                let games_word = if shared_games == 1 { "game" } else { "games" };
+                let suffix = match part {
+                    Part::Shaders => String::new(),
+                    Part::Addons => " Games with the No Addons build get none.".to_owned(),
                 };
-                let line = match part {
-                    Part::Shaders => {
-                        format!("Deploy puts this selection into every game with ReShade{except}.")
-                    }
-                    Part::Addons => format!(
-                        "Apply, or leaving Add-ons, puts the add-ons switched on next to the \
-                         program of every game with ReShade{except}."
+                callout(
+                    g::WARNING,
+                    theme::amber(),
+                    format!(
+                        "Editing shared defaults — {action_verb} updates {shared_games} \
+                         {games_word} without custom settings.{suffix}"
                     ),
-                };
-                (line, false)
+                    None,
+                )
             }
-        };
-        let line = match part {
-            Part::Shaders => line,
-            Part::Addons => format!("{line} Games with the No Addons build get none."),
-        };
-        let mut parts = vec![hint(line).fill_width()];
-        if use_shared {
-            let label = match part {
-                Part::Shaders => "Use all games' selection",
-                Part::Addons => "Use all games' add-ons",
-            };
-            parts.push(
-                button(label)
-                    .tooltip("Drop this game's own choice and deploy the one all games share")
-                    .on_click(Message::UseSharedChoice),
-            );
         }
-        row(parts).gap(theme::space::M)
     }
 
-    /// The Add-ons view: the custom folder's link, a card per add-on, and Apply.
-    fn addons_page(&self, panel: &ReshadePanel, enabled: Option<&BTreeSet<String>>) -> El<Message> {
+    /// The Add-ons view: scope banner, optional `No Addons` warning callout, add-on card with
+    /// `Open custom folder` in its header, and explicit `Apply` / `Discard` bar.
+    fn addons_page(
+        &self,
+        game: &Game,
+        panel: &ReshadePanel,
+        enabled: Option<&BTreeSet<String>>,
+    ) -> El<Message> {
+        if let Some(Err(error)) = &self.addon_library {
+            return col([
+                error_card(
+                    g::PUZZLE,
+                    theme::violet(),
+                    "ReShade add-ons could not be read",
+                    error.clone(),
+                ),
+                row([button("Retry").on_click(Message::CloseReshadePanel)]),
+            ])
+            .gap(theme::space::M);
+        }
         let library = self
             .addon_library
             .as_ref()
@@ -949,20 +1024,52 @@ impl GameManager {
         let settings = library
             .filter(|_| enabled.is_some())
             .map(|library| &library.settings);
-        let mut rows = vec![
-            self.target_header(panel, settings),
-            row([folder_button("Open custom folder")
-                .name("Place custom add-on files here")
-                .tooltip("Place custom .addon64/.addon32 files here")
-                .on_click(Message::OpenAddonFolder)]),
-        ];
+        let mut rows = Vec::new();
+        if let Some(settings) = settings {
+            rows.push(self.scope_banner(panel, settings));
+        }
+
+        // Warn when the selected game uses the No Addons build.
+        let state = self.mods.reshade(&game.id);
+        let no_addons_build = self.effective_reshade_variant(game) == ReshadeVariant::NoAddons
+            || state.is_some_and(|s| s.built == Some(ReshadeVariant::NoAddons));
+        if no_addons_build {
+            let status = self.reshade.get(&game.id);
+            let can_switch =
+                status.is_some_and(|s| reshade::target(game, self.mod_api(game), s.dxvk).is_ok());
+            rows.push(callout(
+                g::WARNING,
+                theme::amber(),
+                "This game uses the No Addons ReShade build, which does not load add-ons.",
+                Some(
+                    accent_button("Switch to Stable")
+                        .enabled(!self.mods_busy() && can_switch)
+                        .on_click(Message::SwitchReshadeStable),
+                ),
+            ));
+        }
+
+        let dirty = match (enabled, library) {
+            (Some(enabled), Some(library)) => {
+                *enabled != shown_addons(&library.settings, panel.target())
+            }
+            _ => false,
+        };
         match (enabled, library) {
             (Some(enabled), Some(library)) => {
-                let mut lines = vec![card_header(
+                let mut lines = vec![card_header_with(
                     g::PUZZLE,
                     theme::violet(),
                     "Add-ons",
-                    "ReShade's add-ons: switched on, they go next to ReShade.",
+                    Some(hint(
+                        "ReShade's add-ons: switched on, they go next to the game's program.",
+                    )),
+                    vec![
+                        folder_button("Open custom folder")
+                            .name("Place custom add-on files here")
+                            .tooltip("Place custom .addon64/.addon32 files here")
+                            .on_click(Message::OpenAddonFolder),
+                    ],
                 )];
                 lines.extend(
                     library
@@ -974,18 +1081,56 @@ impl GameManager {
             }
             _ => rows.push(working("Reading the add-on list…")),
         }
+
+        let apply_tip = match (panel.target(), &panel.game) {
+            (Some(id), Some((_, name))) => {
+                if dirty || settings.is_some_and(|s| s.has_own(id, Part::Addons)) {
+                    format!("Save the add-ons switched on for {name} and deploy them")
+                } else {
+                    format!("Deploy the active add-ons and custom folder to {name}")
+                }
+            }
+            _ => "Save the add-ons switched on and deploy them to every game using shared defaults"
+                .to_owned(),
+        };
+        let status_note = if dirty {
+            chip("Unsaved changes", theme::amber())
+        } else {
+            hint("Selection saved")
+        };
         rows.push(
-            row([busy_width(accent_button("Apply"))
-                .enabled(enabled.is_some())
-                .tooltip("Save the add-ons switched on and put them next to ReShade")
-                .on_click(Message::CloseAddons)])
-            .justify(Align::End),
+            row([
+                status_note,
+                spacer(),
+                busy_width(accent_button("Apply"))
+                    .enabled(enabled.is_some() && !self.mods_busy())
+                    .tooltip(apply_tip)
+                    .on_click(Message::CloseAddons),
+                busy_width(button("Discard"))
+                    .enabled(dirty && !self.mods_busy())
+                    .tooltip("Discard unsaved add-on changes")
+                    .on_click(Message::CloseReshadePanel),
+            ])
+            .gap(theme::space::S),
         );
         col(rows).gap(theme::space::L)
     }
 
-    /// The Shaders view: the list of packs beside the profiles, then Deploy and Discard changes.
+    /// The Shaders view: scope banner, filter pills + search + pack list beside `Profiles & Tools`,
+    /// and explicit `Deploy` / `Discard` bar.
     fn shaders_page(&self, panel: &ReshadePanel, draft: Option<&ShadersDraft>) -> El<Message> {
+        if let Some(Err(error)) = &self.shader_library {
+            return col([
+                error_card(
+                    g::BRUSH,
+                    theme::pink(),
+                    "ReShade shaders could not be read",
+                    error.clone(),
+                ),
+                row([button("Retry").on_click(Message::CloseReshadePanel)]),
+            ])
+            .gap(theme::space::M);
+        }
         let library = self
             .shader_library
             .as_ref()
@@ -993,7 +1138,11 @@ impl GameManager {
         let settings = library
             .filter(|_| draft.is_some())
             .map(|library| &library.settings);
-        let header = self.target_header(panel, settings);
+        let mut rows = Vec::new();
+        if let Some(settings) = settings {
+            rows.push(self.scope_banner(panel, settings));
+        }
+
         let body = match (draft, library) {
             (Some(draft), Some(library)) => row([
                 self.shader_list(draft, library)
@@ -1006,30 +1155,48 @@ impl GameManager {
             .gap(theme::space::XL),
             _ => working("Reading the shader packs…"),
         };
-        let deploy_tip = match &panel.game {
-            Some((_, name)) if panel.only_game => {
-                format!("Save the selection as {name}'s own and put it into {name}")
+        rows.push(body);
+
+        let dirty = match (draft, library) {
+            (Some(draft), Some(library)) => {
+                draft.selection != shown_shaders(library, panel.target())
             }
-            _ => "Save the selection and put it into every game with ReShade that has no \
-                  selection of its own"
-                .to_owned(),
+            _ => false,
         };
-        let buttons = row([
-            busy_width(accent_button("Deploy"))
-                .enabled(draft.is_some())
-                .tooltip(deploy_tip)
-                .on_click(Message::DeployShaders),
-            busy_width(button("Discard changes"))
-                .enabled(draft.is_some())
-                .tooltip("Go back to the saved selection")
-                .on_click(Message::CloseReshadePanel),
-        ])
-        .gap(theme::space::S)
-        .justify(Align::End);
-        col([header, body, buttons]).gap(theme::space::L)
+        let deploy_tip = match (panel.target(), &panel.game) {
+            (Some(id), Some((_, name))) => {
+                if dirty || settings.is_some_and(|s| s.has_own(id, Part::Shaders)) {
+                    format!("Save the selection as {name}'s own and deploy it to {name}")
+                } else {
+                    format!("Deploy the current shader selection and custom folder to {name}")
+                }
+            }
+            _ => "Save the selection and deploy it to every game using shared defaults".to_owned(),
+        };
+        let status_note = if dirty {
+            chip("Unsaved changes", theme::amber())
+        } else {
+            hint("Selection saved")
+        };
+        rows.push(
+            row([
+                status_note,
+                spacer(),
+                busy_width(accent_button("Deploy"))
+                    .enabled(draft.is_some() && !self.mods_busy())
+                    .tooltip(deploy_tip)
+                    .on_click(Message::DeployShaders),
+                busy_width(button("Discard"))
+                    .enabled(dirty && !self.mods_busy())
+                    .tooltip("Discard unsaved shader changes")
+                    .on_click(Message::CloseReshadePanel),
+            ])
+            .gap(theme::space::S),
+        );
+        col(rows).gap(theme::space::L)
     }
 
-    /// The toolbar and the packs by category.
+    /// Filter pills, search box, expand/deselect toolbar, and packs grouped by category.
     fn shader_list(&self, draft: &ShadersDraft, library: &ShaderLibrary) -> El<Message> {
         let all_ids = library.catalog.packs.len() + 1;
         let expand_label = if draft.expanded.len() >= all_ids {
@@ -1037,9 +1204,26 @@ impl GameManager {
         } else {
             "Expand all"
         };
-        let toolbar = row([
-            button(expand_label).on_click(Message::ShaderExpandAll),
-            button("Deselect all").on_click(Message::ShaderDeselectAll),
+        let selected_count = draft.selected_pack_count();
+        let filters = segmented(vec![
+            (
+                "All".to_owned(),
+                draft.filter == ShaderFilter::All,
+                Message::ShaderFilter(ShaderFilter::All),
+            ),
+            (
+                format!("Selected ({selected_count})"),
+                draft.filter == ShaderFilter::Selected,
+                Message::ShaderFilter(ShaderFilter::Selected),
+            ),
+            (
+                "Cached".to_owned(),
+                draft.filter == ShaderFilter::Cached,
+                Message::ShaderFilter(ShaderFilter::Cached),
+            ),
+        ]);
+        let search_row = row([
+            filters,
             search_box(
                 "shaders:search",
                 draft.search.as_str(),
@@ -1052,16 +1236,26 @@ impl GameManager {
             .fill_width(),
         ])
         .gap(theme::space::S);
+        let action_row = row([
+            button(expand_label).on_click(Message::ShaderExpandAll),
+            button("Deselect all")
+                .enabled(selected_count > 0)
+                .on_click(Message::ShaderDeselectAll),
+        ])
+        .gap(theme::space::S);
 
-        let mut rows: Vec<El<Message>> = vec![toolbar];
+        let mut rows: Vec<El<Message>> = vec![search_row, action_row];
+        let header_count = rows.len();
         for category in [Category::Essential, Category::Recommended] {
             self.category_rows(&mut rows, category, draft, library);
         }
         // The user's own shaders sit between Recommended and Extra.
         let custom = library.effects.get(CUSTOM).cloned().unwrap_or_default();
-        let custom_shown = draft.search.is_empty()
-            || matches("General", &draft.search)
-            || custom.iter().any(|file| matches(file, &draft.search));
+        let custom_cached = !custom.is_empty();
+        let custom_shown = draft.passes_filter(CUSTOM, custom_cached)
+            && (draft.search.is_empty()
+                || matches("General", &draft.search)
+                || custom.iter().any(|file| matches(file, &draft.search)));
         if custom_shown {
             rows.push(section_heading("Custom Shaders"));
             rows.push(self.pack_row(
@@ -1074,13 +1268,18 @@ impl GameManager {
             ));
         }
         self.category_rows(&mut rows, Category::Extra, draft, library);
-        if rows.len() == 1 {
-            rows.push(hint("No pack or shader matches the search."));
+        if rows.len() == header_count {
+            let empty = match draft.filter {
+                ShaderFilter::All => "No pack or shader matches the search.",
+                ShaderFilter::Selected => "No selected packs match the current filter.",
+                ShaderFilter::Cached => "No downloaded shader packs match the current filter.",
+            };
+            rows.push(hint(empty));
         }
         col(rows).gap(theme::space::S)
     }
 
-    /// A category's heading and the packs in it that match the search, by name.
+    /// A category's heading and the packs in it that match the filter and search, by name.
     fn category_rows(
         &self,
         rows: &mut Vec<El<Message>>,
@@ -1094,6 +1293,10 @@ impl GameManager {
             .iter()
             .filter(|pack| pack.category == category)
             .filter(|pack| {
+                let cached = library.effects.contains_key(&pack.id);
+                if !draft.passes_filter(&pack.id, cached) {
+                    return false;
+                }
                 let effects = library.effects.get(&pack.id).map_or_default(Vec::as_slice);
                 draft.search.is_empty()
                     || matches(&pack.name, &draft.search)
@@ -1120,8 +1323,8 @@ impl GameManager {
         }
     }
 
-    /// One pack: its box, name, ✓ when cached, ▶ for its effects, and its description; when
-    /// expanded, its effects with their own boxes.
+    /// One pack: its box, name, effect count + ✓ when cached, ▶ for its effects, and its
+    /// description; when expanded, its effects with their own boxes.
     fn pack_row(
         &self,
         id: &str,
@@ -1143,9 +1346,22 @@ impl GameManager {
         )
         .valign(Align::Start);
         let mut detail = Vec::new();
+        if cached && !effects.is_empty() {
+            let picked = match draft.pick(id) {
+                None => 0,
+                Some(Pick { files: None }) => effects.len(),
+                Some(Pick { files: Some(files) }) => files.len(),
+            };
+            let label = if picked > 0 && picked < effects.len() {
+                format!("{picked}/{} effects", effects.len())
+            } else {
+                format!("{} effects", effects.len())
+            };
+            detail.push(hint(label));
+        }
         if cached && id != CUSTOM {
             detail.push(
-                glyph(g::CHECK, 12.0)
+                glyph(g::CHECK, CACHED_GLYPH_SIZE)
                     .color(theme::green())
                     .tooltip("Downloaded"),
             );
@@ -1205,7 +1421,7 @@ impl GameManager {
 
 /// A category's heading in the shader list, as every section is labelled.
 fn section_heading(label: &str) -> El<Message> {
-    crate::ui::widgets::section_label(label).padding(crate::ui::el::Edges::new(
+    crate::ui::widgets::section_label(label).padding(Edges::new(
         0.0,
         theme::space::M,
         0.0,
@@ -1307,14 +1523,14 @@ fn profiles_column(draft: &ShadersDraft, library: &ShaderLibrary) -> El<Message>
     card(rows)
 }
 
-/// One add-on as a setting row: its name, what it does (and its version once downloaded), and at
-/// the right How to use and its switch.
+/// One add-on as a setting row: its name, what it does (and a Cached version chip once downloaded),
+/// and at the right How to use and its switch.
 fn addon_row(addon: &Addon, on: bool, library: &AddonLibrary) -> El<Message> {
     let mut description = addon.description.clone();
     if let Some(version) = library.cached.get(&addon.id) {
         match version {
-            Some(version) => description.push_str(&format!(" Downloaded: {version}.")),
-            None => description.push_str(" Downloaded."),
+            Some(version) => description.push_str(&format!(" · Cached {version}")),
+            None => description.push_str(" · Cached"),
         }
     }
     let mut control = Vec::new();
@@ -1342,12 +1558,12 @@ mod tests {
     use super::*;
     use crate::shell::App;
     use crate::test_game;
-    use crate::{GameTab, Page};
+    use crate::{GameTab, Page, ReshadeView};
     use gm_core::Store;
     use gm_core::mods::ModsFile;
 
     #[test]
-    fn shaders_draft_tracks_pack_and_effect_tristate_selection() {
+    fn shaders_draft_tracks_pack_effect_tristate_and_filters() {
         let effects = vec![
             r"Shaders\Bloom.fx".to_owned(),
             r"Shaders\Curves.fx".to_owned(),
@@ -1355,12 +1571,23 @@ mod tests {
         let mut draft = ShadersDraft::default();
         assert_eq!(draft.state("pack1", &effects), Some(false));
         assert!(!draft.takes("pack1", &effects[0]));
+        assert_eq!(draft.selected_pack_count(), 0);
 
         // Checking one effect gives indeterminate state (`None`).
         draft.check_effect("pack1", &effects[0], true, &effects);
         assert_eq!(draft.state("pack1", &effects), None);
         assert!(draft.takes("pack1", &effects[0]));
         assert!(!draft.takes("pack1", &effects[1]));
+        assert_eq!(draft.selected_pack_count(), 1);
+
+        // Filter predicates.
+        draft.filter = ShaderFilter::Selected;
+        assert!(draft.passes_filter("pack1", false));
+        assert!(!draft.passes_filter("pack2", true));
+        draft.filter = ShaderFilter::Cached;
+        assert!(!draft.passes_filter("pack1", false));
+        assert!(draft.passes_filter("pack2", true));
+        draft.filter = ShaderFilter::All;
 
         // Checking the remaining effect promotes to the whole pack (`files: None`).
         draft.check_effect("pack1", &effects[1], true, &effects);
@@ -1376,9 +1603,11 @@ mod tests {
         // Custom shaders pack and deselect_all.
         draft.check_pack(CUSTOM, true);
         assert_eq!(draft.state(CUSTOM, &effects), Some(true));
+        assert_eq!(draft.selected_pack_count(), 2);
         draft.deselect_all();
         assert_eq!(draft.state("pack1", &effects), Some(false));
         assert_eq!(draft.state(CUSTOM, &effects), Some(false));
+        assert_eq!(draft.selected_pack_count(), 0);
 
         // Helpers.
         assert_eq!(effect_name(r"Shaders\Bloom.fx"), "Bloom.fx");
@@ -1401,6 +1630,38 @@ mod tests {
         let shared = ReshadePanel::new(None, PanelKind::Addons(None));
         assert_eq!(shared.target(), None);
         assert_eq!(shared.part(), Part::Addons);
+    }
+
+    #[test]
+    fn leaving_addons_discards_unsaved_edits_instead_of_silently_deploying() {
+        let ctx = Ctx::headless();
+        let mut app = GameManager::for_test();
+        app.games = vec![test_game("steam:10", "Alpha", Store::Steam)];
+        app.selected = Some("steam:10".into());
+        app.page = Page::Game;
+        app.tab = GameTab::Reshade;
+        app.reshade_view = ReshadeView::Addons;
+
+        app.open_reshade_panel("addons", &ctx);
+        let gen_id = app.reshade_panel_gen;
+        app.update(
+            Message::AddonLibraryLoaded(
+                gen_id,
+                Ok(AddonLibrary {
+                    addons: Vec::new(),
+                    settings: ReshadeSettings::default(),
+                    cached: HashMap::new(),
+                }),
+            ),
+            &ctx,
+        );
+        app.update(Message::AddonSwitched("autohdr".into(), true), &ctx);
+
+        // Leaving Add-ons for another tab drops the unsaved draft without starting a deploy job.
+        app.update(Message::Tab(GameTab::Overview), &ctx);
+        assert!(app.reshade_panel.is_none());
+        assert!(app.mod_job.is_none());
+        assert!(app.queued_deploy.is_none());
     }
 
     #[test]
@@ -1457,8 +1718,7 @@ mod tests {
         app.selected = Some("steam:10".into());
         app.page = Page::Game;
         app.tab = GameTab::Reshade;
-
-        app.update(Message::ReshadeView(ReshadeView::Shaders), &ctx);
+        app.open_reshade_panel("shaders", &ctx);
         let shaders_gen = app.reshade_panel_gen;
         assert!(matches!(
             app.reshade_panel,
@@ -1489,7 +1749,7 @@ mod tests {
         ));
 
         // User leaves Add-ons (for Page::Library) while AddonLibraryLoaded is still in flight ->
-        // `apply_addons` must bump `reshade_panel_gen` so a late error never fires or resets view.
+        // `leave_reshade_view` bumps `reshade_panel_gen` so a late error is ignored cleanly.
         app.update(Message::Page(Page::Library), &ctx);
         assert!(app.reshade_panel_gen > addons_gen);
         app.update(
@@ -1498,5 +1758,119 @@ mod tests {
         );
         assert!(app.error.is_none());
         assert_eq!(app.reshade_view, ReshadeView::Addons);
+    }
+
+    #[test]
+    fn deploy_and_apply_stay_enabled_when_loaded_and_unchanged() {
+        use crate::ui::el::{Kind, Role};
+
+        fn button_enabled(el: &El<Message>, label: &str) -> Option<bool> {
+            if el.role == Role::Button
+                && el
+                    .children
+                    .iter()
+                    .any(|c| matches!(&c.kind, Kind::Text(spec) if spec.text == label))
+            {
+                return Some(el.enabled);
+            }
+            el.children
+                .iter()
+                .find_map(|child| button_enabled(child, label))
+        }
+
+        let ctx = Ctx::headless();
+        let mut app = GameManager::for_test();
+        let game = test_game("steam:10", "Alpha", Store::Steam);
+        app.games = vec![game.clone()];
+        app.selected = Some("steam:10".into());
+        app.page = Page::Game;
+        app.tab = GameTab::Reshade;
+        app.reshade_view = ReshadeView::Shaders;
+
+        // 1. Shaders: loaded and unchanged -> Deploy is enabled, Discard is disabled.
+        app.open_reshade_panel("shaders", &ctx);
+        let gen_id = app.reshade_panel_gen;
+        app.update(
+            Message::ShaderLibraryLoaded(
+                gen_id,
+                Ok(ShaderLibrary {
+                    catalog: Catalog::default(),
+                    settings: ReshadeSettings::default(),
+                    effects: HashMap::new(),
+                }),
+            ),
+            &ctx,
+        );
+        let view = app.reshade_page(&game).expect("shaders page built");
+        assert_eq!(button_enabled(&view, "Deploy"), Some(true));
+        assert_eq!(button_enabled(&view, "Discard"), Some(false));
+
+        // Clicking Deploy while unchanged starts a deploy job without creating a per-game override.
+        app.update(Message::DeployShaders, &ctx);
+        assert_eq!(app.mod_job, Some(("steam:10".into(), ModKind::Deploy)));
+        let saved_settings = &app
+            .shader_library
+            .as_ref()
+            .and_then(|res| res.as_ref().ok())
+            .expect("shader library kept")
+            .settings;
+        assert!(!saved_settings.has_own("steam:10", Part::Shaders));
+
+        // After deploy completes and panel reloads, editing a selection enables Discard too and
+        // creates the per-game override on Deploy.
+        app.update(Message::ModJobDone(Ok(ModsFile::default())), &ctx);
+        let gen_id = app.reshade_panel_gen;
+        app.update(
+            Message::ShaderLibraryLoaded(
+                gen_id,
+                Ok(ShaderLibrary {
+                    catalog: Catalog::default(),
+                    settings: ReshadeSettings::default(),
+                    effects: HashMap::new(),
+                }),
+            ),
+            &ctx,
+        );
+        app.update(Message::ShaderPackChecked("pack1".into(), Some(true)), &ctx);
+        let view = app.reshade_page(&game).expect("dirty shaders page built");
+        assert_eq!(button_enabled(&view, "Deploy"), Some(true));
+        assert_eq!(button_enabled(&view, "Discard"), Some(true));
+        app.update(Message::DeployShaders, &ctx);
+        let saved_settings = &app
+            .shader_library
+            .as_ref()
+            .and_then(|res| res.as_ref().ok())
+            .expect("shader library kept")
+            .settings;
+        assert!(saved_settings.has_own("steam:10", Part::Shaders));
+
+        // 2. Add-ons: loaded and unchanged -> Apply is enabled, Discard is disabled, and Apply
+        // deploys without detaching an inheriting game from shared defaults.
+        app.update(Message::ModJobDone(Ok(ModsFile::default())), &ctx);
+        app.update(Message::ReshadeView(ReshadeView::Addons), &ctx);
+        let gen_id = app.reshade_panel_gen;
+        app.update(
+            Message::AddonLibraryLoaded(
+                gen_id,
+                Ok(AddonLibrary {
+                    addons: Vec::new(),
+                    settings: ReshadeSettings::default(),
+                    cached: HashMap::new(),
+                }),
+            ),
+            &ctx,
+        );
+        let view = app.reshade_page(&game).expect("addons page built");
+        assert_eq!(button_enabled(&view, "Apply"), Some(true));
+        assert_eq!(button_enabled(&view, "Discard"), Some(false));
+        app.update(Message::CloseAddons, &ctx);
+        assert_eq!(app.mod_job, Some(("steam:10".into(), ModKind::Deploy)));
+        let saved_addons = &app
+            .addon_library
+            .as_ref()
+            .and_then(|res| res.as_ref().ok())
+            .expect("addon library kept")
+            .settings;
+        assert!(!saved_addons.has_own("steam:10", Part::Addons));
     }
 }

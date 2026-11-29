@@ -33,7 +33,9 @@ use gm_core::play::Played;
 use gm_core::{Game, Store};
 use std::collections::{HashMap, HashSet};
 
-pub use gm_core::config::{Collection, LibraryView, Sort};
+pub use gm_core::config::{
+    Collection, DEFAULT_COVER_SIZE, LibraryView, MAX_COVER_SIZE, MIN_COVER_SIZE, Sort,
+};
 
 /// How long a game counts as recently installed or played (the collections): 30 days.
 const RECENT: u64 = 30 * 24 * 60 * 60;
@@ -669,6 +671,27 @@ pub fn keep_view(games: &[Game], view: &LibraryView, facts: Facts) -> LibraryVie
         kept.collection = None;
     }
     kept
+}
+
+/// Scaled Library tile dimensions derived from `LibraryView::cover_size` (50%–140%).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TileMetrics {
+    pub width: f32,
+    pub height: f32,
+    /// True below 75% (`width < 150 DIP`), switching to tighter gutters, pin padding and label text.
+    pub compact: bool,
+}
+
+/// Computes integer-DIP 2:3 cover tile metrics for `cover_size` percent of `base_width`.
+pub fn tile_metrics(cover_size: u32, base_width: f32) -> TileMetrics {
+    let clamped = cover_size.clamp(MIN_COVER_SIZE, MAX_COVER_SIZE);
+    let width = (base_width * clamped as f32 / 100.0).round();
+    let height = (width * 1.5).round();
+    TileMetrics {
+        width,
+        height,
+        compact: clamped < 75,
+    }
 }
 
 /// How many tiles `tile` wide, `gap` apart, fit in `width`: at least one.
@@ -1333,5 +1356,51 @@ mod tests {
                 "query={query:?}"
             );
         }
+    }
+
+    #[test]
+    fn tile_metrics_scales_covers_clamps_bounds_and_increases_columns() {
+        let small = tile_metrics(MIN_COVER_SIZE, 200.0);
+        assert_eq!(
+            small,
+            TileMetrics {
+                width: 100.0,
+                height: 150.0,
+                compact: true,
+            }
+        );
+        // Below MIN and above MAX clamp safely.
+        assert_eq!(tile_metrics(0, 200.0), small);
+        let large = tile_metrics(MAX_COVER_SIZE, 200.0);
+        assert_eq!(
+            large,
+            TileMetrics {
+                width: 280.0,
+                height: 420.0,
+                compact: false,
+            }
+        );
+        assert_eq!(tile_metrics(999, 200.0), large);
+        let default = tile_metrics(DEFAULT_COVER_SIZE, 200.0);
+        assert_eq!(
+            default,
+            TileMetrics {
+                width: 200.0,
+                height: 300.0,
+                compact: false,
+            }
+        );
+        // At PAGE_MAX_WIDTH (1180 DIP): 100% fits 5 cols, 50% (with 12 DIP gap) fits 10 cols.
+        assert_eq!(columns(1180.0, default.width, 16.0), 5);
+        assert_eq!(columns(1180.0, small.width, 12.0), 10);
+        // Clearing filters keeps cover_size intact, and a custom cover_size is not a filter.
+        let mut view = LibraryView {
+            cover_size: 70,
+            hidden: true,
+            ..LibraryView::default()
+        };
+        clear(&mut view);
+        assert_eq!(view.cover_size, 70);
+        assert!(!is_filtered(&view));
     }
 }

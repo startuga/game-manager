@@ -26,7 +26,8 @@
 //! Remove from Game Manager), not from here.
 //!
 //! The tabs: Overview (Game settings, the draft in `edit.rs`: its text values `field`s, Bitness
-//! and Graphics API `setting_row`s, then Reset to detected, Save and Cancel in the form's row;
+//! and Graphics API `setting_row`s, then Reset to detected, an Unsaved changes chip when dirty,
+//! Save and Discard in the form's row;
 //! under it While playing (a game's display settings while it plays) and Save backups
 //! (`play_cards.rs`); beside them
 //! the game's details as `facts`: the store, its program and bitness, Last played, "Now" while it
@@ -56,9 +57,9 @@ use crate::ui::el::{
 use crate::ui::image::Picture;
 use crate::ui::theme::{self, glyph as g};
 use crate::ui::widgets::{
-    PlayState, Tab, accent_button, busy_width, button, card, card_header, chip, facts, field,
-    folder_button, hint, icon_text_button, picture_icon_button, play_button, setting_row, tabs,
-    text_box, working, working_button,
+    PlayState, Tab, TabBadge, accent_button, busy_width, button, card, card_header, chip, facts,
+    field, folder_button, hint, icon_text_button, picture_icon_button, play_button, setting_row,
+    tabs, text_box, working, working_button,
 };
 use crate::{CHOSEN, GameManager, GameTab, Message, Page, api_list, folder_tooltip};
 
@@ -121,6 +122,7 @@ impl GameManager {
                 theme::blue(),
                 "Overview",
                 self.tab == GameTab::Overview,
+                TabBadge::None,
                 GameTab::Overview,
             ),
             tab(
@@ -128,6 +130,7 @@ impl GameManager {
                 theme::pink(),
                 "ReShade",
                 self.tab == GameTab::Reshade,
+                self.reshade_tab_badge(game),
                 GameTab::Reshade,
             ),
             tab(
@@ -135,6 +138,7 @@ impl GameManager {
                 theme::orange(),
                 "DXVK & LAA",
                 self.tab == GameTab::Mods,
+                self.mods_tab_badge(game),
                 GameTab::Mods,
             ),
             tab(
@@ -142,6 +146,7 @@ impl GameManager {
                 theme::cyan(),
                 "Upscalers",
                 self.tab == GameTab::Upscalers,
+                self.upscalers_tab_badge(game),
                 GameTab::Upscalers,
             ),
         ];
@@ -152,6 +157,7 @@ impl GameManager {
                 theme::green(),
                 "NVIDIA overrides",
                 self.tab == GameTab::Nvidia,
+                self.nvidia_tab_badge(game),
                 GameTab::Nvidia,
             ));
         }
@@ -631,26 +637,34 @@ impl GameManager {
                     detected_api,
                 )),
             ),
-            // The form's buttons: Reset apart, then Save and Cancel at the right.
-            row([
-                icon_text_button(g::RESET, "Reset to detected")
-                    .enabled(game.edits.is_some() && !busy)
-                    .name("Reset game settings")
-                    .on_click(Message::ResetEdits),
-                spacer(),
-                if self.saving {
-                    working_button()
-                } else {
-                    busy_width(accent_button("Save"))
+            // The form's buttons: Reset and dirty state at the left, Save and Discard at the right.
+            row({
+                let mut items = vec![
+                    icon_text_button(g::RESET, "Reset to detected")
+                        .enabled(game.edits.is_some() && !busy)
+                        .name("Reset game settings")
+                        .on_click(Message::ResetEdits),
+                ];
+                if draft.is_dirty() {
+                    items.push(chip("Unsaved changes", theme::amber()));
+                }
+                items.extend([
+                    spacer(),
+                    if self.saving {
+                        working_button()
+                    } else {
+                        busy_width(accent_button("Save"))
+                            .enabled(draft.is_dirty() && !busy)
+                            .name("Save game settings")
+                            .on_click(Message::SaveEdits)
+                    },
+                    busy_width(button("Discard"))
                         .enabled(draft.is_dirty() && !busy)
-                        .name("Save game settings")
-                        .on_click(Message::SaveEdits)
-                },
-                busy_width(button("Cancel"))
-                    .enabled(draft.is_dirty() && !busy)
-                    .name("Cancel game settings changes")
-                    .on_click(Message::CancelEdits),
-            ])
+                        .name("Discard game settings changes")
+                        .on_click(Message::CancelEdits),
+                ]);
+                items
+            })
             .gap(theme::space::S)
             .padding(crate::ui::el::Edges::new(0.0, theme::space::S, 0.0, 0.0)),
         ])
@@ -713,6 +727,7 @@ fn tab(
     tint: ColorF,
     label: &str,
     selected: bool,
+    badge: TabBadge,
     tab: GameTab,
 ) -> Tab<Message> {
     Tab {
@@ -720,6 +735,7 @@ fn tab(
         tint,
         label: label.to_owned(),
         selected,
+        badge,
         message: Message::Tab(tab),
     }
 }

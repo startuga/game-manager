@@ -415,19 +415,42 @@ fn state(game: &Game) -> Result<DxvkState> {
     Ok(super::load()?.dxvk(&game.id).cloned().unwrap_or_default())
 }
 
+/// Downloads and caches the latest build of `variant` without touching any game files, so a
+/// multi-step migration can fail cleanly before mutating disk state.
+pub(crate) fn ensure_cached(variant: DxvkVariant) -> Result<()> {
+    let build = latest(variant)?;
+    super::updates::remember(super::updates::Line::Dxvk(variant), &build);
+    let _ = cached_build(&build)?;
+    Ok(())
+}
+
 /// Installs the latest build of the game's DXVK variant for `api`, replacing an earlier install,
 /// and returns `mods.json` as saved. Blocking: downloads, 7-Zip and file copies (as administrator
 /// when the folder needs it).
 pub fn install(game: &Game, api: GraphicsApi) -> Result<ModsFile> {
+    let state = state(game)?;
+    install_with(game, api, state.variant, state.config, state.nvidia)
+}
+
+/// Saves `variant`, `config` and `nvidia`, installs the latest build of `variant` for `api` in
+/// one job, and returns `mods.json` as saved. Blocking: downloads, 7-Zip, file copies and NVAPI
+/// (as administrator when the folder or driver needs it).
+pub fn install_with(
+    game: &Game,
+    api: GraphicsApi,
+    variant: DxvkVariant,
+    config: DxvkConfig,
+    nvidia: NvidiaChoice,
+) -> Result<ModsFile> {
     let target =
         target(game, Some(api)).map_err(|blocked| Error::NotInstallable(blocked.to_string()))?;
     if let Some(dll) = reshade_dll(&super::load()?, &game.id, &target) {
         return Err(Error::NotInstallable(reshade::blocks_dxvk(&dll)));
     }
     let state = state(game)?;
-    let build = latest(state.variant)?;
+    let build = latest(variant)?;
     // The latest build, known now for its update notices (`updates`).
-    super::updates::remember(super::updates::Line::Dxvk(state.variant), &build);
+    super::updates::remember(super::updates::Line::Dxvk(variant), &build);
     let cache = cached_build(&build)?;
     let mut files = Vec::new();
     for dll in target.dlls {
@@ -438,7 +461,7 @@ pub fn install(game: &Game, api: GraphicsApi) -> Result<ModsFile> {
         files.push(((*dll).to_owned(), source));
     }
     let staging = fresh_staging("dxvk")?;
-    if let Some(text) = config_text(&state.config, &cache, Some(api))? {
+    if let Some(text) = config_text(&config, &cache, Some(api))? {
         files.push((CONFIG_FILE.to_owned(), staged_config(&staging, &text)?));
     }
     let plan = plan(state.installed.as_ref(), &target.folder, &files)?;
@@ -450,8 +473,20 @@ pub fn install(game: &Game, api: GraphicsApi) -> Result<ModsFile> {
         files: plan.files,
         backups: plan.backups,
     };
+    let saved = update(&game.id, |mods| {
+        let dxvk = mods.dxvk.get_or_insert_with(Default::default);
+        dxvk.variant = variant;
+        dxvk.config = config;
+        dxvk.installed = Some(installed);
+    })?;
+    if nvidia == state.nvidia {
+        return Ok(saved);
+    }
+    let original = apply_nvidia(game, nvidia, state.nvidia_original.as_ref())?;
     update(&game.id, |mods| {
-        mods.dxvk.get_or_insert_with(Default::default).installed = Some(installed);
+        let dxvk = mods.dxvk.get_or_insert_with(Default::default);
+        dxvk.nvidia = nvidia;
+        dxvk.nvidia_original = original;
     })
 }
 

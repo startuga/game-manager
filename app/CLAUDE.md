@@ -33,7 +33,10 @@ samples in `crates/samples/`) instead of guessing.
   - `sidebar.rs` (search, the Sort and filters button, the pages, the view's sections, game
     rows, Add a game) and `filter_menu.rs` (that button's flyout: Sort, Smart filters, Smart
     Collections; `FilterMessage`; the view saved when it closes).
-  - `library_page.rs` (the Library grid: a cover tile per game, by store; the window opens on it)
+  - `library_page.rs` (the Library grid: a cover tile per game, by store; the window opens on it;
+    header holds a live `Cover size` slider (`50%`–`140%`, persisted in `LibraryView::cover_size`,
+    with a fixed `Reset cover size` icon button disabled at `100%` so the track never shifts
+    mid-drag))
     and `covers.rs` (the core's covers kept as their files, the stores' originals decoded at full
     size only while their tiles are near the screen, a stand-in until each original arrives;
     a game with none gets its icon made into one, as Steam makes covers from wide pictures;
@@ -55,14 +58,22 @@ samples in `crates/samples/`) instead of guessing.
     up only while the game page shows (and again when the game is re-selected or a scan ends);
     when the folder isn't there they are disabled and their tooltip says why. The game menu has
     all four too (looking up a folder on demand when picked from Library).
-  - `settings_page.rs` (Settings: Appearance, how the window looks: theme, background, accent,
-    and when animated covers play (Automatic, Always, When hovered, Never); saved in
-    `game-settings.json`, read before the window opens, following Windows' changes; and
+  - `settings_page.rs` (Settings: Appearance — Theme including OLED Black, Background including
+    Acrylic, Surface tint, Accent colour with Windows or pure Direct2D custom picker
+    `ui/color_picker.rs` (2D SV pad, Hue bar, 12 swatches, `#RRGGBB`, live contrast preview),
+    Play button colour, Windows 11 window corners & frame border colour, native DPI Interface
+    scale (Compact 90% / Standard 100% / Comfortable 112%), Animated covers, and Reset to defaults;
+    saved in `game-settings.json`, read before the window opens, following Windows' changes; plus
     SteamGridDB, the user's API key in Credential Manager, `artwork::steamgriddb_card`).
-  - `mods_view.rs` (the ReShade and DXVK & LAA tabs, the mod dialogs), `reshade_panel.rs` (the
-    ReShade tab's Shaders and Add-ons views), `upscalers_view.rs` (the Upscalers tab and its
-    state), `upscaler_versions.rs` (its Versions section), `dlss_override_view.rs` (the NVIDIA
-    overrides tab), `my_pc.rs` and `my_pc_page.rs` (My PC: its state and messages, and its view).
+  - `mods_view.rs` (the ReShade and DXVK & LAA tabs with inline status, build pills, `dxvk.conf`
+    form, 1-click DXVK + ReShade Vulkan migration, LAA card, and Info/Confirm mod dialogs),
+    `reshade_panel.rs` (the ReShade tab's Shaders and Add-ons sub-views with unified `[ This game |
+    Shared defaults ]` scope switch and `[ All | Selected | Cached ]` shader filters),
+    `upscalers_view.rs` (the Upscalers tab's `This game` sub-view with batch Update/Restore all and
+    2-row DLL cards, plus `UpscalerState`), `upscaler_versions.rs` (its `Downloaded versions`
+    sub-view with vendor filter pills and per-game usage tooltips), `dlss_override_view.rs` (the
+    NVIDIA overrides tab), `my_pc.rs` and `my_pc_page.rs` (My PC: its state and messages, and its
+    view).
   - `installs.rs` (each game's size on disk, measured after every scan when a day old; the
     stores' watcher on a thread of its own, `Ctx::spawn_thread`, whose changes start a scan after
     10 s of quiet, at most once a minute; such a scan listing the same games changes nothing).
@@ -75,30 +86,36 @@ samples in `crates/samples/`) instead of guessing.
     after each counted session) and `play_cards.rs` (Overview's While playing and Save backups
     cards).
 - **Pages, tabs and views**: `Page` (Library, Game, My PC, Settings) is the sidebar's choice; `GameTab` the
-  game page's (NVIDIA overrides only with an NVIDIA driver, read at start); `ReshadeView` (ReShade,
-  Shaders, Add-ons) the ReShade tab's, as `widgets::segmented` pills.
+  game page's (NVIDIA overrides only with an NVIDIA driver, read at start; each mod tab carries an
+  optional `widgets::TabBadge` dot/count for active state or amber attention); `ReshadeView`
+  (Shaders, Add-ons) sits below the pinned ReShade Status & Build card as `widgets::segmented`
+  pills, and `UpscalerView` (`This game`, `Downloaded versions`) does the same on Upscalers.
   - Change pages through `go_to` and games through `select`. Leaving the game page, the ReShade
-    tab, its view or the game runs `leave_reshade_view`: Add-ons saves and deploys a change (as
-    Apply does), Shaders drops its draft (as Discard changes does).
-  - `open_reshade_view` (from `update`) opens the view's panel when it shows without one, after a
-    Deploy has finished; a list that fails to load sends the view back to ReShade.
+    tab, its sub-view or the game runs `leave_reshade_view`, dropping unsaved drafts on both
+    Shaders and Add-ons cleanly (never silently deploying on leave). Leaving `DXVK & LAA` drops its
+    unsaved `dxvk_draft` the same way.
+  - `open_reshade_view` (from `update`) opens the active ReShade sub-view's panel when it shows
+    without one, after a Deploy has finished; a list that fails to load keeps the panel open with
+    an `error_card` and a Retry button so it does not loop.
   - Escape closes the topmost modal dialog (`dialog_escape`), then the game menu popup, then the
-    Sort and filters flyout, then leaves My PC or Settings, or Shaders and Add-ons for ReShade.
+    Sort and filters flyout, then leaves My PC or Settings.
 - **UI-free logic**, unit-tested: `edit.rs` (the Game settings draft), `library.rs` (search,
   pre-lowercased `search_index`, the view's filters, collections and sort, the lists' sections,
   selection, virtualized row selection), `async_cache.rs` (generation-guarded `AsyncMap` and
   `AsyncSlot` caches shared across probes). Put logic there, not in views: the sidebar and the
   Library page both list `library::sections`.
 - `ui/` – the toolkit:
-  - `el.rs` (the element tree views return; builders), `layout.rs` (a small flexbox including
-    `wrap_row` / `Axis::Wrap`, tested),
-    `input.rs` (hit-testing, hover, focus, keys, scroll, drop-downs; `UiState`; tested),
+  - `el.rs` (the element tree views return, including `Kind::Pad`; builders), `layout.rs` (a small
+    flexbox including `wrap_row` / `Axis::Wrap`, tested),
+    `input.rs` (hit-testing, hover, focus, keys, scroll, drop-downs, 2D pads; `UiState`; tested),
     `render.rs` (drawing; text and bitmap caches), `uia.rs` (UI Automation, lazy until a client
     connects), `theme.rs` (design
-    tokens), `widgets.rs` (controls), `image.rs` (icons at the pixels they take and covers at
-    full size, decoded in pure Rust through `gm_core::picture`; the PNG capture), `animation.rs`
-    (animated WebP pictures playing: a shared bounded 2–4 thread worker pool, one frame decoded
-    ahead), `text_edit.rs` (a text box's editing: caret, selection, words, undo; tested).
+    tokens), `widgets.rs` (controls), `color_picker.rs` (pure Direct2D 2D SV square, Hue bar,
+    preset swatches, hex input & contrast preview), `image.rs` (icons at the pixels they take and
+    covers at full size, decoded in pure Rust through `gm_core::picture`; the PNG capture),
+    `animation.rs` (animated WebP pictures playing: a shared bounded 2–4 thread worker pool, one
+    frame decoded ahead), `text_edit.rs` (a text box's editing: caret, selection, words, undo;
+    tested).
 - `shell/` – the window: `mod.rs` (`App`, `run`, messages → toolkit), `window.rs` (title bar,
   frame, DPI), `text_input.rs` (text boxes' keys, characters, clicks, clipboard, caret blink,
   menu and IME), `ctx.rs` (background work, effects), `dialogs.rs` (Open dialog, start error),
@@ -111,10 +128,12 @@ samples in `crates/samples/`) instead of guessing.
   redraw. State a view can't know (hover, scroll offsets, focus, the open drop-down) is in
   `UiState`, keyed by element id: give an element a `key` when that state must follow it across
   frames (game rows, scroll views, text boxes, drop-downs).
-- **Themes**: `theme.rs` has a dark and a light `Palette`; the one in use (with Windows' accent or
-  Game Manager's red) is set by `settings_page::resolve`, and views read each colour as they are
-  built (`theme::text()`, `theme::accent()`), so a change shows at the next frame. A part that must
-  stay dark in either theme (the game page's art band) takes `theme::DARK`'s colours directly.
+- **Themes**: `theme.rs` has dark, pure-black OLED and light `Palette`s (`DARK`, `OLED`, `LIGHT`);
+  the one in use (with Windows' or custom RGB accent, optional subtle surface tint, and Play button
+  colour with WCAG `text_on_play` contrast) is set by `settings_page::resolve`, and views read each
+  colour as they are built (`theme::text()`, `theme::accent()`), so a change shows at the next
+  frame. A part that must stay dark in either theme (the game page's art band) takes `theme::DARK`'s
+  colours directly.
 - **Mica**: the renderer's swap chain is a composition one, shown through DirectComposition, and
   the window has no GDI surface (`WS_EX_NOREDIRECTIONBITMAP`): where a frame is clear, Windows'
   backdrop shows (`shell::window::set_look`). With Mica the frame clears to nothing and the page
@@ -244,9 +263,10 @@ samples in `crates/samples/`) instead of guessing.
     Measured with an optimized build: a 600 × 900, 32 MB animation took about 12% of one core.
 - **Dragging**: `on_drag` sends the pointer's movement while the button is held (the sidebar's
   `resize_grip`, which also shows the resize cursor).
-- **Sliders** (`el::slider`): a press or drag moves the thumb in `UiState::sliding` (drawn only);
-  the app gets the value on release, or at once from the arrows, Page Up/Down, Home and End, and
-  from UI Automation's RangeValue.
+- **Sliders** (`el::slider`): a press or drag moves the thumb in `UiState::sliding` (drawn only,
+  or firing `.on_input(...)` live while dragging when a view opts in, such as the Library's cover
+  size slider); the app gets the committed value through `on_change` on release, or at once from
+  the arrows, Page Up/Down, Home and End, and from UI Automation's RangeValue.
 - **Rows measure filling children at their share**: wrapped text beside a fixed label is as tall
   as the lines it needs in the width left to it (`layout::row_sizes`).
 - **Motion**: hover fills fade over `input::HOVER_FADE`; spinners turn. A frame that moves reports
@@ -286,24 +306,28 @@ lists what can't be checked here and the rules (My PC's registry, the clipboard,
   - In the Bitness and Graphics API drop-downs, item 0 is "As detected: …".
 - **Mods**:
   - One job runs at a time: every job starts through `begin_mod_job`, which refuses while one
-    runs (the views disable the buttons too). Deploys asked for meanwhile (leaving the Add-ons
-    view) coalesce into one pending deploy (`queued_deploy`, latest settings and target) that runs
-    when the job ends. `mods.json` is replaced by what each job returns.
+    runs (the views disable the buttons too). Deploys asked for meanwhile coalesce into one
+    pending deploy (`queued_deploy`, latest settings and target) that runs when the job ends.
+    `mods.json` is replaced by what each job returns.
     After a failed job it is read again, since a job may have saved part of its work.
-  - **DXVK settings' NVIDIA section** (for every variant): opening the dialog reads the game's
-    driver profile in the background (`NvidiaLoaded`, guarded by `nvidia_profile_gen` and the open
-    `ModDialog::Settings { game_id, .. }`; hidden when there is no NVIDIA driver). The Present
-    Method and flags start with "Original: …" (the
-    recorded original, else what the profile holds now); Reset to original sets both back; Save
-    applies them through `dxvk::save_settings`; uninstalling DXVK leaves them.
+  - **Inline DXVK configuration & NVIDIA HDR section** (`dxvk_draft`, `sync_dxvk_tab`): opening
+    `DXVK & LAA` initializes the per-game inline `DxvkDraft` and reads the game's driver profile in
+    the background (`NvidiaLoaded`, guarded by `nvidia_profile_gen` and the active `GameTab::Mods`
+    tab; hidden when there is no NVIDIA driver). The collapsible NVIDIA section auto-expands when
+    HDR or HDR-mod is active and offers a 1-click `Apply HDR preset` plus manual Present Method /
+    flags dropdowns ("Original: …") and Reset to original. `Save config` and `Discard` enable only
+    when dirty; `Install` / `Switch to <Build>` runs `dxvk::install_with` in one click.
   - **Update notices**: while the ReShade or DXVK & LAA tab shows, the latest build of the
     selected game's installed line is asked for once (`request_mod_updates`, `mod_latest`; the
-    core keeps it a day); the card says "Update available" (`mods_view::with_update`) when it is
-    newer. A mod job clears `mod_latest`, read again from the core's cache. A swapped upscaler
-    DLL says it from the versions already listed (`upscalers::update_for`).
+    core keeps it a day); the status bar shows a green `Update: <ver>` chip and updates the primary
+    action to `Update to <ver>`, while the tab strip shows an amber `TabBadge::Attention` dot. A
+    mod job clears `mod_latest`, read again from the core's cache. A swapped upscaler DLL checks
+    `upscalers::update_for` for its card chip, batch `Update all`, and tab badge.
   - ReShade's install mode (DLL or Vulkan layer) depends on DXVK in the game's folder, which
-    `request_reshade` reads in the background with the layer's list. DXVK's Install is disabled
-    while ReShade is installed as one of DXVK's DLLs (`dxvk::reshade_dll`).
+    `request_reshade` reads in the background with the layer's list. When ReShade occupies one of
+    DXVK's DLLs (`dxvk::reshade_dll`), DXVK's card shows an amber callout with 1-click
+    `Install DXVK & move ReShade to Vulkan layer` (`reshade::migrate_to_layer_with_dxvk`, which
+    preserves `ReShade.ini`, `ReShadePreset.ini`, shaders and add-ons).
   - Mods use `mod_api`: the API chosen in Game settings, else the only one detected.
   - **LAA**: only for 32-bit games (`game.arch == X86`, the chosen bitness counts). Its status
     comes from `request_laa` (cleared after a scan, a mod job or `ModsLoaded`). `mod_job` carries

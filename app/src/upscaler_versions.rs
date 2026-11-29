@@ -1,65 +1,47 @@
-//! The Upscalers tab's Versions section: the library of the vendors' DLL versions, folded at the
-//! bottom of the tab until its header is clicked (`UpscalerState::versions_open`; a
-//! `widgets::fold_header`, as each kind's is). Unfolded: one
-//! section per kind (DLSS Super Resolution, Streamline, …), folded until clicked, listing its
-//! versions newest first: downloaded or not (a release archive's size), how many games use it,
-//! and Download or Delete. Deleting is always safe: a game keeps its own copy of what was swapped
-//! in. Refresh list (a `working_button` while it asks) and Open cache folder (a `folder_button`)
-//! sit above the kinds. The library is the one the tab reads (`request_upscalers`); the state is `UpscalerState`
-//! (`upscalers_view.rs`).
+//! The Upscalers tab's `Downloaded versions` sub-view: the vendor DLL version library and local
+//! cache.
+//!
+//! Top toolbar card holds vendor filter pills (`[ All | NVIDIA | AMD | Intel ]`), `Refresh list`,
+//! `Open cache folder`, and cache totals. Below it sits one clean card per filtered upscaler kind
+//! (auto-expanded when filtered to a single vendor, foldable when viewing `All`), listing versions
+//! newest first with cached/download size, a per-game usage chip (whose tooltip names the actual
+//! games), and `Download` or `Delete`. Deleting is always safe: every game keeps its own swapped
+//! copy.
 
-use crate::ui::el::{El, col, row, text};
+use crate::ui::el::{Align, Edges, El, col, row, text};
 use crate::ui::theme::{self, glyph as g};
 use crate::ui::widgets::{
-    busy_width, card, fold_header, folder_button, hint, icon_text_button, remove_button, working,
-    working_button,
+    busy_width, card, card_header_with, chip, divider, fold_header, folder_button, hint,
+    icon_text_button, remove_button, segmented, working, working_button,
 };
 use crate::upscalers_view::{UpscalerLibrary, UpscalerMessage, megabytes};
 use crate::{GameManager, Message};
 use gm_core::mods::upscalers::{Available, Kind};
+use gm_core::pc::GpuVendor;
 
 /// How far a version's row is indented: past its kind's chevron, under its name.
 const VERSION_INDENT: f32 = 30.0;
+/// Fixed right-hand column width for each version's Download / Delete control.
+const ACTION_COL_WIDTH: f32 = 140.0;
 
 impl GameManager {
-    /// The Versions card: its header (folds it, with what is downloaded), then, unfolded, Refresh
-    /// list, Open cache folder and the kinds.
-    pub(crate) fn versions_section(&self) -> El<Message> {
+    /// Sub-View B (`Downloaded versions`): toolbar card with vendor filter pills + cache controls,
+    /// followed by one card per matching upscaler kind.
+    pub(crate) fn versions_page(&self) -> El<Message> {
         let library = match &self.upscalers.library {
             Some(Ok(library)) => Some(library),
             _ => None,
         };
-        let open = self.upscalers.versions_open;
-        let summary = library.map_or_else(String::new, |library| {
-            let size: u64 = library.downloaded.iter().map(|item| item.size).sum();
-            format!(
-                "{} downloaded, {}",
-                library.downloaded.len(),
-                megabytes(size)
-            )
-        });
-        let header = fold_header(
-            open,
-            col([
-                text("Versions").text_size(theme::TEXT_SUBTITLE).bold(),
-                hint(format!(
-                    "Download or delete the vendors' versions{}",
-                    if summary.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" · {summary}")
-                    }
-                )),
-            ])
-            .gap(theme::space::XXS)
-            .fill_width(),
-            None,
-            UpscalerMessage::VersionsToggled.into(),
-        )
-        .name("Versions");
-        if !open {
-            return card([header]);
-        }
+        let summary = library.map_or_else(
+            || "Loading version catalog and local cache…".to_owned(),
+            |library| {
+                format!(
+                    "{} downloaded · {}",
+                    library.downloaded.len(),
+                    megabytes(library.total_downloaded_bytes())
+                )
+            },
+        );
         let refresh = if self.upscalers.library_pending {
             working_button()
         } else {
@@ -68,47 +50,81 @@ impl GameManager {
                 .tooltip("Ask NVIDIA's, AMD's and Intel's repositories for new versions")
                 .on_click(UpscalerMessage::Refresh.into())
         };
-        let actions = row([
-            refresh,
-            folder_button("Open cache folder").on_click(UpscalerMessage::OpenCacheFolder.into()),
-        ])
-        .gap(theme::space::S);
-        let mut rows = vec![
-            header,
-            actions,
+        let vendor_filter = self.upscalers.vendor_filter;
+        let filters = segmented(vec![
+            (
+                "All",
+                vendor_filter.is_none(),
+                UpscalerMessage::VendorFilter(None).into(),
+            ),
+            (
+                "NVIDIA",
+                vendor_filter == Some(GpuVendor::Nvidia),
+                UpscalerMessage::VendorFilter(Some(GpuVendor::Nvidia)).into(),
+            ),
+            (
+                "AMD",
+                vendor_filter == Some(GpuVendor::Amd),
+                UpscalerMessage::VendorFilter(Some(GpuVendor::Amd)).into(),
+            ),
+            (
+                "Intel",
+                vendor_filter == Some(GpuVendor::Intel),
+                UpscalerMessage::VendorFilter(Some(GpuVendor::Intel)).into(),
+            ),
+        ]);
+
+        let mut toolbar_rows = vec![
+            card_header_with(
+                g::DOWNLOAD,
+                theme::cyan(),
+                "Downloaded versions",
+                Some(hint(summary)),
+                vec![
+                    refresh,
+                    folder_button("Open cache folder")
+                        .on_click(UpscalerMessage::OpenCacheFolder.into()),
+                ],
+            ),
+            divider(),
+            filters,
             hint(
-                "The versions are NVIDIA's, AMD's and Intel's own, from their GitHub repositories, \
-                 each checked for a valid signature. A game keeps its own copy of what was \
-                 swapped in, so deleting is always safe.",
+                "Official builds from NVIDIA, AMD and Intel GitHub repositories, each verified for \
+                 a valid vendor signature. Games keep their own swapped copies, so deleting from \
+                 the cache is always safe.",
             ),
         ];
         if let Some(library) = library
             && !library.failed.is_empty()
         {
-            rows.push(hint(format!(
+            toolbar_rows.push(hint(format!(
                 "Some versions could not be listed: {}",
                 library.failed.join("; ")
             )));
         }
+
+        let mut blocks = vec![card(toolbar_rows)];
         match (&self.upscalers.library, library) {
             (_, Some(library)) => {
-                rows.extend(
-                    library
-                        .catalog
-                        .kinds
-                        .iter()
-                        .map(|kind| self.kind_section(library, kind)),
-                );
+                for kind in
+                    library.catalog.kinds.iter().filter(|kind| {
+                        vendor_filter.is_none_or(|vendor| kind.gpu_vendor() == vendor)
+                    })
+                {
+                    blocks.push(self.kind_section(library, kind));
+                }
             }
             (Some(Err(error)), None) => {
-                rows.push(hint(format!("The versions could not be read: {error}")));
+                blocks.push(card([hint(format!(
+                    "The versions could not be read: {error}"
+                ))]));
             }
-            _ => rows.push(working("Listing the versions…")),
+            _ => blocks.push(working("Listing the versions…")),
         }
-        card(rows).gap(theme::space::M)
+        col(blocks).gap(theme::space::L)
     }
 
-    /// A kind's section: a header that folds it, then its versions, each with Download or Delete.
+    /// A kind's card: a fold header with vendor tint chip, then its versions newest first.
     fn kind_section(&self, library: &UpscalerLibrary, kind: &Kind) -> El<Message> {
         let versions = library.versions.get(&kind.id).map_or_default(Vec::as_slice);
         let downloaded = versions
@@ -120,21 +136,23 @@ impl GameManager {
             })
             .count();
         let unfolded = self.upscalers.unfolded.contains(&kind.id);
+        let vendor_tint = match kind.gpu_vendor() {
+            GpuVendor::Nvidia => theme::green(),
+            GpuVendor::Amd => theme::red(),
+            GpuVendor::Intel => theme::blue(),
+            GpuVendor::Other => theme::slate(),
+        };
         let header = fold_header(
             unfolded,
             col([
                 text(kind.name.as_str())
                     .text_size(theme::TEXT_SUBTITLE)
                     .bold(),
-                hint(format!(
-                    "{} · {} versions, {downloaded} downloaded",
-                    kind.vendor,
-                    versions.len()
-                )),
+                hint(format!("{} versions · {downloaded} cached", versions.len())),
             ])
             .gap(theme::space::XXS)
             .fill_width(),
-            None,
+            Some(chip(kind.vendor.as_str(), vendor_tint)),
             UpscalerMessage::KindToggled(kind.id.clone()).into(),
         )
         .name(kind.name.as_str());
@@ -152,7 +170,8 @@ impl GameManager {
         card(lines).gap(theme::space::XS)
     }
 
-    /// One version: its label, whether it is downloaded and used, and Download or Delete.
+    /// One version: its label, cached/download status, games using it (with a tooltip naming
+    /// them), and Download or Delete.
     fn version_row(
         &self,
         library: &UpscalerLibrary,
@@ -161,36 +180,57 @@ impl GameManager {
     ) -> El<Message> {
         let version = available.version.to_string();
         let cached = library.downloaded(&kind.id, &version);
-        let used = self
+        let used_games: Vec<String> = self
             .mods
             .games
-            .values()
-            .filter(|entry| {
+            .iter()
+            .filter(|(_, entry)| {
                 entry
                     .upscalers
                     .iter()
                     .any(|swap| swap.kind == kind.id && swap.installed.version == version)
             })
-            .count();
-        let mut status = match cached {
-            Some(cached) => format!("Downloaded, {}", megabytes(cached.size)),
+            .map(|(id, _)| {
+                self.games
+                    .iter()
+                    .find(|game| game.id == *id)
+                    .map_or_else(|| id.clone(), |game| game.name.clone())
+            })
+            .collect();
+
+        let status_el = match cached {
+            Some(cached) => chip(
+                format!("Cached · {}", megabytes(cached.size)),
+                theme::green(),
+            ),
             None => match available.asset {
-                Some((_, size)) => format!("Not downloaded, {}", megabytes(size)),
-                None => "Not downloaded".to_owned(),
+                Some((_, size)) => hint(format!("{} download", megabytes(size))),
+                None => hint("Not downloaded"),
             },
         };
-        match used {
-            0 => {}
-            1 => status.push_str(" · in 1 game"),
-            n => status.push_str(&format!(" · in {n} games")),
+        let mut meta = vec![status_el];
+        if !used_games.is_empty() {
+            let label = if used_games.len() == 1 {
+                "in 1 game".to_owned()
+            } else {
+                format!("in {} games", used_games.len())
+            };
+            meta.push(
+                chip(label, theme::accent()).tooltip(format!("Used by: {}", used_games.join(", "))),
+            );
         }
+
+        let label = match cached.and_then(|c| c.dll_version.as_deref()) {
+            Some(dll) => format!("{version} (DLL {dll})"),
+            None => version.clone(),
+        };
         let running = self.upscalers.download.as_ref() == Some(&(kind.id.clone(), version.clone()));
         let action = if running {
             working("Downloading…")
         } else if cached.is_some() {
             remove_button(format!("Delete {} {version}", kind.name))
                 .enabled(self.upscalers.download.is_none())
-                .tooltip("Delete it from the cache; the games it is in keep their copy")
+                .tooltip("Delete it from the cache; games using it keep their own copy")
                 .on_click(UpscalerMessage::Delete(kind.id.clone(), version.clone()).into())
         } else {
             icon_text_button(g::DOWNLOAD, "Download")
@@ -199,12 +239,12 @@ impl GameManager {
                 .on_click(UpscalerMessage::Download(kind.id.clone(), version.clone()).into())
         };
         row([
-            text(library.label(&kind.id, available)).fill_width(),
-            hint(status),
-            row([action]).width(140.0),
+            text(label).fill_width(),
+            row(meta).gap(theme::space::S),
+            row([action]).width(ACTION_COL_WIDTH).justify(Align::End),
         ])
         .gap(theme::space::M)
-        .padding(crate::ui::el::Edges::new(
+        .padding(Edges::new(
             VERSION_INDENT,
             theme::space::XXS,
             theme::space::XS,

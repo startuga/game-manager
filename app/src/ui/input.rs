@@ -287,6 +287,8 @@ pub struct UiState {
     held: Option<u64>,
     /// The slider being dragged and the value it shows; the app gets it on release.
     pub sliding: Option<(u64, u32)>,
+    /// The 2D interactive pad (`Kind::Pad`) being dragged and its last normalized `(x, y)`.
+    pad: Option<(u64, (f32, f32))>,
     /// When the pointer came onto `hover`, and the element it last left with when: hover fills
     /// fade in and out over `HOVER_FADE`.
     hover_since: Option<Instant>,
@@ -315,6 +317,7 @@ impl UiState {
             | self.drag.take().is_some()
             | self.held.take().is_some()
             | self.sliding.take().is_some()
+            | self.pad.take().is_some()
             | self.selecting.take().is_some()
     }
 }
@@ -423,7 +426,10 @@ impl<M: Clone> Frame<M> {
             if (el.on_click.is_some() && !el.modal)
                 || matches!(
                     el.kind,
-                    Kind::DropDown { .. } | Kind::Edit { .. } | Kind::Slider { .. }
+                    Kind::DropDown { .. }
+                        | Kind::Edit { .. }
+                        | Kind::Slider { .. }
+                        | Kind::Pad { .. }
                 )
             {
                 out.push(placed.id);
@@ -665,16 +671,36 @@ impl UiState {
                 .and_then(|hit| hit.el.on_drag.as_ref().map(|drag| drag((x, y))));
             return (true, message);
         }
-        if let Some((id, shown)) = self.sliding {
-            let value = frame.find(id).and_then(|hit| match hit.el.kind {
-                Kind::Slider { min, max, .. } => {
-                    Some(slider_value_at(hit.placed.rect, x, min, max))
+        if let Some((id, prev)) = self.pad {
+            let update = frame.find(id).and_then(|hit| match &hit.el.kind {
+                Kind::Pad { on_input, .. } => {
+                    let pos = pad_pos(hit.placed.rect, x, y);
+                    let moved = (pos.0 - prev.0).abs() > 1e-4 || (pos.1 - prev.1).abs() > 1e-4;
+                    let message = moved.then(|| on_input.as_ref().map(|f| f(pos))).flatten();
+                    Some((pos, moved, message))
                 }
                 _ => None,
             });
-            let value = value.unwrap_or(shown);
+            let (pos, moved, message) = update.unwrap_or((prev, false, None));
+            self.pad = Some((id, pos));
+            return (moved, message);
+        }
+        if let Some((id, shown)) = self.sliding {
+            let update = frame.find(id).and_then(|hit| match &hit.el.kind {
+                Kind::Slider {
+                    min, max, on_input, ..
+                } => {
+                    let value = slider_value_at(hit.placed.rect, x, *min, *max);
+                    let message = (value != shown)
+                        .then(|| on_input.as_ref().map(|f| f(value)))
+                        .flatten();
+                    Some((value, message))
+                }
+                _ => None,
+            });
+            let (value, message) = update.unwrap_or((shown, None));
             self.sliding = Some((id, value));
-            return (value != shown, None);
+            return (value != shown, message);
         }
         if let Some(drag) = self.drag {
             let offset = drag.start_offset + (y - drag.start_pointer) * drag.ratio;
@@ -762,14 +788,15 @@ impl UiState {
         }
     }
 
-    /// A button went down. Returns whether anything shown changed.
+    /// A button went down. Returns whether anything shown changed and an optional live message
+    /// (for sliders with `on_input`).
     pub fn pointer_down<M: Clone>(
         &mut self,
         frame: &Frame<M>,
         x: f32,
         y: f32,
         button: Button,
-    ) -> bool {
+    ) -> (bool, Option<M>) {
         self.pointer = (x, y);
         let had_tooltip = self.tooltip.take().is_some_and(|tip| tip.shown) || self.focus_visible;
         self.focus_visible = false;
@@ -779,11 +806,11 @@ impl UiState {
                 .dropdown_popup(self)
                 .is_some_and(|(rect, ..)| rect.contains(x, y))
             {
-                return had_tooltip;
+                return (had_tooltip, None);
             }
             self.open_dropdown = None;
             self.dropdown_hover = None;
-            return true;
+            return (true, None);
         }
         if button == Button::Left
             && let Some((id, info)) = frame.scroll_at(x, y)
@@ -811,7 +838,7 @@ impl UiState {
                     ratio,
                 });
             }
-            return true;
+            return (true, None);
         }
         let hit = frame.hit(x, y);
         let target = hit.as_ref().map(|hit| hit.placed.id);
@@ -821,19 +848,33 @@ impl UiState {
         {
             self.held = target;
         }
-        // A press on a slider moves it there, and dragging moves it on.
+        // A press on a slider or 2D pad moves it there, and dragging moves it on.
+        let mut live = None;
         if button == Button::Left
             && let Some(hit) = &hit
-            && let Kind::Slider { min, max, .. } = hit.el.kind
         {
-            self.sliding = Some((hit.placed.id, slider_value_at(hit.placed.rect, x, min, max)));
+            match &hit.el.kind {
+                Kind::Slider {
+                    min, max, on_input, ..
+                } => {
+                    let value = slider_value_at(hit.placed.rect, x, *min, *max);
+                    self.sliding = Some((hit.placed.id, value));
+                    live = on_input.as_ref().map(|f| f(value));
+                }
+                Kind::Pad { on_input, .. } => {
+                    let pos = pad_pos(hit.placed.rect, x, y);
+                    self.pad = Some((hit.placed.id, pos));
+                    live = on_input.as_ref().map(|f| f(pos));
+                }
+                _ => {}
+            }
         }
-        let changed = self.pressed != target || had_tooltip;
+        let changed = self.pressed != target || had_tooltip || live.is_some();
         self.pressed = target;
         if button == Button::Left && target.is_some() {
             self.focus = target;
         }
-        changed
+        (changed, live)
     }
 
     /// A button came up: a click or a right-click when it is over the element it went down on.
@@ -850,6 +891,14 @@ impl UiState {
         if self.held.take().is_some() {
             self.pressed = None;
             return (true, None);
+        }
+        if let Some((id, pos)) = self.pad.take() {
+            self.pressed = None;
+            let message = frame.find(id).and_then(|hit| match &hit.el.kind {
+                Kind::Pad { on_change, .. } => Some(on_change(pos)),
+                _ => None,
+            });
+            return (true, message);
         }
         if let Some((id, value)) = self.sliding.take() {
             self.pressed = None;
@@ -966,20 +1015,41 @@ impl UiState {
         // A focused slider takes the arrows, Page Up/Down, Home and End.
         if let Some(hit) = self.focus.and_then(|id| frame.find(id))
             && hit.el.enabled
-            && let Kind::Slider {
-                value,
-                min,
-                max,
-                on_change,
-                ..
-            } = &hit.el.kind
-            && let Some(next) = slider_step(*value, *min, *max, key)
         {
-            return if next == *value {
-                KeyResult::Changed
-            } else {
-                KeyResult::Message(on_change(next))
-            };
+            match &hit.el.kind {
+                Kind::Slider {
+                    value,
+                    min,
+                    max,
+                    on_change,
+                    ..
+                } => {
+                    if let Some(next) = slider_step(*value, *min, *max, key) {
+                        return if next == *value {
+                            KeyResult::Changed
+                        } else {
+                            KeyResult::Message(on_change(next))
+                        };
+                    }
+                }
+                Kind::Pad {
+                    value,
+                    horizontal_only,
+                    on_change,
+                    ..
+                } => {
+                    if let Some(next) = pad_step(*value, *horizontal_only, key) {
+                        let same =
+                            (next.0 - value.0).abs() <= 1e-4 && (next.1 - value.1).abs() <= 1e-4;
+                        return if same {
+                            KeyResult::Changed
+                        } else {
+                            KeyResult::Message(on_change(next))
+                        };
+                    }
+                }
+                _ => {}
+            }
         }
         match key {
             Key::Tab { shift } => {
@@ -1277,7 +1347,37 @@ impl UiState {
         if !self.tooltip.as_ref().is_some_and(|tip| exists(&tip.id)) {
             self.tooltip = None;
         }
+        if !self.pad.as_ref().is_some_and(|(id, _)| exists(id)) {
+            self.pad = None;
+        }
     }
+}
+
+/// Normalized `(x, y)` in `0.0..=1.0` inside a `Kind::Pad` element.
+pub fn pad_pos(rect: Rect, x: f32, y: f32) -> (f32, f32) {
+    (
+        ((x - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0),
+        ((y - rect.y) / rect.h.max(1.0)).clamp(0.0, 1.0),
+    )
+}
+
+/// Keyboard stepping for a focused `Kind::Pad`: arrows move in 5% increments (`↑`/`↓` ignored
+/// when `horizontal_only` is true), Page Up/Down step horizontally by 15%, and Home/End jump to
+/// the left/right edges.
+fn pad_step((x, y): (f32, f32), horizontal_only: bool, key: Key) -> Option<(f32, f32)> {
+    const STEP: f32 = 0.05;
+    const PAGE: f32 = 0.15;
+    Some(match key {
+        Key::Left => ((x - STEP).clamp(0.0, 1.0), y),
+        Key::Right => ((x + STEP).clamp(0.0, 1.0), y),
+        Key::Up if !horizontal_only => (x, (y - STEP).clamp(0.0, 1.0)),
+        Key::Down if !horizontal_only => (x, (y + STEP).clamp(0.0, 1.0)),
+        Key::PageUp => ((x + PAGE).clamp(0.0, 1.0), y),
+        Key::PageDown => ((x - PAGE).clamp(0.0, 1.0), y),
+        Key::Home => (0.0, y),
+        Key::End => (1.0, y),
+        _ => return None,
+    })
 }
 
 /// The tooltip's box near the pointer, inside the window.
@@ -1599,6 +1699,30 @@ mod tests {
         // Past the end: the end.
         ui.pointer_move(&f, 500.0, 15.0);
         assert_eq!(ui.pointer_up(&f, 500.0, 15.0, Button::Left).1, Some("100"));
+        assert_eq!(ui.sliding, None);
+    }
+
+    #[test]
+    fn a_slider_with_on_input_emits_live_updates_and_commits_on_release() {
+        use crate::ui::el::slider;
+        let root = col([slider("s", 50, (0, 100), "%", |value| {
+            &*Box::leak(format!("commit:{value}").into_boxed_str())
+        })
+        .on_input(|value| &*Box::leak(format!("live:{value}").into_boxed_str()))
+        .width(166.0)]);
+        let mut ui = ui();
+        let f = frame(root, &ui);
+        assert_eq!(
+            ui.pointer_down(&f, 34.0, 15.0, Button::Left).1,
+            Some("live:25")
+        );
+        // Same value move emits nothing; changed value emits live preview.
+        assert_eq!(ui.pointer_move(&f, 34.0, 15.0).1, None);
+        assert_eq!(ui.pointer_move(&f, 89.0, 15.0).1, Some("live:80"));
+        assert_eq!(
+            ui.pointer_up(&f, 89.0, 15.0, Button::Left).1,
+            Some("commit:80")
+        );
         assert_eq!(ui.sliding, None);
     }
 
@@ -2044,5 +2168,70 @@ mod edit_tests {
             edit_inner(Rect::new(10.0, 0.0, 100.0, 30.0)),
             Rect::new(18.0, 0.0, 84.0, 30.0)
         );
+    }
+
+    #[test]
+    fn a_pad_emits_live_normalized_coords_and_commits_on_release() {
+        let label = |tag: &'static str, (x, y): (f32, f32)| -> &'static str {
+            match (tag, (x * 100.0).round() as i32, (y * 100.0).round() as i32) {
+                ("live", 25, 75) => "live:25,75",
+                ("live", 100, 0) => "live:100,0",
+                ("commit", 100, 0) => "commit:100,0",
+                ("commit", 55, 50) => "commit:55,50",
+                ("commit", 50, 45) => "commit:50,45",
+                ("commit", 0, 50) => "commit:0,50",
+                _ => "other",
+            }
+        };
+        let root = crate::ui::el::col([crate::ui::el::pad(
+            "pad",
+            (0.5, 0.5),
+            |_, _, _| {},
+            move |pos| label("commit", pos),
+        )
+        .on_pad_input(move |pos| label("live", pos))
+        .size(100.0, 100.0)
+        .halign(crate::ui::el::Align::Start)]);
+        let mut ui = ui();
+        let f = frame(root, &ui);
+        assert_eq!(
+            ui.pointer_down(&f, 25.0, 75.0, Button::Left),
+            (true, Some("live:25,75"))
+        );
+        // Dragging past the edge clamps to 0.0..=1.0.
+        assert_eq!(
+            ui.pointer_move(&f, 150.0, -10.0),
+            (true, Some("live:100,0"))
+        );
+        assert_eq!(
+            ui.pointer_up(&f, 150.0, -10.0, Button::Left),
+            (true, Some("commit:100,0"))
+        );
+        // Moving after release emits nothing.
+        assert_eq!(ui.pointer_move(&f, 50.0, 50.0).1, None);
+        // Focused pad steps with arrows and Home/End (from its current value (0.5, 0.5)).
+        assert_eq!(ui.key(&f, Key::Right), KeyResult::Message("commit:55,50"));
+        assert_eq!(ui.key(&f, Key::Up), KeyResult::Message("commit:50,45"));
+        assert_eq!(ui.key(&f, Key::Home), KeyResult::Message("commit:0,50"));
+
+        // Horizontal-only pad (Hue bar) ignores Up/Down so it never triggers redundant commits.
+        let horiz = crate::ui::el::col([crate::ui::el::pad(
+            "hue",
+            (0.5, 0.5),
+            |_, _, _| {},
+            move |pos| label("commit", pos),
+        )
+        .horizontal_only()
+        .size(100.0, 20.0)
+        .halign(crate::ui::el::Align::Start)]);
+        let mut hui = self::ui();
+        let hf = frame(horiz, &hui);
+        assert_eq!(
+            hui.pointer_down(&hf, 50.0, 10.0, Button::Left),
+            (true, None)
+        );
+        assert_eq!(hui.key(&hf, Key::Up), KeyResult::Unhandled);
+        assert_eq!(hui.key(&hf, Key::Down), KeyResult::Unhandled);
+        assert_eq!(hui.key(&hf, Key::Right), KeyResult::Message("commit:55,50"));
     }
 }
