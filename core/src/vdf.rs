@@ -1,5 +1,5 @@
 //! Minimal parsers for Valve's KeyValues formats: text (`.vdf` / `.acf`) and binary (the entries
-//! of Steam's `appinfo.vdf`).
+//! of Steam's `appinfo.vdf` and sharded `appcache\appinfo\appinfo_<xx>.vdf`).
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -183,7 +183,8 @@ fn parse_entries(lexer: &mut Lexer, depth: usize) -> Result<Vec<(String, Value)>
 pub enum BinaryKeys<'a> {
     /// Null-terminated strings in place (`appinfo.vdf` up to version 28).
     Inline,
-    /// `u32` indexes into a borrowed string table stored elsewhere (`appinfo.vdf` version 29).
+    /// `u32` indexes into a borrowed string table stored elsewhere (`appinfo.vdf` version 29 and
+    /// sharded version 2A / 42).
     Table(&'a [&'a [u8]]),
 }
 

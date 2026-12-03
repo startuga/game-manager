@@ -259,6 +259,12 @@ holds the rules and facts that span them.
   `*-Shipping.exe`, so names are never guessed. Unreal Engine 3 games (Assassin's Creed
   Chronicles) have no launcher.
 - **Stores**:
+  - **Steam's app info cache** (`steam.rs`): modern Steam clients shard `appcache\appinfo.vdf`
+    into 256 V2A (`0x0756442A`, v42) files in `appcache\appinfo\appinfo_<xx>.vdf`, indexed by the
+    low byte of the 32-bit MurmurHash3 finalizer (`fmix32`) of the app id. Index entries are
+    variable-length (`16 + meta_size` bytes: 64 normally, 76 with extra app ids) and each app's
+    data blob begins with a 20-byte SHA-1 before binary KeyValues; legacy monolithic V28/V29
+    `appcache\appinfo.vdf` stays as a fallback.
   - The EA app's data is encrypted: there is no EA-app launch link.
   - Xbox packaged games start only through `shell:AppsFolder\<family>!<app>`.
   - A GOG primary task can be a launcher (Witcher 3's `REDprelauncher.exe`).

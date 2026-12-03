@@ -2,7 +2,8 @@
 //!
 //! Games come from each library's `appmanifest_<appid>.acf`. Play goes through Steam
 //! (`steam://rungameid/<appid>`), so the game's own program is read from Steam's binary app info
-//! cache, `appcache\appinfo.vdf`: the launch entry Steam would use on 64-bit Windows.
+//! cache — either the sharded V2A (v42) files in `appcache\appinfo\appinfo_<xx>.vdf` or a legacy
+//! monolithic `appcache\appinfo.vdf` (V28/V29): the launch entry Steam would use on 64-bit Windows.
 //!
 //! Cover art (for `covers.rs`): the client's own copy in `appcache\librarycache`, the store's
 //! address of the 600 × 900 one, and the store's search by name for other stores' games. The game
@@ -17,15 +18,28 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// `appinfo.vdf` versions: 28 writes keys in place, 29 keeps them in a string table.
 /// The store's own programs, never a game's: play tracking doesn't count them (`play`).
 pub(crate) const CLIENT_PROGRAMS: &[&str] = &["steam.exe", "steamwebhelper.exe"];
 
+/// `appinfo` cache versions (low byte in hex: 0x28 = v40, 0x29 = v41, 0x2A = v42):
+/// - V28: monolithic `appcache\appinfo.vdf` with inline null-terminated keys.
+/// - V29: monolithic `appcache\appinfo.vdf` with a trailing string table.
+/// - V2A: 256 shards in `appcache\appinfo\appinfo_<xx>.vdf` (`00`..`ff`), addressed by the low
+///   byte of the MurmurHash3 finalizer (`fmix32`) of the app id.
 const APPINFO_V28: u32 = 0x0756_4428;
 const APPINFO_V29: u32 = 0x0756_4429;
-/// Bytes between an app's size and its KeyValues: info state, last update, PICS token, SHA-1 of
-/// the text form, change number and SHA-1 of the binary form.
+const APPINFO_V2A: u32 = 0x0756_442A;
+/// Bytes between an app's size and its KeyValues in monolithic V28/V29: info state, last update,
+/// PICS token, SHA-1 of the text form, change number and SHA-1 of the binary form.
 const APPINFO_ENTRY_HEADER: usize = 60;
+/// V2A shard header: magic, universe, shard index, shard count, app count, index size, string
+/// count, string table size, data size (9 × u32) plus 8 trailing header bytes.
+const SHARD_HEADER: usize = 44;
+/// Fixed prefix of each variable-length V2A index entry: app id, data offset, data size, and
+/// trailing metadata byte count (`meta_size`).
+const SHARD_INDEX_FIXED: usize = 16;
+/// Leading SHA-1 hash of the binary KeyValues inside each V2A app data slice.
+const SHARD_BINARY_HASH: usize = 20;
 
 /// Whether `game_id` is a Steam game id (`steam:<app_id>`).
 pub fn is_steam_id(game_id: &str) -> bool {
@@ -56,6 +70,7 @@ pub fn scan() -> Result<Vec<Game>> {
     };
 
     let mut games = Vec::new();
+    let mut beta_keys = HashMap::new();
     for library in library_folders(&steam)? {
         let steamapps = library.join("steamapps");
         let Ok(dir) = fs::read_dir(&steamapps) else {
@@ -66,42 +81,160 @@ pub fn scan() -> Result<Vec<Game>> {
             let name = name.to_string_lossy();
             if name.starts_with("appmanifest_")
                 && name.ends_with(".acf")
-                && let Some(game) = read_manifest(&entry.path(), &steamapps)
+                && let Some((game, beta_key)) = read_manifest(&entry.path(), &steamapps)
             {
+                if let (Some(id), Some(beta)) = (app_id(&game), beta_key) {
+                    beta_keys.insert(id, beta);
+                }
                 games.push(game);
             }
         }
     }
-    add_programs(&steam, &mut games);
+    add_programs(&steam, &mut games, &beta_keys);
     Ok(games)
 }
 
 /// Sets each game's program from the app info cache. Without a readable cache the games simply
 /// have no program.
-fn add_programs(steam: &Path, games: &mut [Game]) {
+fn add_programs(steam: &Path, games: &mut [Game], beta_keys: &HashMap<u32, String>) {
     let wanted: HashSet<u32> = games.iter().filter_map(app_id).collect();
-    let Ok(data) = fs::read(steam.join("appcache").join("appinfo.vdf")) else {
-        return;
-    };
-    let Some(apps) = parse_app_info(&data, &wanted) else {
-        return;
-    };
+    let apps = load_app_info(steam, &wanted);
     for game in games.iter_mut() {
-        let Some(app) = app_id(game).and_then(|id| apps.get(&id)) else {
+        let Some(id) = app_id(game) else {
+            continue;
+        };
+        let Some(app) = apps.get(&id) else {
             continue;
         };
         if let Some(dir) = &game.install_dir {
-            game.program = launch_program(app, dir);
+            game.program = launch_program(app, dir, beta_keys.get(&id).map(String::as_str));
         }
     }
+}
+
+/// Loads `wanted` apps from Steam's sharded V2A cache (`appcache\appinfo\appinfo_<xx>.vdf`),
+/// falling back to a legacy monolithic `appcache\appinfo.vdf` (V28/V29) for any apps not found.
+fn load_app_info(steam: &Path, wanted: &HashSet<u32>) -> HashMap<u32, vdf::Value> {
+    if wanted.is_empty() {
+        return HashMap::new();
+    }
+    let mut apps = HashMap::new();
+    let appcache = steam.join("appcache");
+    let shards_dir = appcache.join("appinfo");
+    if shards_dir.is_dir() {
+        let mut by_shard: HashMap<u8, HashSet<u32>> = HashMap::new();
+        for &id in wanted {
+            by_shard.entry(shard_index(id)).or_default().insert(id);
+        }
+        for (shard, ids) in by_shard {
+            let file = shards_dir.join(format!("appinfo_{shard:02x}.vdf"));
+            if let Ok(data) = fs::read(file)
+                && let Some(parsed) = parse_app_info_shard(&data, &ids)
+            {
+                apps.extend(parsed);
+            }
+        }
+    }
+    let remaining: HashSet<u32> = wanted
+        .iter()
+        .copied()
+        .filter(|id| !apps.contains_key(id))
+        .collect();
+    if !remaining.is_empty()
+        && let Ok(data) = fs::read(appcache.join("appinfo.vdf"))
+        && let Some(legacy) = parse_app_info(&data, &remaining)
+    {
+        apps.extend(legacy);
+    }
+    apps
+}
+
+/// Which shard of `appcache\appinfo\appinfo_<xx>.vdf` holds `app_id`: the low byte of the 32-bit
+/// MurmurHash3 finalizer (`fmix32`).
+fn shard_index(app_id: u32) -> u8 {
+    let mut h = app_id;
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85EB_CA6B);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xC2B2_AE35);
+    h ^= h >> 16;
+    (h & 0xFF) as u8
 }
 
 fn app_id(game: &Game) -> Option<u32> {
     game.id.strip_prefix("steam:")?.parse().ok()
 }
 
-/// The app info of the `wanted` apps in `appinfo.vdf`; `None` for an unknown file version. Other
-/// apps are skipped without being parsed.
+/// The app info of the `wanted` apps in a V2A shard (`appinfo_<xx>.vdf`); `None` for an unknown
+/// version or malformed section bounds. Other apps in the shard are skipped without parsing.
+fn parse_app_info_shard(data: &[u8], wanted: &HashSet<u32>) -> Option<HashMap<u32, vdf::Value>> {
+    let u32_at = |pos: usize| crate::bytes::u32_at(data, pos);
+    if data.len() < SHARD_HEADER || u32_at(0)? != APPINFO_V2A {
+        return None;
+    }
+    let app_count = u32_at(16)? as usize;
+    let index_size = u32_at(20)? as usize;
+    let string_count = u32_at(24)? as usize;
+    let string_table_size = u32_at(28)? as usize;
+    let data_size = u32_at(32)? as usize;
+
+    if app_count > index_size / SHARD_INDEX_FIXED {
+        return None;
+    }
+    let str_start = SHARD_HEADER.checked_add(index_size)?;
+    let data_start = str_start.checked_add(string_table_size)?;
+    let data_end = data_start.checked_add(data_size)?;
+    if data_end > data.len() {
+        return None;
+    }
+
+    let mut matches = Vec::new();
+    let mut pos = SHARD_HEADER;
+    for _ in 0..app_count {
+        let meta_start = pos.checked_add(SHARD_INDEX_FIXED)?;
+        if meta_start > str_start {
+            return None;
+        }
+        let id = u32_at(pos)?;
+        let offset = u32_at(pos + 4)? as usize;
+        let size = u32_at(pos + 8)? as usize;
+        let meta_size = u32_at(pos + 12)? as usize;
+        pos = meta_start.checked_add(meta_size)?;
+        if pos > str_start {
+            return None;
+        }
+        if wanted.contains(&id) {
+            matches.push((id, offset, size));
+        }
+    }
+    if matches.is_empty() {
+        return Some(HashMap::new());
+    }
+
+    let table = borrowed_strings(data.get(str_start..data_start)?, string_count)?;
+    let keys = BinaryKeys::Table(&table);
+    let mut apps = HashMap::with_capacity(matches.len());
+    for (id, offset, size) in matches {
+        let Some(entry_start) = data_start.checked_add(offset) else {
+            continue;
+        };
+        let Some(entry_end) = entry_start.checked_add(size) else {
+            continue;
+        };
+        if entry_end > data_end || size < SHARD_BINARY_HASH {
+            continue;
+        }
+        if let Some(kv) = data.get(entry_start + SHARD_BINARY_HASH..entry_end)
+            && let Ok(app) = vdf::parse_binary(kv, keys)
+        {
+            apps.insert(id, app);
+        }
+    }
+    Some(apps)
+}
+
+/// The app info of the `wanted` apps in a monolithic `appinfo.vdf` (V28/V29); `None` for an
+/// unknown file version. Other apps are skipped without being parsed.
 fn parse_app_info(data: &[u8], wanted: &HashSet<u32>) -> Option<HashMap<u32, vdf::Value>> {
     let u32_at = |pos: usize| crate::bytes::u32_at(data, pos);
     let (table, mut pos) = match u32_at(0)? {
@@ -125,10 +258,15 @@ fn parse_app_info(data: &[u8], wanted: &HashSet<u32>) -> Option<HashMap<u32, vdf
         let Some(size) = u32_at(pos + 4) else {
             break;
         };
-        let start = pos + 8;
-        let end = start + size as usize;
+        let Some(start) = pos.checked_add(8) else {
+            break;
+        };
+        let Some(end) = start.checked_add(size as usize) else {
+            break;
+        };
         if wanted.contains(&id)
-            && let Some(kv) = data.get(start + APPINFO_ENTRY_HEADER..end)
+            && let Some(kv_start) = start.checked_add(APPINFO_ENTRY_HEADER)
+            && let Some(kv) = data.get(kv_start..end)
             && let Ok(app) = vdf::parse_binary(kv, keys)
         {
             apps.insert(id, app);
@@ -142,16 +280,47 @@ fn parse_app_info(data: &[u8], wanted: &HashSet<u32>) -> Option<HashMap<u32, vdf
 /// the `appinfo.vdf` buffer so unused keys incur zero heap allocations.
 fn string_table(data: &[u8]) -> Option<Vec<&[u8]>> {
     let count = u32::from_le_bytes(data.get(..4)?.try_into().ok()?) as usize;
-    let table: Vec<&[u8]> = data[4..].split(|&b| b == 0).take(count).collect();
-    (table.len() == count).then_some(table)
+    borrowed_strings(&data[4..], count)
+}
+
+/// `count` null-terminated strings borrowed directly from `data`. Rejects counts larger than
+/// `data.len()` upfront so a damaged header never triggers a large allocation.
+fn borrowed_strings(data: &[u8], count: usize) -> Option<Vec<&[u8]>> {
+    if count > data.len() {
+        return None;
+    }
+    let mut table = Vec::with_capacity(count);
+    let mut rest = data;
+    for _ in 0..count {
+        let nul = rest.iter().position(|&b| b == 0)?;
+        table.push(&rest[..nul]);
+        rest = &rest[nul + 1..];
+    }
+    Some(table)
 }
 
 /// The program Steam starts for an app on 64-bit Windows: among the launch entries for Windows,
-/// default ones before extra options (editors, tools), 64-bit before unmarked before 32-bit, in
-/// Steam's order otherwise. The first whose `.exe` exists wins.
-fn launch_program(app: &vdf::Value, install_dir: &Path) -> Option<PathBuf> {
+/// global realm before regional, the installed beta branch (if any) and public/default entries
+/// before other betas, base entries before DLC-gated ones (`ownsdlc`), default play before VR and
+/// alternate play options (`vr`, `openxr`, `othervr`, `openvroverlay`, `option*`) before tools
+/// (`editor`, `config`, `server`, `safemode`), 64-bit before unmarked before 32-bit, in Steam's
+/// order otherwise. The first whose `.exe` exists wins.
+fn launch_program(
+    app: &vdf::Value,
+    install_dir: &Path,
+    active_beta: Option<&str>,
+) -> Option<PathBuf> {
     let launch = app.get("appinfo")?.get("config")?.get("launch")?;
-    let mut candidates: Vec<((u8, u8), &str)> = launch
+    let active_beta = active_beta.map(str::trim).filter(|beta| {
+        !beta.is_empty()
+            && !beta.eq_ignore_ascii_case("default")
+            && !beta.eq_ignore_ascii_case("public")
+    });
+    let list_has = |list: &str, needle: &str| {
+        list.split(',')
+            .any(|item| item.trim().eq_ignore_ascii_case(needle))
+    };
+    let mut candidates: Vec<([u8; 5], &str)> = launch
         .entries()
         .iter()
         .filter_map(|(_, entry)| {
@@ -159,25 +328,52 @@ fn launch_program(app: &vdf::Value, install_dir: &Path) -> Option<PathBuf> {
             let config = entry.get("config");
             let setting = |key| config.and_then(|c| c.get_str(key)).unwrap_or("");
             let oslist = setting("oslist");
-            let for_windows = oslist.is_empty()
-                || oslist
-                    .split(',')
-                    .any(|os| os.trim().eq_ignore_ascii_case("windows"));
+            let for_windows = oslist.is_empty() || list_has(oslist, "windows");
             if !for_windows {
                 return None;
             }
-            let kind = entry.get_str("type").unwrap_or("");
-            let kind_rank = u8::from(
-                !(kind.is_empty()
-                    || kind.eq_ignore_ascii_case("default")
-                    || kind.eq_ignore_ascii_case("none")),
-            );
-            let arch_rank = match setting("osarch") {
+            let realm = setting("realm").trim();
+            let realm_rank =
+                u8::from(!(realm.is_empty() || realm.eq_ignore_ascii_case("steamglobal")));
+            let beta = setting("BetaKey").trim();
+            let is_public =
+                beta.is_empty() || list_has(beta, "default") || list_has(beta, "public");
+            let beta_rank = match active_beta {
+                Some(active) if !beta.is_empty() && list_has(beta, active) => 0,
+                Some(_) if is_public => 1,
+                Some(_) => 2,
+                None if is_public => 0,
+                None => 1,
+            };
+            let dlc_rank = u8::from(!setting("ownsdlc").trim().is_empty());
+            let kind = entry.get_str("type").unwrap_or("").trim();
+            let kind_rank = if kind.is_empty()
+                || kind.eq_ignore_ascii_case("default")
+                || kind.eq_ignore_ascii_case("none")
+            {
+                0
+            } else if kind.eq_ignore_ascii_case("vr")
+                || kind.eq_ignore_ascii_case("openxr")
+                || kind.eq_ignore_ascii_case("othervr")
+                || kind.eq_ignore_ascii_case("openvroverlay")
+                || kind
+                    .as_bytes()
+                    .get(..6)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"option"))
+            {
+                1
+            } else {
+                2
+            };
+            let arch_rank = match setting("osarch").trim() {
                 "64" => 0,
                 "" => 1,
                 _ => 2,
             };
-            Some(((kind_rank, arch_rank), executable))
+            Some((
+                [realm_rank, beta_rank, dlc_rank, kind_rank, arch_rank],
+                executable,
+            ))
         })
         .collect();
     // A stable sort keeps Steam's order among equals.
@@ -230,7 +426,7 @@ fn library_folders(steam: &Path) -> Result<Vec<PathBuf>> {
     Ok(folders)
 }
 
-fn read_manifest(manifest: &Path, steamapps: &Path) -> Option<Game> {
+fn read_manifest(manifest: &Path, steamapps: &Path) -> Option<(Game, Option<String>)> {
     let text = fs::read_to_string(manifest).ok()?;
     let root = vdf::parse(&text).ok()?;
     let state = root.get("AppState")?;
@@ -241,8 +437,19 @@ fn read_manifest(manifest: &Path, steamapps: &Path) -> Option<Game> {
     let install_dir = state
         .get_str("installdir")
         .map(|dir| on_disk_case(&steamapps.join("common").join(dir)));
+    let beta_key = state
+        .get("MountedConfig")
+        .and_then(|config| config.get_str("BetaKey"))
+        .or_else(|| {
+            state
+                .get("UserConfig")
+                .and_then(|config| config.get_str("BetaKey"))
+        })
+        .map(str::trim)
+        .filter(|beta| !beta.is_empty())
+        .map(str::to_owned);
 
-    Some(Game {
+    let game = Game {
         id: format!("steam:{app_id}"),
         name: name.to_owned(),
         store: Store::Steam,
@@ -256,7 +463,8 @@ fn read_manifest(manifest: &Path, steamapps: &Path) -> Option<Game> {
         pinned: None,
         hidden: false,
         installed: None,
-    })
+    };
+    Some((game, beta_key))
 }
 
 /// The icon Steam uses for the game's shortcuts, from its `Steam App <id>` uninstall entry.
@@ -618,6 +826,44 @@ mod tests {
         data
     }
 
+    /// A V2A (v42) shard (`appinfo_<xx>.vdf`) with variable-length index entries (`meta_size`).
+    fn app_info_shard(shard: u32, apps: &[(u32, usize, Vec<u8>)], table: &[&str]) -> Vec<u8> {
+        let mut index = Vec::new();
+        let mut payload = Vec::new();
+        for (id, meta_size, kv) in apps {
+            let offset = payload.len() as u32;
+            let entry_size = (SHARD_BINARY_HASH + kv.len()) as u32;
+            index.extend(id.to_le_bytes());
+            index.extend(offset.to_le_bytes());
+            index.extend(entry_size.to_le_bytes());
+            index.extend((*meta_size as u32).to_le_bytes());
+            index.extend(vec![0xCD; *meta_size]);
+            payload.extend([0x5A; SHARD_BINARY_HASH]);
+            payload.extend(kv);
+        }
+        let mut strings = Vec::new();
+        for key in table {
+            strings.extend(key.as_bytes());
+            strings.push(0);
+        }
+        let mut data = Vec::new();
+        data.extend(APPINFO_V2A.to_le_bytes());
+        data.extend(1u32.to_le_bytes()); // universe
+        data.extend(shard.to_le_bytes());
+        data.extend(256u32.to_le_bytes()); // shard count
+        data.extend((apps.len() as u32).to_le_bytes());
+        data.extend((index.len() as u32).to_le_bytes());
+        data.extend((table.len() as u32).to_le_bytes());
+        data.extend((strings.len() as u32).to_le_bytes());
+        data.extend((payload.len() as u32).to_le_bytes());
+        data.extend([0u8; 8]); // trailing header bytes
+        debug_assert_eq!(data.len(), SHARD_HEADER);
+        data.extend(index);
+        data.extend(strings);
+        data.extend(payload);
+        data
+    }
+
     fn executable(apps: &HashMap<u32, vdf::Value>, id: u32) -> Option<&str> {
         apps.get(&id)?
             .get("appinfo")?
@@ -625,6 +871,21 @@ mod tests {
             .get("launch")?
             .get("0")?
             .get_str("executable")
+    }
+
+    #[test]
+    fn shard_index_matches_steams_murmur3_finalizer() {
+        for (app_id, expected) in [
+            (220, 0xdf),
+            (620_980, 0x2e),
+            (546_560, 0x69),
+            (1_659_040, 0x7e),
+            (8_000, 0x30),
+            (7_000, 0x77),
+            (8_140, 0xab),
+        ] {
+            assert_eq!(shard_index(app_id), expected, "app_id={app_id}");
+        }
     }
 
     #[test]
@@ -651,6 +912,63 @@ mod tests {
     }
 
     #[test]
+    fn reads_v2a_shards_with_variable_index_entries_and_falls_back_to_legacy() {
+        let table = ["appinfo", "config", "launch", "0", "executable"];
+        // Mix standard 64-byte and extended 76-byte index metadata in the same shard, plus an
+        // unwanted broken entry that must be skipped without parsing.
+        let shard_df = app_info_shard(
+            0xdf,
+            &[
+                (220, 64, app_kv("hl2.exe", Some(&table))),
+                (210_894, 76, vec![0xFF; 12]),
+                (1_238_080, 76, app_kv("BurnoutPR.exe", Some(&table))),
+            ],
+            &table,
+        );
+        let wanted = HashSet::from([220, 1_238_080]);
+        let apps = parse_app_info_shard(&shard_df, &wanted).unwrap();
+        assert_eq!(apps.len(), 2);
+        assert_eq!(executable(&apps, 220), Some("hl2.exe"));
+        assert_eq!(executable(&apps, 1_238_080), Some("BurnoutPR.exe"));
+        assert!(
+            parse_app_info_shard(&shard_df, &HashSet::from([999_999]))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Reject malformed or truncated headers cleanly.
+        assert!(parse_app_info_shard(&[], &wanted).is_none());
+        assert!(parse_app_info_shard(&shard_df[..SHARD_HEADER - 1], &wanted).is_none());
+        let mut wrong_magic = shard_df.clone();
+        wrong_magic[..4].copy_from_slice(&APPINFO_V29.to_le_bytes());
+        assert!(parse_app_info_shard(&wrong_magic, &wanted).is_none());
+        let mut bad_app_count = shard_df.clone();
+        bad_app_count[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_app_info_shard(&bad_app_count, &wanted).is_none());
+        let mut bad_str_count = shard_df.clone();
+        bad_str_count[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_app_info_shard(&bad_str_count, &wanted).is_none());
+
+        // End-to-end `load_app_info`: reads V2A shards and falls back to legacy `appinfo.vdf`
+        // for any wanted app missing from the shards.
+        let root = std::env::temp_dir().join(format!("GM-Steam-Shards-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let shards_dir = root.join("appcache").join("appinfo");
+        fs::create_dir_all(&shards_dir).unwrap();
+        fs::write(shards_dir.join("appinfo_df.vdf"), &shard_df).unwrap();
+        let legacy = app_info_file(
+            &[(620_980, app_kv("Beat Saber.exe", Some(&table)))],
+            Some(&table),
+        );
+        fs::write(root.join("appcache").join("appinfo.vdf"), &legacy).unwrap();
+
+        let loaded = load_app_info(&root, &HashSet::from([220, 620_980]));
+        assert_eq!(executable(&loaded, 220), Some("hl2.exe"));
+        assert_eq!(executable(&loaded, 620_980), Some("Beat Saber.exe"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn launch_options_go_through_steams_run_link() {
         let run = |args: &str| run_uri_with_args("steam://rungameid/220", args);
         assert_eq!(
@@ -674,7 +992,15 @@ mod tests {
     fn chooses_the_launch_entry_steam_uses() {
         let dir = std::env::temp_dir().join(format!("GM-Steam-Launch-{}", std::process::id()));
         fs::create_dir_all(dir.join("bin64")).unwrap();
-        for file in ["Game.exe", r"bin64\Game64.exe", "Editor.exe"] {
+        for file in [
+            "Game.exe",
+            r"bin64\Game64.exe",
+            "Editor.exe",
+            "VrGame.exe",
+            "BetaGame.exe",
+            "ChinaGame.exe",
+            "DlcTool.exe",
+        ] {
             fs::write(dir.join(file), b"MZ").unwrap();
         }
         let app = |launch: &str| {
@@ -690,23 +1016,60 @@ mod tests {
             "3" { "executable" "game.sh" "config" { "oslist" "linux" } }
         "#;
         assert_eq!(
-            launch_program(&app(entries), &dir),
+            launch_program(&app(entries), &dir, None),
             Some(dir.join(r"bin64\Game64.exe"))
         );
 
         // A missing 64-bit program falls back to the next entry; non-Windows entries never win.
         let missing = entries.replace("bin64/Game64.exe", "bin64/Gone.exe");
         assert_eq!(
-            launch_program(&app(&missing), &dir),
+            launch_program(&app(&missing), &dir, None),
             Some(dir.join("Game.exe"))
         );
         let linux_only = r#""0" { "executable" "Game.exe" "config" { "oslist" "linux,macos" } }"#;
-        assert_eq!(launch_program(&app(linux_only), &dir), None);
+        assert_eq!(launch_program(&app(linux_only), &dir, None), None);
         // Only an editor: still better than nothing. A leading `./` is ignored.
         let editor = r#""0" { "executable" "./Editor.exe" "type" "editor" }"#;
         assert_eq!(
-            launch_program(&app(editor), &dir),
+            launch_program(&app(editor), &dir, None),
             Some(dir.join("Editor.exe"))
+        );
+
+        // VR and alternate play entries outrank tools (editor/config), even when the tool is
+        // listed first and marked 64-bit.
+        let vr_vs_editor = r#"
+            "0" { "executable" "Editor.exe" "type" "editor" "config" { "oslist" "windows" "osarch" "64" } }
+            "1" { "executable" "VrGame.exe" "type" "vr" "config" { "oslist" "windows" } }
+        "#;
+        assert_eq!(
+            launch_program(&app(vr_vs_editor), &dir, None),
+            Some(dir.join("VrGame.exe"))
+        );
+
+        // Beta-only entries never beat public/default ones on a standard install, even with
+        // osarch=64; opting into that beta branch selects it. Comma-separated BetaKeys work.
+        let beta_entries = r#"
+            "0" { "executable" "BetaGame.exe" "type" "default" "config" { "oslist" "windows" "osarch" "64" "BetaKey" "development" } }
+            "1" { "executable" "Game.exe" "type" "default" "config" { "oslist" "windows" "BetaKey" "default, preview" } }
+        "#;
+        assert_eq!(
+            launch_program(&app(beta_entries), &dir, None),
+            Some(dir.join("Game.exe"))
+        );
+        assert_eq!(
+            launch_program(&app(beta_entries), &dir, Some("development")),
+            Some(dir.join("BetaGame.exe"))
+        );
+
+        // DLC-gated tools and non-global realms lose to regular base entries.
+        let dlc_and_realm = r#"
+            "0" { "executable" "ChinaGame.exe" "type" "default" "config" { "oslist" "windows" "osarch" "64" "realm" "steamchina" } }
+            "1" { "executable" "DlcTool.exe" "type" "default" "config" { "oslist" "windows" "osarch" "64" "ownsdlc" "1295040" } }
+            "2" { "executable" "Game.exe" "type" "default" "config" { "oslist" "windows" } }
+        "#;
+        assert_eq!(
+            launch_program(&app(dlc_and_realm), &dir, None),
+            Some(dir.join("Game.exe"))
         );
 
         fs::remove_dir_all(&dir).unwrap();

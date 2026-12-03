@@ -28,6 +28,16 @@
       "note": "GOG's name adds Starring Lara Croft",
       "programs": ["tomb123.exe"],
       "nexusMods": "tombraidertrilogyremastered"
+    },
+    {
+      "name": "HITMAN World of Assassination",
+      "note": "Play starts Launcher.exe; the game and its upscalers live under Retail",
+      "programs": ["Retail\\HITMAN3.exe"]
+    },
+    {
+      "name": "Far Cry 3",
+      "note": "Steam's launch starts bin\\FC3UpdaterSteam.exe; DirectX 11 build first, then DirectX 9",
+      "programs": ["bin\\farcry3_d3d11.exe", "bin\\farcry3.exe"]
     }
   ]
 }
