@@ -479,15 +479,7 @@ pub fn install_with(
         dxvk.config = config;
         dxvk.installed = Some(installed);
     })?;
-    if nvidia == state.nvidia {
-        return Ok(saved);
-    }
-    let original = apply_nvidia(game, nvidia, state.nvidia_original.as_ref())?;
-    update(&game.id, |mods| {
-        let dxvk = mods.dxvk.get_or_insert_with(Default::default);
-        dxvk.nvidia = nvidia;
-        dxvk.nvidia_original = original;
-    })
+    sync_nvidia(game, saved, &state, nvidia)
 }
 
 /// Removes the game's DXVK and puts back the files it replaced; returns `mods.json` as saved.
@@ -547,11 +539,47 @@ pub fn save_settings(
         dxvk.installed = installed;
         drop_default(&mut mods.dxvk);
     })?;
-    if nvidia == state.nvidia {
+    sync_nvidia(game, saved, &state, nvidia)
+}
+
+/// Syncs `nvidia` into the game's NVIDIA driver profile when the user changed it or the live
+/// driver profile drifted from what `mods.json` says was set (e.g. a driver update or external
+/// tool cleared or altered the flags). Skips NVAPI entirely when no NVIDIA settings are in use,
+/// and avoids writes (and UAC) when the driver already holds the chosen values.
+fn sync_nvidia(
+    game: &Game,
+    saved: ModsFile,
+    state: &DxvkState,
+    nvidia: NvidiaChoice,
+) -> Result<ModsFile> {
+    let unchanged = nvidia == state.nvidia;
+    if unchanged && nvidia.is_original() && state.nvidia_original.is_none() {
+        return Ok(saved);
+    }
+    let exe = match game.program.as_deref().and_then(Path::file_name) {
+        Some(name) => name.to_string_lossy(),
+        None if unchanged => return Ok(saved),
+        None => return Err(Error::NotInstallable(Blocked::NoProgram.to_string())),
+    };
+    let now = match nvidia::read(&exe)? {
+        Some(now) => now,
+        None if unchanged => return Ok(saved),
+        None => {
+            return Err(Error::Nvapi {
+                action: "find the NVIDIA driver",
+                status: nvidia::NVIDIA_DEVICE_NOT_FOUND,
+            });
+        }
+    };
+    if unchanged
+        && state.nvidia_original.is_some() == !nvidia.is_original()
+        && now.changed_elsewhere(nvidia).is_empty()
+    {
         return Ok(saved);
     }
     // Saved apart, as soon as the driver has them, so the originals are never lost.
-    let original = apply_nvidia(game, nvidia, state.nvidia_original.as_ref())?;
+    let original =
+        apply_nvidia_with_state(game, &exe, &now, nvidia, state.nvidia_original.as_ref())?;
     update(&game.id, |mods| {
         let dxvk = mods.dxvk.get_or_insert_with(Default::default);
         dxvk.nvidia = nvidia;
@@ -562,21 +590,13 @@ pub fn save_settings(
 
 /// Gives the game's driver profile the `wanted` Present Method settings; the originals to keep
 /// afterwards come back.
-fn apply_nvidia(
+fn apply_nvidia_with_state(
     game: &Game,
+    exe: &str,
+    now: &nvidia::ProfileState,
     wanted: NvidiaChoice,
     original: Option<&NvidiaOriginal>,
 ) -> Result<Option<NvidiaOriginal>> {
-    let exe = game
-        .program
-        .as_deref()
-        .and_then(Path::file_name)
-        .ok_or_else(|| Error::NotInstallable(Blocked::NoProgram.to_string()))?
-        .to_string_lossy();
-    let now = nvidia::read(&exe)?.ok_or(Error::Nvapi {
-        action: "find the NVIDIA driver",
-        status: nvidia::NVIDIA_DEVICE_NOT_FOUND,
-    })?;
     // A profile the DLSS overrides created is Game Manager's too.
     let ours = match now.profile.as_deref() {
         Some(profile) => super::load()?
@@ -585,7 +605,7 @@ fn apply_nvidia(
         None => false,
     };
     let new_profile = nvidia::new_profile_name(&game.name);
-    let (plan, original) = nvidia::plan(&exe, &new_profile, &now, wanted, original, ours);
+    let (plan, original) = nvidia::plan(exe, &new_profile, now, wanted, original, ours);
     nvidia::run(&plan)?;
     Ok(original)
 }

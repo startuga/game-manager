@@ -66,7 +66,8 @@ samples in `crates/samples/`) instead of guessing.
     saved in `game-settings.json`, read before the window opens, following Windows' changes; plus
     SteamGridDB, the user's API key in Credential Manager, `artwork::steamgriddb_card`).
   - `mods_view.rs` (the ReShade and DXVK & LAA tabs with inline status, build pills, `dxvk.conf`
-    form, 1-click DXVK + ReShade Vulkan migration, LAA card, and Info/Confirm mod dialogs),
+    form, NVIDIA HDR live drift detection & re-apply, 1-click DXVK + ReShade Vulkan migration, LAA
+    card, and Info/Confirm mod dialogs),
     `reshade_panel.rs` (the ReShade tab's Shaders and Add-ons sub-views with unified `[ This game |
     Shared defaults ]` scope switch and `[ All | Selected | Cached ]` shader filters),
     `upscalers_view.rs` (the Upscalers tab's `This game` sub-view with batch Update/Restore all and

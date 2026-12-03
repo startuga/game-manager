@@ -203,6 +203,35 @@ impl GameManager {
         });
     }
 
+    /// Re-reads the active game's NVIDIA overrides profile in the background without dropping
+    /// unsaved draft edits, so external changes (e.g. from the NVIDIA app or Profile Inspector)
+    /// show up as soon as the user returns to Game Manager.
+    pub(crate) fn refresh_overrides(&mut self, context: &Ctx<Message>) {
+        if self.page != Page::Game || self.tab != GameTab::Nvidia || self.mod_job.is_some() {
+            return;
+        }
+        let (Some(game), Some(catalog)) = (
+            self.selected_game().cloned(),
+            self.override_library()
+                .map(|library| library.catalog.clone()),
+        ) else {
+            return;
+        };
+        let Some(draft) = &mut self.upscalers.overrides else {
+            return;
+        };
+        if draft.game != game.id || draft.state.is_none() {
+            return;
+        }
+        self.upscalers.overrides_gen += 1;
+        let generation = self.upscalers.overrides_gen;
+        draft.generation = generation;
+        context.spawn_background(move || {
+            let read = dlss_override::state(&game, &catalog).map_err(|e| e.to_string());
+            UpscalerMessage::OverridesLoaded(generation, game.id, read).into()
+        });
+    }
+
     pub(crate) fn handle_overrides(&mut self, message: UpscalerMessage, context: &Ctx<Message>) {
         match message {
             UpscalerMessage::DriverLoaded(generation, driver) => {
@@ -229,9 +258,13 @@ impl GameManager {
                     && draft.generation == generation
                     && draft.game == id
                 {
-                    // What mods.json holds now is what was saved.
-                    if let Ok(Some(state)) = &read {
+                    let initial = draft.state.is_none();
+                    // Sync the saved choice on initial load; silent refreshes keep unsaved edits.
+                    if initial && let Ok(Some(state)) = &read {
                         draft.choice = state.choice();
+                    }
+                    if !initial && draft.state.as_ref() == Some(&read) {
+                        context.quiet();
                     }
                     draft.state = Some(read);
                 } else {

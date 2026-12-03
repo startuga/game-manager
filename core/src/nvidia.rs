@@ -133,6 +133,30 @@ pub struct ProfileState {
     pub flags: SettingState,
 }
 
+impl ProfileState {
+    /// The DXVK settings Game Manager chose that this profile no longer holds, with the user value
+    /// it holds now (`None`: nothing user-set, i.e. NVIDIA's or global default): a driver update,
+    /// the NVIDIA app or another tool changed them or deleted the profile.
+    pub fn changed_elsewhere(&self, chosen: NvidiaChoice) -> Vec<(u32, Option<u32>)> {
+        let mut changed = Vec::new();
+        for (id, wanted, now) in [
+            (
+                PRESENT_METHOD,
+                chosen.present_method,
+                self.method.user_value,
+            ),
+            (PRESENT_FLAGS, chosen.present_flags, self.flags.user_value),
+        ] {
+            if let Some(wanted) = wanted
+                && now != Some(wanted)
+            {
+                changed.push((id, now));
+            }
+        }
+        changed
+    }
+}
+
 /// The `.exe`'s driver profile, as far as the settings asked for go.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Profile {
@@ -316,6 +340,8 @@ pub fn plan_settings(
             return (plan, None);
         }
         plan.create_profile = Some(new_profile.to_owned());
+        original.profile = new_profile.to_owned();
+        original.created_profile = true;
     }
     for &(id, wanted) in wanted {
         let now = state.setting(id).user_value;
@@ -329,7 +355,12 @@ pub fn plan_settings(
             None => continue,
         };
         match (wanted, before) {
-            (Some(value), _) | (None, Some(value)) => plan.set.push((id, value)),
+            // Skip writing settings that already hold this exact user value in the profile
+            // (avoids unnecessary UAC prompts when only another setting changed or drifted).
+            (Some(value), _) | (None, Some(value)) if now != Some(value) => {
+                plan.set.push((id, value));
+            }
+            (Some(_), _) | (None, Some(_)) => {}
             (None, None) if now.is_some() => plan.delete.push(id),
             (None, None) => {}
         }
@@ -1037,7 +1068,8 @@ mod tests {
             (None, Some(8), false)
         );
 
-        // Only the method back: the flags stay chosen.
+        // Only the method back: the flags stay chosen and already match the driver, so they are
+        // not redundantly rewritten (avoiding an unnecessary UAC prompt).
         let changed = state(
             Some("Tomb Raider: Legend"),
             SettingState {
@@ -1055,7 +1087,7 @@ mod tests {
         };
         let (plan, kept) = plan_for(&changed, flags_only, Some(&original));
         assert_eq!(plan.delete, [PRESENT_METHOD]);
-        assert_eq!(plan.set, [(PRESENT_FLAGS, 0x0008_0004)]);
+        assert!(plan.set.is_empty());
         assert_eq!(kept.as_ref(), Some(&original));
 
         // All back: the user's flags value returns, the profile stays.
@@ -1072,6 +1104,89 @@ mod tests {
         let (plan, kept) = plan_for(&before, NvidiaChoice::default(), None);
         assert!(plan.is_empty());
         assert_eq!(kept, None);
+    }
+
+    #[test]
+    fn dxvk_settings_changed_elsewhere_are_detected_and_reapplied() {
+        let active = state(
+            Some("Tomb Raider: Legend"),
+            SettingState {
+                value: Some(1),
+                user_value: Some(1),
+            },
+            SettingState {
+                value: Some(0x0008_0004),
+                user_value: Some(0x0008_0004),
+            },
+        );
+        assert!(active.changed_elsewhere(WANTED).is_empty());
+        assert!(active.changed_elsewhere(NvidiaChoice::default()).is_empty());
+
+        let original = NvidiaOriginal {
+            profile: "Tomb Raider: Legend".into(),
+            created_profile: false,
+            method: None,
+            flags: None,
+        };
+        // Re-planning when driver already matches is a no-op (no unnecessary UAC prompt).
+        let (noop, kept) = plan_for(&active, WANTED, Some(&original));
+        assert!(noop.is_empty());
+        assert_eq!(kept.as_ref(), Some(&original));
+
+        // Driver update resets profile back to NVIDIA's predefined Auto + global flags.
+        let wiped = state(
+            Some("Tomb Raider: Legend"),
+            SettingState {
+                value: Some(2),
+                user_value: None,
+            },
+            SettingState::default(),
+        );
+        assert_eq!(
+            wiped.changed_elsewhere(WANTED),
+            [(PRESENT_METHOD, None), (PRESENT_FLAGS, None)]
+        );
+        let (reapply, kept) = plan_for(&wiped, WANTED, Some(&original));
+        assert_eq!(
+            reapply.set,
+            [(PRESENT_METHOD, 1), (PRESENT_FLAGS, 0x0008_0004)]
+        );
+        assert!(reapply.create_profile.is_none());
+        assert_eq!(kept.as_ref(), Some(&original));
+
+        // External app changes only Present Method while flags stay active: only method is rewritten.
+        let partial = state(
+            Some("Tomb Raider: Legend"),
+            SettingState {
+                value: Some(0),
+                user_value: Some(0),
+            },
+            SettingState {
+                value: Some(0x0008_0004),
+                user_value: Some(0x0008_0004),
+            },
+        );
+        assert_eq!(
+            partial.changed_elsewhere(WANTED),
+            [(PRESENT_METHOD, Some(0))]
+        );
+        let (partial_plan, _) = plan_for(&partial, WANTED, Some(&original));
+        assert_eq!(partial_plan.set, [(PRESENT_METHOD, 1)]);
+
+        // External app deletes the profile entirely: re-applying recreates it and marks it ours.
+        let deleted = state(None, SettingState::default(), SettingState::default());
+        assert_eq!(
+            deleted.changed_elsewhere(WANTED),
+            [(PRESENT_METHOD, None), (PRESENT_FLAGS, None)]
+        );
+        let (recreate, kept) = plan_for(&deleted, WANTED, Some(&original));
+        assert_eq!(
+            recreate.create_profile.as_deref(),
+            Some("DXVK Test (Game Manager)")
+        );
+        let kept = kept.unwrap();
+        assert!(kept.created_profile);
+        assert_eq!(kept.profile, "DXVK Test (Game Manager)");
     }
 
     #[test]

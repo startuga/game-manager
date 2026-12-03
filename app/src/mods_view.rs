@@ -8,8 +8,8 @@
 //!   `[ This game | Shared defaults ]` scope switch (`reshade_panel.rs`).
 //! - **DXVK & LAA** pairs its Status & Build card (including a 1-click DXVK + ReShade Vulkan
 //!   migration banner when ReShade occupies a DXVK DLL) with an inline `dxvk.conf` configuration
-//!   card (with a collapsible NVIDIA HDR section + 1-click HDR preset and an explicit Save config /
-//!   Discard bar) and the LAA card on 32-bit games.
+//!   card (with a collapsible NVIDIA HDR section + 1-click HDR preset, live driver drift
+//!   detection, and an explicit Save config / Discard bar) and the LAA card on 32-bit games.
 //! - **Confirmations**: uninstalling ReShade or DXVK, and deleting a shader profile, ask first
 //!   (`Confirm`, a red `removal_dialog`).
 
@@ -29,7 +29,9 @@ use gm_core::mods::dxvk::{self, Blocked, DxvkConfig, DxvkState, DxvkVariant, Hud
 use gm_core::mods::laa::{LAA_INFO, LaaStatus};
 use gm_core::mods::reshade::{self, Mode, ReshadeVariant};
 use gm_core::mods::updates::{self, Line};
-use gm_core::nvidia::{self, NvidiaChoice, PRESENT_FLAG_VALUES, PRESENT_METHODS, SettingState};
+use gm_core::nvidia::{
+    self, NvidiaChoice, PRESENT_FLAG_VALUES, PRESENT_METHODS, ProfileState, SettingState,
+};
 use gm_core::{Arch, Game};
 use std::path::Path;
 use windows_canvas::ColorF;
@@ -195,6 +197,55 @@ pub(crate) enum DxvkSettingsEdit {
     ResetDefaults,
 }
 
+/// Warning banner when DXVK NVIDIA HDR settings saved in `mods.json` no longer match the live
+/// driver profile (e.g. a driver update reset the profile or an external tool edited/deleted it).
+fn dxvk_nvidia_changed_warning(
+    profile: &ProfileState,
+    changed: &[(u32, Option<u32>)],
+) -> Option<El<Message>> {
+    if changed.is_empty() {
+        return None;
+    }
+    let message = if profile.profile.is_none() {
+        "The NVIDIA driver profile Game Manager set these in is gone: a driver update or another \
+         tool deleted it. Save config creates it again with them; Reset to original and Save \
+         config forget them."
+            .to_owned()
+    } else {
+        let settings: Vec<String> = changed
+            .iter()
+            .map(|&(id, _)| {
+                let (name, state, label): (_, _, &dyn Fn(u32) -> String) = match id {
+                    nvidia::PRESENT_METHOD => (
+                        "Vulkan/OpenGL present method",
+                        profile.method,
+                        &nvidia::method_label,
+                    ),
+                    _ => ("Present method flags", profile.flags, &nvidia::flags_label),
+                };
+                let now = match state {
+                    SettingState {
+                        user_value: Some(value),
+                        ..
+                    } => label(value),
+                    SettingState {
+                        value: Some(value), ..
+                    } => format!("{} (NVIDIA)", label(value)),
+                    _ => "driver default".to_owned(),
+                };
+                format!("{name} (now {now})")
+            })
+            .collect();
+        format!(
+            "These settings no longer match the NVIDIA driver profile (changed by a driver update \
+             or another tool): {}. Save config re-applies them; Reset to original and Save config \
+             forget them.",
+            settings.join(", ")
+        )
+    };
+    Some(callout(g::WARNING, theme::amber(), message, None))
+}
+
 /// A driver setting's "Original" item: what was there before Game Manager changed it (`recorded`:
 /// the user's value then, `Some(None)` for none), else what is there now.
 pub(crate) fn original_label(
@@ -355,9 +406,16 @@ impl GameManager {
         }
     }
 
-    /// Starts a fresh background read of `game`'s NVIDIA driver profile for the DXVK & LAA tab.
+    /// Starts a fresh background read of `game`'s NVIDIA driver profile for the DXVK & LAA tab,
+    /// clearing any previous profile first (used when entering a game or after a save job).
     pub(crate) fn reload_dxvk_nvidia_profile(&mut self, game: &Game, context: &Ctx<Message>) {
         self.nvidia_profile = None;
+        self.refresh_dxvk_nvidia_profile(game, context);
+    }
+
+    /// Re-reads `game`'s NVIDIA driver profile in the background without clearing the current
+    /// view, so returning from an external tool or rescanning picks up driver changes cleanly.
+    pub(crate) fn refresh_dxvk_nvidia_profile(&mut self, game: &Game, context: &Ctx<Message>) {
         self.nvidia_profile_gen += 1;
         let generation = self.nvidia_profile_gen;
         if let Some(exe) = game.program.as_deref().and_then(Path::file_name) {
@@ -367,7 +425,36 @@ impl GameManager {
                 let read = gm_core::nvidia::read(&exe).map_err(|e| e.to_string());
                 Message::NvidiaLoaded(generation, id, read)
             });
+        } else {
+            self.nvidia_profile = None;
         }
+    }
+
+    /// The live NVIDIA driver profile read for the active DXVK & LAA tab, once loaded.
+    fn dxvk_nvidia_profile(&self) -> Option<&ProfileState> {
+        match &self.nvidia_profile {
+            Some(Ok(Some(profile))) => Some(profile),
+            _ => None,
+        }
+    }
+
+    /// DXVK NVIDIA settings saved in `mods.json` that the live driver profile no longer holds
+    /// (cleared or altered by a driver update or an external tool, or profile deleted). Empty
+    /// while the profile is not loaded for `game` or when the driver matches `mods.json`.
+    pub(crate) fn dxvk_nvidia_changed_elsewhere(&self, game: &Game) -> Vec<(u32, Option<u32>)> {
+        if self.page != Page::Game
+            || self.tab != GameTab::Mods
+            || self.selected.as_deref() != Some(game.id.as_str())
+        {
+            return Vec::new();
+        }
+        let Some(profile) = self.dxvk_nvidia_profile() else {
+            return Vec::new();
+        };
+        let Some(saved) = self.mods.dxvk(&game.id) else {
+            return Vec::new();
+        };
+        profile.changed_elsewhere(saved.nvidia)
     }
 
     /// Lists HDR-mod's configs in the background, once, while the DXVK & LAA tab selects HDR-mod.
@@ -494,7 +581,8 @@ impl GameManager {
             .get(&game.id)
             .and_then(|res| res.as_ref().ok())
             .map(|laa| laa.status);
-        if dxvk_update || laa_status == Some(LaaStatus::Updated) {
+        let nvidia_drifted = !self.dxvk_nvidia_changed_elsewhere(game).is_empty();
+        if dxvk_update || laa_status == Some(LaaStatus::Updated) || nvidia_drifted {
             TabBadge::Attention
         } else if dxvk_installed.is_some()
             || laa_status == Some(LaaStatus::Patched)
@@ -1195,6 +1283,7 @@ impl GameManager {
         let draft = self.dxvk_draft_for(game);
         let settings = &draft.settings;
         let dirty = draft.is_config_dirty(&saved);
+        let nvidia_drifted = !self.dxvk_nvidia_changed_elsewhere(game).is_empty();
         let is_default = draft.is_default_config();
         let working_now = self.working_on(game, ModKind::Dxvk);
         let busy = self.mods_busy();
@@ -1255,13 +1344,19 @@ impl GameManager {
             working_button()
         } else {
             busy_width(accent_button("Save config"))
-                .enabled(!busy && dirty)
+                .enabled(!busy && (dirty || nvidia_drifted))
                 .name("Save DXVK configuration")
-                .tooltip("Save DXVK configuration and update dxvk.conf if installed")
+                .tooltip(if !dirty && nvidia_drifted {
+                    "Re-apply these NVIDIA driver settings to the game's driver profile"
+                } else {
+                    "Save DXVK configuration and update dxvk.conf and NVIDIA driver settings"
+                })
                 .on_click(Message::SaveDxvkConfig)
         };
         let status_note = if dirty {
             chip("Unsaved changes", theme::amber())
+        } else if nvidia_drifted {
+            chip("Driver out of sync", theme::amber())
         } else {
             hint("Saved")
         };
@@ -1295,17 +1390,36 @@ impl GameManager {
         if matches!(&self.nvidia_profile, Some(Ok(None))) {
             return None;
         }
-        let original = self
-            .mods
-            .dxvk(&game.id)
-            .and_then(|state| state.nvidia_original.as_ref());
+        let saved = self.mods.dxvk(&game.id).cloned().unwrap_or_default();
+        let original = saved.nvidia_original.as_ref();
         let settings = &draft.settings;
-        let detail = if settings.nvidia_matches_hdr_preset() {
-            Some(chip("HDR preset", theme::green()))
-        } else if !settings.nvidia.is_original() {
-            Some(chip("Custom", theme::accent()))
-        } else {
-            None
+        let loaded_profile = self.dxvk_nvidia_profile();
+        let changed =
+            loaded_profile.map_or_default(|profile| profile.changed_elsewhere(saved.nvidia));
+        let detail = match loaded_profile {
+            Some(_) if !changed.is_empty() && settings.nvidia == saved.nvidia => {
+                let label = if changed.iter().all(|(_, now)| now.is_none()) {
+                    "Not active in driver"
+                } else {
+                    "Changed in driver"
+                };
+                Some(chip(label, theme::amber()))
+            }
+            Some(_) if settings.nvidia_matches_hdr_preset() => {
+                if settings.nvidia == saved.nvidia && changed.is_empty() {
+                    Some(chip("HDR preset", theme::green()))
+                } else {
+                    Some(chip("HDR preset (unsaved)", theme::amber()))
+                }
+            }
+            Some(_) if !settings.nvidia.is_original() => {
+                if settings.nvidia == saved.nvidia && changed.is_empty() {
+                    Some(chip("Custom", theme::accent()))
+                } else {
+                    Some(chip("Custom (unsaved)", theme::amber()))
+                }
+            }
+            _ => None,
         };
         let header = fold_header(
             draft.nvidia_open,
@@ -1384,43 +1498,50 @@ impl GameManager {
                 .on_click(Message::DxvkSettingsEdited(DxvkSettingsEdit::ResetNvidia)),
         ])
         .gap(theme::space::S);
-        Some(
-            col([
-                header,
-                preset_bar,
-                setting_row(
+        let mut children = vec![header];
+        if let Some(profile) = profile
+            && let Some(warning) = dxvk_nvidia_changed_warning(profile, &changed)
+        {
+            children.push(warning);
+        }
+        children.extend([
+            preset_bar,
+            setting_row(
+                "Vulkan/OpenGL present method",
+                "Layered on DXGI Swapchain enables HDR presentation over DXVK.",
+                Some(picker(
+                    "nvidia:method",
+                    &PRESENT_METHODS,
+                    original_label(
+                        original.map(|o| o.method),
+                        now.method,
+                        &nvidia::method_label,
+                    ),
+                    settings.nvidia.present_method,
                     "Vulkan/OpenGL present method",
-                    "Layered on DXGI Swapchain enables HDR presentation over DXVK.",
-                    Some(picker(
-                        "nvidia:method",
-                        &PRESENT_METHODS,
-                        original_label(
-                            original.map(|o| o.method),
-                            now.method,
-                            &nvidia::method_label,
-                        ),
-                        settings.nvidia.present_method,
-                        "Vulkan/OpenGL present method",
-                        DxvkSettingsEdit::PresentMethod,
-                    )),
-                ),
-                setting_row(
+                    DxvkSettingsEdit::PresentMethod,
+                )),
+            ),
+            setting_row(
+                "Present method flags",
+                "Allows promoting DXVK swapchains to DXGI/DirectFlip.",
+                Some(picker(
+                    "nvidia:flags",
+                    &PRESENT_FLAG_VALUES,
+                    original_label(original.map(|o| o.flags), now.flags, &nvidia::flags_label),
+                    settings.nvidia.present_flags,
                     "Present method flags",
-                    "Allows promoting DXVK swapchains to DXGI/DirectFlip.",
-                    Some(picker(
-                        "nvidia:flags",
-                        &PRESENT_FLAG_VALUES,
-                        original_label(original.map(|o| o.flags), now.flags, &nvidia::flags_label),
-                        settings.nvidia.present_flags,
-                        "Present method flags",
-                        DxvkSettingsEdit::PresentFlags,
-                    )),
-                ),
-                note_el,
-            ])
-            .gap(theme::space::S)
-            .padding(Edges::new(0.0, theme::space::XS, 0.0, 0.0)),
-        )
+                    DxvkSettingsEdit::PresentFlags,
+                )),
+            ),
+            note_el,
+        ]);
+        Some(col(children).gap(theme::space::S).padding(Edges::new(
+            0.0,
+            theme::space::XS,
+            0.0,
+            0.0,
+        )))
     }
 
     /// HDR-mod's own configs for the game's API: "None", then each in the latest HDR-mod build.

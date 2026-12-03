@@ -450,7 +450,8 @@ mod tests {
         let original = original.unwrap();
         assert_eq!(original.values, BTreeMap::from([(SR, None)]));
 
-        // Then the preset too: its value before is recorded the first time.
+        // Then the preset too: its value before is recorded the first time, and the unchanged SR
+        // override is not redundantly rewritten.
         let during = profile(Some("Game"), &[(SR, Some(1)), (PRESET, Some(4))]);
         let (second, original) = plan_for(
             &during,
@@ -458,7 +459,7 @@ mod tests {
             Some(&original),
             false,
         );
-        assert_eq!(second.set, [(SR, 1), (PRESET, 11)]);
+        assert_eq!(second.set, [(PRESET, 11)]);
         let original = original.unwrap();
         assert_eq!(
             original.values,

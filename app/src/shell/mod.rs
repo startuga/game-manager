@@ -46,6 +46,7 @@
 //! - **Efficiency mode** follows `WM_ACTIVATEAPP` (`efficiency.rs`), and so does the gamepad
 //!   (`gamepad.rs`): read from `GAMEPAD_TIMER` only while the window is in front, its directions
 //!   and A, B, Y going through `key` as the keyboard's do, its other buttons to `App::gamepad`.
+//!   Returning from inactive to active also calls `App::activated`.
 //! - **Animated pictures** (`ui::animation`) play while the window is in front and Windows shows
 //!   animations (`window::animations_shown`, followed through `WM_SETTINGCHANGE`). The window is
 //!   drawn when a frame is due (`wait_for_frame`): a timer (`ANIMATION_TIMER`) wakes the loop
@@ -174,6 +175,11 @@ pub trait App: 'static {
     }
     /// Windows' colours or its light or dark mode changed: the app reads them again.
     fn look_changed(&self) -> Option<Self::Message> {
+        None
+    }
+    /// The window came back to the front (`WM_ACTIVATEAPP` transitioning from inactive to active):
+    /// the app can refresh external state such as NVIDIA driver profiles changed in another tool.
+    fn activated(&self) -> Option<Self::Message> {
         None
     }
     /// A gamepad button that is the app's to act on (the previous or next tab, Play, Library);
@@ -776,10 +782,15 @@ impl<A: App> Shell<A> {
                 Some(0)
             }
             WM_ACTIVATEAPP => {
+                let was_in_front = self.in_front;
                 efficiency::set(wparam == 0);
                 self.in_front = wparam != 0;
                 self.follow_play();
                 self.follow_gamepad();
+                if self.in_front && !was_in_front {
+                    let message = self.app.activated();
+                    self.dispatch_some(message);
+                }
                 None
             }
             WM_SETTINGCHANGE if wparam == SPI_SETCLIENTAREAANIMATION.0 as usize => {

@@ -271,6 +271,8 @@ enum Message {
     /// A game's NVIDIA driver profile, read for DXVK HDR settings (by request generation; `None`:
     /// no NVIDIA driver).
     NvidiaLoaded(u64, String, Result<Option<ProfileState>, String>),
+    /// The window returned to the front (`WM_ACTIVATEAPP`): refresh live NVIDIA profile state.
+    WindowActivated,
     /// A 32-bit game's Large Address Aware status (by probe generation).
     LaaLoaded(u64, String, Result<Laa, String>),
     /// Marks the selected game's program Large Address Aware.
@@ -598,6 +600,11 @@ impl App for GameManager {
     /// Windows' colours or its light or dark mode changed: read them again.
     fn look_changed(&self) -> Option<Message> {
         Some(SettingsMessage::WindowsChanged.into())
+    }
+
+    /// The window came back to the front: re-read any open NVIDIA driver profile in the background.
+    fn activated(&self) -> Option<Message> {
+        Some(Message::WindowActivated)
     }
 
     /// The gamepad's own buttons: LB and RB the previous and next tab of a game's page, Start
@@ -1128,6 +1135,16 @@ impl GameManager {
                 self.selected = library::keep_selection(&self.games, self.selected.as_deref());
                 self.tidy_view();
                 self.prune_missing_games();
+                if !auto && self.page == Page::Game && self.mod_job.is_none() {
+                    if self.tab == GameTab::Mods
+                        && matches!(self.nvidia_profile, Some(Ok(Some(_)) | Err(_)))
+                        && let Some(game) = self.selected_game().cloned()
+                    {
+                        self.refresh_dxvk_nvidia_profile(&game, context);
+                    } else if self.tab == GameTab::Nvidia {
+                        self.refresh_overrides(context);
+                    }
+                }
                 self.load_icons(self.games.clone(), true, context);
                 self.load_covers(true, true, context);
                 self.rewatch(context);
@@ -1455,9 +1472,25 @@ impl GameManager {
                     && self.tab == GameTab::Mods
                     && self.selected.as_deref() == Some(id.as_str());
                 if generation == self.nvidia_profile_gen && matches_tab {
+                    if self.nvidia_profile.as_ref() == Some(&read) {
+                        context.quiet();
+                    }
                     self.nvidia_profile = Some(read);
                 } else {
                     context.quiet();
+                }
+            }
+            Message::WindowActivated => {
+                context.quiet();
+                if self.page == Page::Game && self.mod_job.is_none() {
+                    if self.tab == GameTab::Mods
+                        && matches!(self.nvidia_profile, Some(Ok(Some(_)) | Err(_)))
+                        && let Some(game) = self.selected_game().cloned()
+                    {
+                        self.refresh_dxvk_nvidia_profile(&game, context);
+                    } else if self.tab == GameTab::Nvidia {
+                        self.refresh_overrides(context);
+                    }
                 }
             }
             Message::DxvkSettingsEdited(edit) => {
@@ -2504,5 +2537,98 @@ mod tests {
                 .is_none_or(|d| !d.settings.config.hdr)
         );
         assert!(app.nvidia_profile.is_none());
+    }
+
+    #[test]
+    fn dxvk_nvidia_drift_sets_attention_badge_and_refreshes_on_window_activation() {
+        use gm_core::mods::GameMods;
+        use gm_core::nvidia::{
+            NvidiaChoice, NvidiaOriginal, PRESENT_FLAGS, PRESENT_METHOD, SettingState,
+        };
+        use ui::widgets::TabBadge;
+
+        let ctx = Ctx::headless();
+        let mut app = GameManager::for_test();
+        let trl = test_game("steam:7000", "Tomb Raider: Legend", Store::Steam);
+        let hdr_choice = NvidiaChoice {
+            present_method: Some(mods_view::NVIDIA_HDR_METHOD),
+            present_flags: Some(mods_view::NVIDIA_HDR_FLAGS),
+        };
+        let mut trl_mods = GameMods::default();
+        trl_mods.dxvk = Some(dxvk::DxvkState {
+            variant: dxvk::DxvkVariant::HdrMod,
+            nvidia: hdr_choice,
+            nvidia_original: Some(NvidiaOriginal {
+                profile: "Tomb Raider: Legend".into(),
+                created_profile: false,
+                method: None,
+                flags: None,
+            }),
+            ..dxvk::DxvkState::default()
+        });
+        app.mods.games.insert("steam:7000".into(), trl_mods);
+        app.update(Message::Scanned(vec![trl.clone()], Vec::new()), &ctx);
+        app.update(Message::Select(Some("steam:7000".into())), &ctx);
+        app.update(Message::Tab(GameTab::Mods), &ctx);
+        let gen1 = app.nvidia_profile_gen;
+
+        // While the live driver matches what mods.json saved, there is no drift.
+        let active = ProfileState {
+            profile: Some("Tomb Raider: Legend".into()),
+            method: SettingState {
+                value: Some(mods_view::NVIDIA_HDR_METHOD),
+                user_value: Some(mods_view::NVIDIA_HDR_METHOD),
+            },
+            flags: SettingState {
+                value: Some(mods_view::NVIDIA_HDR_FLAGS),
+                user_value: Some(mods_view::NVIDIA_HDR_FLAGS),
+            },
+        };
+        app.update(
+            Message::NvidiaLoaded(gen1, "steam:7000".into(), Ok(Some(active.clone()))),
+            &ctx,
+        );
+        assert!(app.dxvk_nvidia_changed_elsewhere(&trl).is_empty());
+        assert_eq!(app.mods_tab_badge(&trl), TabBadge::None);
+
+        // Returning to Game Manager refreshes the live profile quietly without clearing the draft
+        // or flashing the current profile back to None.
+        let _ = ctx.take_quiet();
+        app.update(Message::WindowActivated, &ctx);
+        assert!(ctx.take_quiet());
+        let gen2 = app.nvidia_profile_gen;
+        assert!(gen2 > gen1);
+        assert!(app.nvidia_profile.is_some());
+
+        // An unchanged reply stays quiet.
+        let _ = ctx.take_quiet();
+        app.update(
+            Message::NvidiaLoaded(gen2, "steam:7000".into(), Ok(Some(active))),
+            &ctx,
+        );
+        assert!(ctx.take_quiet());
+
+        // Driver update or external tool wipes the profile back to NVIDIA Auto + global flags.
+        app.update(Message::WindowActivated, &ctx);
+        let gen3 = app.nvidia_profile_gen;
+        let wiped = ProfileState {
+            profile: Some("Tomb Raider: Legend".into()),
+            method: SettingState {
+                value: Some(2),
+                user_value: None,
+            },
+            flags: SettingState::default(),
+        };
+        let _ = ctx.take_quiet();
+        app.update(
+            Message::NvidiaLoaded(gen3, "steam:7000".into(), Ok(Some(wiped))),
+            &ctx,
+        );
+        assert!(!ctx.take_quiet());
+        assert_eq!(
+            app.dxvk_nvidia_changed_elsewhere(&trl),
+            [(PRESENT_METHOD, None), (PRESENT_FLAGS, None)]
+        );
+        assert_eq!(app.mods_tab_badge(&trl), TabBadge::Attention);
     }
 }
