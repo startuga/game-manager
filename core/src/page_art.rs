@@ -8,13 +8,16 @@
 //! 1. The store's original, downloaded once into `%LOCALAPPDATA%\Game Manager\cache\page-art`
 //!    (`picture_cache`):
 //!    - by the game's own id: Steam's store API and the store's files beside it, GOG's API, the
-//!      Epic launcher's catalog cache, Microsoft's store catalog for Xbox games;
-//!    - else, for a game of another store (EA and Ubisoft games and games added by hand have no
-//!      source by id, and an Epic game may have no wide art), from the Steam store by name: only a
-//!      result with the same name counts.
+//!      Epic launcher's catalog cache, Ubisoft Connect's configuration cache (`background_image` /
+//!      `logo_image` on Ubisoft's CDN), Microsoft's store catalog for Xbox games;
+//!    - else, for a game of another store (EA games and games added by hand have no source by id,
+//!      and an Epic or Ubisoft game asks the Steam store first), from the Steam store by name:
+//!      only a result with the same name counts.
 //! 2. A copy the store keeps on this PC, shown until the original has arrived (`Art::stand_in`):
 //!    Steam's client keeps `library_hero.jpg` (1920 × 620) and `logo.png` beside its cover, GOG
-//!    Galaxy its background (`_glx_bg_top_padding_7.webp`).
+//!    Galaxy its background (`_glx_bg_top_padding_7.webp`), and Ubisoft Connect its cached
+//!    `background_image` (1200 × 700) and `logo_image` PNG in
+//!    `%ProgramData%\Ubisoft\Ubisoft Game Launcher\cache\assets` (or `<launcher>\cache\assets`).
 //!
 //! The background and the logo are looked up, cached and missed apart: a game may have only one.
 //! What the stores had on 2026-11-14:
@@ -33,7 +36,8 @@ use crate::covers::{
 };
 use crate::picture_cache::{PictureCache, describe_file, header_format};
 use crate::text::letters;
-use crate::{Game, Result, Store, epic, gog, json_file, steam, xbox};
+use crate::{Game, Result, Store, epic, gog, json_file, steam, ubisoft, xbox};
+use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 
 /// Bump when what is cached changes, so art cached by an older version is not reused.
@@ -113,15 +117,16 @@ enum Source {
     SteamByName,
 }
 
-/// The sources a store's games are looked up in, in order. An Epic game asks the Steam store
-/// first: Epic's wide box art often has the title drawn in it, Steam's heroes never do (the logo
-/// is drawn over them). EA and Ubisoft games and games added by hand have no source by id.
+/// The sources a store's games are looked up in, in order. Epic and Ubisoft games ask the Steam
+/// store first (Steam's heroes are 3840 × 1240 with no text in them), falling back to their own
+/// store's art when Steam has none (e.g. Child of Light on Ubisoft Connect). EA games and games
+/// added by hand have no source by id.
 fn sources(store: Store) -> &'static [Source] {
     match store {
         Store::Steam => &[Source::Store],
-        Store::Epic => &[Source::SteamByName, Source::Store],
+        Store::Epic | Store::Ubisoft => &[Source::SteamByName, Source::Store],
         Store::Gog | Store::Xbox => &[Source::Store, Source::SteamByName],
-        Store::Ea | Store::Ubisoft | Store::Custom => &[Source::SteamByName],
+        Store::Ea | Store::Custom => &[Source::SteamByName],
     }
 }
 
@@ -397,7 +402,8 @@ fn store_urls(game: &Game) -> Result<ArtUrls> {
             Some(id) => xbox::page_art_urls(&id),
             None => Ok(ArtUrls::default()),
         },
-        Store::Ea | Store::Ubisoft | Store::Custom => Ok(ArtUrls::default()),
+        Store::Ubisoft => Ok(ubisoft::page_art_urls(game)),
+        Store::Ea | Store::Custom => Ok(ArtUrls::default()),
     }
 }
 
@@ -405,6 +411,7 @@ fn store_urls(game: &Game) -> Result<ArtUrls> {
 struct Copies {
     steam: Option<PathBuf>,
     galaxy: Option<PathBuf>,
+    ubisoft: OnceCell<Option<ubisoft::Launcher>>,
 }
 
 impl Copies {
@@ -412,6 +419,7 @@ impl Copies {
         Self {
             steam: steam::install_dir(),
             galaxy: gog::galaxy_webcache(),
+            ubisoft: OnceCell::new(),
         }
     }
 
@@ -428,6 +436,17 @@ impl Copies {
             }
             (Store::Gog, Part::Background) => {
                 gog::cached_background(self.galaxy.as_deref()?, store_number(game)?)
+            }
+            (Store::Ubisoft, _) => {
+                let (background, logo) = self
+                    .ubisoft
+                    .get_or_init(ubisoft::Launcher::find)
+                    .as_ref()?
+                    .cached_page_art(store_number(game)?);
+                match part {
+                    Part::Background => background,
+                    Part::Logo => logo,
+                }
             }
             _ => None,
         }
@@ -492,8 +511,12 @@ mod tests {
             name_identity(Part::Logo, &renamed),
             name_identity(Part::Logo, &dead_space)
         );
-        // An Epic game asks the Steam store first; a Steam game only Steam.
+        // An Epic or Ubisoft game asks the Steam store first; a Steam game only Steam.
         assert_eq!(sources(Store::Epic), [Source::SteamByName, Source::Store]);
+        assert_eq!(
+            sources(Store::Ubisoft),
+            [Source::SteamByName, Source::Store]
+        );
         assert_eq!(sources(Store::Steam), [Source::Store]);
     }
 
@@ -507,10 +530,15 @@ mod tests {
         let logo = steam.join(r"appcache\librarycache\220\logo.png");
         let galaxy = dir.join("galaxy");
         let background = galaxy.join(r"4744\gog\1495134320\58a4_glx_bg_top_padding_7.webp");
+        let ubisoft_assets = dir.join(r"ubisoft\assets");
+        let ubi_bg = ubisoft_assets.join("bg.jpg");
+        let ubi_logo = ubisoft_assets.join("logo.png");
         for (file, bytes) in [
             (&hero, bmp(192, 62)),
             (&logo, png(64, 36)),
             (&background, bmp(256, 67)),
+            (&ubi_bg, bmp(120, 70)),
+            (&ubi_logo, png(80, 24)),
         ] {
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(file, bytes).unwrap();
@@ -518,6 +546,15 @@ mod tests {
         let copies = Copies {
             steam: Some(steam),
             galaxy: Some(galaxy),
+            ubisoft: OnceCell::from(Some(ubisoft::Launcher {
+                dir: dir.join("ubisoft"),
+                asset_dirs: vec![ubisoft_assets],
+                configurations: [(
+                    609,
+                    "root:\n  background_image: bg.jpg\n  logo_image: logo.png\n".to_owned(),
+                )]
+                .into(),
+            })),
         };
         let own = dir.join("own");
         let find = |game: &Game| found(local_in(game, Some(&own), &cache, &copies));
@@ -559,6 +596,26 @@ mod tests {
             cache.mark_miss(&name_identity(part, &witcher));
         }
         assert!(!find(&witcher).2);
+
+        // A Ubisoft game shows Ubisoft Connect's cached background and logo as stand-ins while
+        // the Steam store (then Ubisoft's CDN) is asked.
+        let child = game("ubisoft:609", "Child of Light", Store::Ubisoft);
+        assert_eq!(
+            find(&child),
+            (
+                Some((ubi_bg.clone(), true)),
+                Some((ubi_logo.clone(), true)),
+                true
+            )
+        );
+        for part in Part::ALL {
+            cache.mark_miss(&name_identity(part, &child));
+            cache.mark_miss(&net_identity(part, &child));
+        }
+        assert_eq!(
+            find(&child),
+            (Some((ubi_bg, true)), Some((ubi_logo, true)), false)
+        );
 
         // An EA game has only the lookup by name, whose originals then show.
         let dead_space = game("ea:1", "Dead Space", Store::Ea);

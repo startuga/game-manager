@@ -15,7 +15,7 @@
 
 use crate::{Game, has_extension, json_file, pcgamingwiki, pe};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -126,9 +126,9 @@ pub fn from_files(game: &Game) -> Option<GraphicsInfo> {
 const LAUNCHER_SIZE: u64 = 5 * 1024 * 1024;
 const MAX_DEPTH: usize = 5;
 const MAX_ENTRIES: usize = 2000;
-/// Folders of installers, redistributables and third-party plug-ins, whose DLLs say nothing about
-/// the game's own renderer.
-const SKIPPED_FOLDERS: [&str; 9] = [
+/// Folders of installers, redistributables, anti-cheat, staging and third-party plug-ins, whose
+/// binaries say nothing about the game's own renderer or main executable.
+const SKIPPED_FOLDERS: [&str; 12] = [
     "_commonredist",
     "redist",
     "vcredist",
@@ -138,6 +138,9 @@ const SKIPPED_FOLDERS: [&str; 9] = [
     "plugins",
     "thirdparty",
     "installers",
+    "uplay_download",
+    "battleye",
+    "easyanticheat",
 ];
 
 struct Binary {
@@ -145,18 +148,24 @@ struct Binary {
     size: u64,
 }
 
-/// The `.exe` and `.dll` files under the install folder, skipping `SKIPPED_FOLDERS`.
+/// The `.exe` and `.dll` files under the install folder, skipping `SKIPPED_FOLDERS` and walking
+/// breadth-first so shallow binary folders (`Bin\Win64`, `Binaries\Win32`) are visited before deep
+/// asset trees can exhaust `MAX_ENTRIES`.
 fn binaries(dir: &Path) -> Vec<Binary> {
+    binaries_limited(dir, MAX_ENTRIES)
+}
+
+fn binaries_limited(dir: &Path, max_entries: usize) -> Vec<Binary> {
     let mut found = Vec::new();
-    let mut folders = vec![(dir.to_path_buf(), 0)];
+    let mut folders = VecDeque::from([(dir.to_path_buf(), 0)]);
     let mut entries = 0;
-    while let Some((folder, depth)) = folders.pop() {
+    while let Some((folder, depth)) = folders.pop_front() {
         let Ok(list) = fs::read_dir(&folder) else {
             continue;
         };
         for entry in list.flatten() {
             entries += 1;
-            if entries > MAX_ENTRIES {
+            if entries > max_entries {
                 return found;
             }
             let path = entry.path();
@@ -166,7 +175,7 @@ fn binaries(dir: &Path) -> Vec<Binary> {
             };
             if kind.is_dir() {
                 if depth < MAX_DEPTH && !SKIPPED_FOLDERS.contains(&name.as_str()) {
-                    folders.push((path, depth + 1));
+                    folders.push_back((path, depth + 1));
                 }
             } else if name.ends_with(".exe") || name.ends_with(".dll") {
                 let size = entry.metadata().map_or(0, |metadata| metadata.len());
@@ -465,6 +474,37 @@ mod tests {
         write_entry(&file, "custom:1", files.clone());
         assert_eq!(read_entry(&file, "steam:271590"), Some(wiki));
         assert_eq!(read_entry(&file, "custom:1"), Some(files));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bfs_finds_shallow_binaries_before_deep_asset_trees() {
+        let dir = temp_dir("bfs");
+        write(&dir, r"bin\Game.exe", b"MZ");
+        write(&dir, r"uplay_download\Staged.exe", b"MZ");
+        write(&dir, r"BattlEye\BEService_x64.exe", b"MZ");
+        write(&dir, r"EasyAntiCheat\EasyAntiCheat_Setup.exe", b"MZ");
+        // Deep asset tree with more files than the entry cap: BFS visits `bin\Game.exe` at
+        // depth 1 before descending into `z_assets\level1\textures\*` at depth 3.
+        for i in 0..20 {
+            write(
+                &dir,
+                &format!(r"z_assets\level1\textures\tex_{i:02}.dat"),
+                b"",
+            );
+        }
+        let found: Vec<PathBuf> = binaries_limited(&dir, 15)
+            .into_iter()
+            .map(|b| b.path)
+            .collect();
+        assert!(found.contains(&dir.join(r"bin\Game.exe")));
+        assert!(found.iter().all(|p| !p.ends_with("Staged.exe")));
+        assert!(found.iter().all(|p| !p.ends_with("BEService_x64.exe")));
+        assert!(
+            found
+                .iter()
+                .all(|p| !p.ends_with("EasyAntiCheat_Setup.exe"))
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }

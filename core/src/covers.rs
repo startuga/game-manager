@@ -655,7 +655,8 @@ mod tests {
             steam: Some(steam),
             galaxy: None,
             ubisoft: OnceCell::from(Some(ubisoft::Launcher {
-                dir: launcher,
+                dir: launcher.clone(),
+                asset_dirs: vec![launcher.join(r"cache\assets")],
                 configurations: [(609, "root:\n  thumb_image: thumb.jpg\n".to_owned())].into(),
             })),
         };

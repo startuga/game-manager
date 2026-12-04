@@ -275,20 +275,23 @@ holds the rules and facts that span them.
     bits name the `userdata` folder. On this PC: 111 apps, read in about 0.2 s. Steam writes the
     file a while after a game ends, not at once.
   - **Ubisoft Connect** (`ubisoft.rs`):
-    - The registry has only each game's folder (`Ubisoft\Launcher\Installs\<install id>`,
-      forward slashes) and an Uninstall entry `Uplay Install <id>` with its name and icon.
-      Entries outlive their folders (games bought on Epic and removed there).
+    - The registry has each game's folder (`Ubisoft\Launcher\Installs\<install id>`, checked in
+      both 32-bit `WOW6432Node` and 64-bit hives, forward slashes) and an Uninstall entry
+      `Uplay Install <id>` with its name and icon. Entries outlive their folders (games bought on
+      Epic and removed there), so folders without a real game `.exe` are skipped.
     - Current launchers encrypt their game list
-      (`%LOCALAPPDATA%\Ubisoft Game Launcher\cache\configuration\configurations.vdat`). The
-      plain one an older launcher left in `<launcher>\cache\configuration\configurations` is
-      no longer updated: it is read when present (programs, extra launch actions, the
-      240 × 280 picture in `cache\assets`), never required.
-    - That cache is keyed by the install id (field 2), not the Ubisoft id (field 1): Far Cry 3
-      is 46 and 101. Entries with install id 0 can't be installed on their own.
-    - Without it the game's program is the largest `.exe` outside `installer_resources`
-      (which holds a 66 MB `UplayInstaller.exe`). It agreed with the cache on all 4 games.
-    - `scan -v` on 4 games: every name, icon, program and bitness was right; the 2 stale
-      entries were skipped.
+      (`%LOCALAPPDATA%\Ubisoft Game Launcher\cache\configuration\configurations.vdat`). Any
+      plaintext `configurations` file in `%LOCALAPPDATA%\Ubisoft Game Launcher\cache\configuration`
+      or `<launcher>\cache\configuration` is read when present (programs via `path.relative` or
+      `path.register`, extra launch actions with `{AppId}` expansion, `thumb_image`,
+      `background_image`, `logo_image`), never required.
+    - That cache is keyed by the install id (field 2), falling back to the Ubisoft id (field 1)
+      for standalone older titles with install id 0 and `start_game` (Rayman Origins, Splinter
+      Cell, Prince of Persia: The Sands of Time), and preferring entries with `start_game` when an
+      install id appears multiple times (Assassin's Creed Unity 720).
+    - Without it the game's program is the largest `.exe` outside installer/staging/anti-cheat
+      folders (walking breadth-first in `graphics::binaries`), skipping redistributables and
+      deprioritizing settings/updater tools behind real game binaries.
 - **Uninstalling** (`uninstall.rs`):
   - Steam: `steam://uninstall/<appid>` shows Steam's own confirmation.
   - Ubisoft Connect: `uplay://uninstall/<install id>`, the link its Uninstall entries pass to
@@ -319,6 +322,11 @@ holds the rules and facts that span them.
     `DieselStoreFrontWide`) is 2560 × 1440 with the title drawn in it more often than not, and
     only 18 of 858 items have a `DieselGameBoxLogo`. Epic games ask the Steam store by name
     first: Cyberpunk 2077 and Hogwarts Legacy got clean heroes and logos there.
+  - **Ubisoft**: the configuration's `background_image` (typically 1200 × 700 JPEG) and
+    `logo_image` (transparent PNG) are cached locally in
+    `%ProgramData%\Ubisoft\Ubisoft Game Launcher\cache\assets` (current launcher) or
+    `<launcher>\cache\assets` (older launcher) and served on Ubisoft's CDN; Ubisoft games ask the
+    Steam store by name first and fall back to Ubisoft's art when Steam has none (Child of Light).
   - **Xbox**: the catalog's `SuperHeroArt` (3840 × 2160, a 2.4 MB JPEG for Forza Horizon 5) has
     no text; `TitledHeroArt` (1920 × 1080) does; few products list a `Logo`.
 - **Cover art** (`covers.rs`):
