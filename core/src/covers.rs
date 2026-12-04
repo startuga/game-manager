@@ -13,7 +13,8 @@
 //!    (300 × 450), GOG Galaxy's (342 × 482 WebP), the small picture an older Ubisoft Connect
 //!    cached (240 × 280) (`steam::cached_cover`, `gog::cached_cover`,
 //!    `ubisoft::Launcher::cached_cover`). It shows only until the original has arrived, or when
-//!    the store has none.
+//!    the store has none—except for GOG titles whose public API `boxArtImage` is smaller than
+//!    GOG Galaxy's local copy (e.g. 171 × 241 vs 342 × 482), where the sharper Galaxy copy wins.
 //!
 //! `load_local` does 1 to 3 for a whole library and says which games the network may still help;
 //! `fetch` does 2 for one game. Both block: call them off the UI thread. A `Cover` names its file,
@@ -34,7 +35,8 @@
 
 use crate::picture;
 use crate::picture_cache::{
-    DirIndex, EXTENSIONS, PictureCache, describe_file, has_picture_header, header_format, read_file,
+    DirIndex, EXTENSIONS, PictureCache, describe_file, has_picture_header, header_format,
+    picture_size, read_file,
 };
 use crate::text::letters;
 use crate::{
@@ -163,6 +165,16 @@ pub fn describe(game: &Game) -> String {
     let net = net_identity(game);
     let name = name_identity(game);
     if let Some(file) = cached(&net) {
+        if game.store == Store::Gog
+            && let Some(local) = sharper_local(&file, Stores::find().local_file(game))
+        {
+            return format!(
+                "GOG Galaxy's copy on this PC ({}, larger than GOG's {}): {}",
+                describe_file(&local),
+                describe_file(&file),
+                local.display()
+            );
+        }
         return format!(
             "{}'s original ({}): {}",
             game.store.name(),
@@ -297,13 +309,23 @@ fn local_cover_indexed(
     }
     let net = net_identity(game);
     let name = name_identity(game);
-    let cached = match cache_index {
-        Some(index) => cache
-            .find_in(index, &net)
-            .or_else(|| cache.find_in(index, &name)),
-        None => cache.find(&net).or_else(|| cache.find(&name)),
+    let cached_net = match cache_index {
+        Some(index) => cache.find_in(index, &net),
+        None => cache.find(&net),
     };
-    if let Some(file) = cached {
+    if let Some(file) = cached_net {
+        if game.store == Store::Gog
+            && let Some(local) = sharper_local(&file, stores.local_file(game))
+        {
+            return (Some(Cover::new(local, false, false)), false);
+        }
+        return (Some(Cover::new(file, false, false)), false);
+    }
+    let cached_name = match cache_index {
+        Some(index) => cache.find_in(index, &name),
+        None => cache.find(&name),
+    };
+    if let Some(file) = cached_name {
         return (Some(Cover::new(file, false, false)), false);
     }
     // The original is still to be asked for, unless the stores said they have none.
@@ -345,7 +367,14 @@ fn fetch_into(game: &Game, cache: &PictureCache) -> Result<Option<Cover>> {
         };
         match bytes {
             Some(bytes) => {
-                let file = cache.write(&net, &bytes);
+                let file = cache.write(&net, &bytes).map(|file| {
+                    if game.store == Store::Gog
+                        && let Some(local) = sharper_local(&file, Stores::find().local_file(game))
+                    {
+                        return local;
+                    }
+                    file
+                });
                 return Ok(file.map(|file| Cover::new(file, false, false)));
             }
             // A 403 (WAF block or S3/CloudFront missing key) still falls through to Steam-by-name
@@ -388,6 +417,16 @@ fn fetch_into(game: &Game, cache: &PictureCache) -> Result<Option<Cover>> {
             Ok(None)
         }
     }
+}
+
+/// Returns `local` when it holds a valid picture whose pixel area is strictly larger than
+/// `cached` (for older GOG games whose API `boxArtImage` is 171 × 241 while Galaxy's webcache
+/// keeps a 342 × 482 vertical cover).
+fn sharper_local(cached: &Path, local: Option<PathBuf>) -> Option<PathBuf> {
+    let local = local.filter(|file| header_format(file).is_some())?;
+    let (cw, ch) = picture_size(cached)?;
+    let (lw, lh) = picture_size(&local)?;
+    (u64::from(lw) * u64::from(lh) > u64::from(cw) * u64::from(ch)).then_some(local)
 }
 
 /// The address of a game's original cover on its store's server; `None` when the store lists
@@ -707,6 +746,43 @@ mod tests {
         drop(file);
         let error = set_own_in(&own, &tool.id, &huge).unwrap_err();
         assert!(matches!(error, Error::FileTooLarge { .. }), "{error}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn gog_prefers_sharper_galaxy_webcache_over_smaller_api_cover() {
+        let dir = temp_dir("gog-sharp");
+        let cache = PictureCache::at(dir.join("cache")).unwrap();
+        let own = dir.join("own");
+        let galaxy = dir.join("webcache");
+        let gog_local = galaxy.join(r"12345\gog\1207659068\hash_glx_vertical_cover.webp");
+        fs::create_dir_all(gog_local.parent().unwrap()).unwrap();
+        let sharp = bmp(342, 482);
+        fs::write(&gog_local, &sharp).unwrap();
+
+        let stores = Stores {
+            steam: None,
+            galaxy: Some(galaxy),
+            ubisoft: OnceCell::from(None),
+        };
+        let deus_ex = game("gog:1207659068", "Deus Ex - Invisible War", Store::Gog);
+
+        // API returned a smaller 171 × 241 cover: Galaxy's sharper 342 × 482 webcache wins.
+        let small_api = bmp(171, 241);
+        cache.write(&net_identity(&deus_ex), &small_api);
+        let (cover, ask) = local_cover(&deus_ex, &cache, Some(&own), &stores);
+        assert!(!ask);
+        let cover = cover.unwrap();
+        assert_eq!(cover.file, gog_local);
+        assert!(!cover.stand_in);
+
+        // When the API cover is already 342 × 482, the cached API original stays preferred.
+        let full_api = bmp(342, 482);
+        cache.write(&net_identity(&deus_ex), &full_api);
+        let (cover, ask) = local_cover(&deus_ex, &cache, Some(&own), &stores);
+        assert!(!ask);
+        assert_ne!(cover.unwrap().file, gog_local);
+
         fs::remove_dir_all(&dir).unwrap();
     }
 

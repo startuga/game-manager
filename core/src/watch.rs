@@ -4,9 +4,10 @@
 //!
 //! - **The places** (`places`), each from its scanner: Steam's own `steamapps`
 //!   (`libraryfolders.vdf`) and each library's (its `appmanifest_*.acf`); the Epic launcher's
-//!   data folder (`installations.jsonl`) and its legacy `Manifests`; the registry keys of GOG,
-//!   the EA app and Ubisoft Connect (`HKLM`). Xbox games (packages) and games added by hand
-//!   aren't watched: Rescan still finds them.
+//!   data folder (`installations.jsonl`) and its legacy `Manifests`; GOG Galaxy's configured
+//!   library folders; the EA app's `InstallData` folder; and the registry keys of GOG, the EA app
+//!   and Ubisoft Connect (`HKLM`). Xbox games (packages) and games added by hand aren't watched:
+//!   Rescan still finds them.
 //! - **Waiting** (`wait`): one change notification per folder (file names and writes in it, not
 //!   below) and per key (names and values, below it too), plus an optional manual-reset `Stop`
 //!   cancellation event, all waited on at once (at most 64), until one fires, `Stop` is signaled,
@@ -106,6 +107,8 @@ pub fn places() -> Vec<Place> {
     let mut places: Vec<Place> = steam::watched_folders()
         .into_iter()
         .chain(epic::watched_folders())
+        .chain(gog::watched_folders())
+        .chain(ea::watched_folders())
         .filter(|folder| folder.is_dir())
         .map(Place::Folder)
         .collect();

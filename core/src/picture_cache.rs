@@ -225,6 +225,11 @@ pub(crate) fn read_file(file: &Path) -> Option<Vec<u8>> {
     fs::read(file).ok().filter(|bytes| !bytes.is_empty())
 }
 
+/// A picture file's dimensions `(width, height)`, when it holds a supported picture header.
+pub(crate) fn picture_size(file: &Path) -> Option<(u32, u32)> {
+    picture::size(&read_file(file)?)
+}
+
 /// A picture file's format and size, for `scan --covers`.
 pub(crate) fn describe_file(file: &Path) -> String {
     let Some(bytes) = read_file(file) else {

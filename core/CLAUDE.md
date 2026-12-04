@@ -315,9 +315,10 @@ holds the rules and facts that span them.
     and `logo.png` where it keeps the cover. Older apps have neither (Child of Light: 404).
   - **GOG**: the API's `_links` has `galaxyBackgroundImage` (2560 × 670), `backgroundImage` and
     `logo` (1600 × 740 PNG); Galaxy keeps `<hash>_glx_bg_top_padding_7.webp` beside the cover.
-  - **Epic**: the catalog's `DieselGameBox` is 2560 × 1440 with the title drawn in it more often
-    than not, and only 18 of 858 items have a `DieselGameBoxLogo`. Epic games ask the Steam store
-    by name first: Cyberpunk 2077 and Hogwarts Legacy got clean heroes and logos there.
+  - **Epic**: the catalog's `DieselGameBox` (or `DieselGameBoxWide` / `OfferImageWide` /
+    `DieselStoreFrontWide`) is 2560 × 1440 with the title drawn in it more often than not, and
+    only 18 of 858 items have a `DieselGameBoxLogo`. Epic games ask the Steam store by name
+    first: Cyberpunk 2077 and Hogwarts Legacy got clean heroes and logos there.
   - **Xbox**: the catalog's `SuperHeroArt` (3840 × 2160, a 2.4 MB JPEG for Forza Horizon 5) has
     no text; `TitledHeroArt` (1920 × 1080) does; few products list a `Logo`.
 - **Cover art** (`covers.rs`):
@@ -329,9 +330,9 @@ holds the rules and facts that span them.
   - **GOG Galaxy** keeps 342 × 482 WebP covers in
     `%ProgramData%\GOG.com\Galaxy\webcache\<user>\gog\<id>\<hash>_glx_vertical_cover.webp`
     (image-webp reads them; WIC needed Windows' WebP extension). The original:
-    `api.gog.com/v2/games/<id>` → `_links.boxArtImage`, a JPEG. It is 342 × 482 too: GOG's image
-    server makes every form (`.jpg`, `.png`, `.webp`, `_glx_vertical_cover.webp`) from one
-    342 × 482 source, so a GOG tile is enlarged above 150% scaling.
+    `api.gog.com/v2/games/<id>` → `_links.boxArtImage`, a JPEG. It is usually 342 × 482 too (older
+    titles like Deus Ex: Invisible War return 171 × 241, in which case `covers.rs` keeps Galaxy's
+    sharper 342 × 482 local copy when present).
   - **The Epic launcher** keeps its catalog, not the pictures: the legacy launcher in
     `Data\Catalog\catcache.bin` (base64 JSON), the current one in `cache\prod\catalog-cache.json`.
     Items list a `DieselGameBoxTall` address on `cdn1.epicgames.com`: the original is a

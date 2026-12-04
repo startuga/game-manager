@@ -17,14 +17,16 @@
 //!   "EA app", "Ubisoft Connect", "Microsoft Store"), then "Windows", then the other PC stores',
 //!   and the first that is a folder on this PC wins. A path to files (`*.sav`, `settings.cfg`)
 //!   names the folder holding them. When `uid` matches several folders (two Steam accounts), the
-//!   folder holding them is opened.
+//!   folder holding them is opened. For GOG games whose wiki saves path is unlisted or absent on
+//!   disk, GOG's own `savegamefolder` registry value is used as a fallback (without overriding a
+//!   more specific missing subfolder inside it).
 //! - On a library of 38 (2026-11-14): 31 pages; the saves folder on disk for 24 games, the config
 //!   folder for 17; 6 kept their settings only in the registry; the rest weren't started yet on
 //!   that PC or the wiki's path was wrong (Hogwarts Legacy's config, "Hogwarts Legacy" for
 //!   "HogwartsLegacy").
 
 use crate::pcgamingwiki::{self, WikiPath};
-use crate::{Game, Result, Store, json_file, steam, ubisoft};
+use crate::{Game, Result, Store, folder_key, gog, json_file, steam, ubisoft};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -106,10 +108,39 @@ impl FolderKind {
 pub fn folders(game: &Game) -> Result<GameFolders> {
     let entry = cached_or_read(game)?;
     let places = Places::of_this_pc();
+    let gog_saves = (game.store == Store::Gog)
+        .then(|| game.id.strip_prefix("gog:").and_then(gog::save_folder))
+        .flatten();
+    let saves = resolve_gog_saves(locate(&entry.saves, game, &places), gog_saves.as_deref());
     Ok(GameFolders {
-        saves: locate(&entry.saves, game, &places),
+        saves,
         config: locate(&entry.config, game, &places),
     })
+}
+
+/// Applies GOG's `savegamefolder` registry entry as a fallback when PCGamingWiki didn't find an
+/// existing saves folder on disk, while preserving a more specific missing wiki subfolder inside
+/// that parent folder (e.g. `...\Prince of Persia\Save` inside `...\Prince of Persia`).
+fn resolve_gog_saves(wiki: Folder, gog_dir: Option<&Path>) -> Folder {
+    if matches!(wiki, Folder::Found(_)) {
+        return wiki;
+    }
+    let Some(dir) = gog_dir else {
+        return wiki;
+    };
+    if let Folder::Missing(ref missing) = wiki {
+        let prefix = format!("{}\\", folder_key(dir));
+        if folder_key(Path::new(missing)).starts_with(&prefix) {
+            return wiki;
+        }
+    }
+    if dir.is_dir() {
+        return Folder::Found(crate::on_disk_case(dir));
+    }
+    if matches!(wiki, Folder::Unlisted) {
+        return Folder::Missing(dir.display().to_string());
+    }
+    wiki
 }
 
 /// What the wiki says for a game, as cached.
@@ -933,6 +964,45 @@ mod tests {
         assert_eq!(read_entry(&file, "epic:Ginger"), Some(found));
         assert_eq!(read_entry(&file, "steam:220"), Some(none));
         assert_eq!(read_entry(&file, "gog:1"), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gog_savegamefolder_acts_as_fallback_without_hiding_specific_wiki_subfolder() {
+        let dir = temp_dir("gog-saves");
+        let existing = dir.join("Deus Ex - Invisible War");
+        fs::create_dir_all(&existing).unwrap();
+        let wiki_found = existing.join("SaveGames");
+        fs::create_dir_all(&wiki_found).unwrap();
+
+        // Wiki found an existing folder: keep it.
+        assert_eq!(
+            resolve_gog_saves(Folder::Found(wiki_found.clone()), Some(&existing)),
+            Folder::Found(wiki_found)
+        );
+        // Wiki had no path, GOG registry folder exists: Found.
+        assert_eq!(
+            resolve_gog_saves(Folder::Unlisted, Some(&existing)),
+            Folder::Found(crate::on_disk_case(&existing))
+        );
+        // Wiki missed in an unrelated location, GOG registry folder exists: Found.
+        assert_eq!(
+            resolve_gog_saves(Folder::Missing(r"C:\Other\Saves".into()), Some(&existing)),
+            Folder::Found(crate::on_disk_case(&existing))
+        );
+        // Wiki names a more specific subfolder inside GOG's parent folder: keep the specific path.
+        let child = existing.join("Save");
+        let child_str = child.display().to_string();
+        assert_eq!(
+            resolve_gog_saves(Folder::Missing(child_str.clone()), Some(&existing)),
+            Folder::Missing(child_str)
+        );
+        // Neither exists, wiki is Unlisted: surface GOG's expected path as Missing.
+        let absent = dir.join("NotYetCreated");
+        assert_eq!(
+            resolve_gog_saves(Folder::Unlisted, Some(&absent)),
+            Folder::Missing(absent.display().to_string())
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }
