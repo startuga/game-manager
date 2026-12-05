@@ -4,15 +4,19 @@
 //! - **Background work** (`spawn_background`) runs on the Windows thread pool (windows-threading).
 //!   Its `Message` goes back through a channel, and `WM_WAKE` wakes the window to read it, so
 //!   blocking work (disk, registry, network) never runs on the UI thread. `spawn_stream` is the
-//!   same for work that sends several messages.
+//!   same for work that sends several messages; `spawn_shell` runs Windows Shell calls
+//!   (`ShellExecuteExW`, `SHOpenFolderAndSelectItems`) on a short-lived dedicated thread so they
+//!   own a clean STA COM apartment without colliding with WinRT MTA on the thread pool or blocking
+//!   the window's `WndProc` (e.g. during a UAC prompt).
 //! - **A message later** (`after`): a window timer sends it once the time has passed ("Starting…"
 //!   for a few seconds, My PC's countdown), so no pool thread waits for it.
 //! - **The window's scaling** (`scale`), for pictures made at the window's own pixel size.
 //! - **A quiet message** (`quiet`): one that changed nothing shown, so the shell doesn't build the
 //!   view again (play tracking's look every 5 seconds).
-//! - **Effects** (the Open dialog, minimize, maximize, close) are queued and run by the message
-//!   loop between messages, with no state borrowed: a modal dialog's own message loop then reaches
-//!   the window normally.
+//! - **Effects** (the Open dialog, window commands, deferred `WM_DPICHANGED` bounds (`SetBounds`),
+//!   frame checks (`EnsureFrame`), and timers (`After`)) are queued and run by the message loop
+//!   between messages, with no state borrowed: a modal dialog's own message loop then reaches the
+//!   window normally.
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -105,6 +109,17 @@ pub enum Effect<M> {
         Box<dyn FnOnce(Result<Option<PathBuf>, String>) -> M>,
     ),
     Window(WindowCommand),
+    /// Moves and resizes the window (deferred from `WM_DPICHANGED` so `SetWindowPos` runs outside
+    /// `wndproc` and `WM_SIZE` reaches `Shell` cleanly).
+    SetBounds {
+        left: i32,
+        top: i32,
+        width: i32,
+        height: i32,
+    },
+    /// Verifies that the custom title bar frame is intact and recalculates it (`SWP_FRAMECHANGED`)
+    /// only if Windows restored a native caption.
+    EnsureFrame,
     /// A message to send once the time has passed.
     After(Duration, M),
 }
@@ -161,7 +176,8 @@ impl<M: Send + 'static> Ctx<M> {
         }
     }
 
-    /// Returns `(background, stream, thread)` spawns recorded since the last call, resetting them.
+    /// Returns `(background_and_shell, stream, thread)` spawns recorded since the last call,
+    /// resetting them (the first count includes both `spawn_background` and `spawn_shell`).
     #[cfg(test)]
     pub fn take_spawn_counts(&self) -> (usize, usize, usize) {
         (
@@ -238,6 +254,31 @@ impl<M: Send + 'static> Ctx<M> {
         });
     }
 
+    /// Runs `work` on a short-lived dedicated thread (for Windows Shell calls such as
+    /// `ShellExecuteExW` and `SHOpenFolderAndSelectItems` that need a clean STA COM apartment and
+    /// must not block or re-enter the window's `WndProc` during UAC prompts).
+    pub fn spawn_shell<F>(&self, work: F) -> std::io::Result<()>
+    where
+        F: FnOnce() -> M + Send + 'static,
+    {
+        #[cfg(test)]
+        if self.headless {
+            self.background_spawns.set(self.background_spawns.get() + 1);
+            drop(work);
+            return Ok(());
+        }
+        let sender = self.sender.clone();
+        let hwnd = Arc::clone(&self.hwnd);
+        std::thread::Builder::new()
+            .name("shell-exec".to_owned())
+            .spawn(move || {
+                if sender.send(work()).is_ok() {
+                    wake(hwnd.load(Ordering::Acquire));
+                }
+            })
+            .map(|_| ())
+    }
+
     /// Runs `work` on a thread of its own, for work that lasts as long as the window (the stores'
     /// watcher), which would hold a pool thread for good. Every message it sends comes back to
     /// `update`; sending answers `false` once the window is gone, so the work can end.
@@ -288,6 +329,22 @@ impl<M: Send + 'static> Ctx<M> {
     /// Minimizes, maximizes or closes the window once the current message is handled.
     pub fn window(&self, command: WindowCommand) {
         self.effects.borrow_mut().push(Effect::Window(command));
+    }
+
+    /// Queues a `SetWindowPos` move/resize to run after the current message returns.
+    pub(super) fn set_bounds(&self, left: i32, top: i32, width: i32, height: i32) {
+        self.effects.borrow_mut().push(Effect::SetBounds {
+            left,
+            top,
+            width,
+            height,
+        });
+    }
+
+    /// Queues a frame-integrity check (`window::ensure_custom_frame`) to run after the current
+    /// message returns.
+    pub(super) fn ensure_frame(&self) {
+        self.effects.borrow_mut().push(Effect::EnsureFrame);
     }
 
     /// The queued effects, to run with nothing borrowed.

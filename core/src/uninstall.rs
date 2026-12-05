@@ -78,7 +78,8 @@ pub fn route(game: &Game) -> Option<Route> {
     route_in(game, &entries())
 }
 
-/// Hands over to the route's store or uninstaller. Call it on the UI thread, like `launch`.
+/// Hands over to the route's store or uninstaller. Safe to call from a dedicated worker thread,
+/// like `launch`.
 pub fn run(route: &Route) -> Result<()> {
     match route {
         Route::Steam(app_id) => launch(&Launch::Uri(format!("steam://uninstall/{app_id}"))),

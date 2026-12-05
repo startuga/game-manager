@@ -82,7 +82,8 @@ samples in `crates/samples/`) instead of guessing.
     open, sessions saved as they go; Play reads Running, Details shows Last played and Play time,
     and the lists have the Recently played sort and collection, through `library::Facts::played`;
     display settings while playing: applied before Play starts the game (`apply_display_first`,
-    then `start_game`), put back when its session ends), `save_backups.rs` (each game's save
+    then `start_game`), put back when its session ends or immediately via
+    `rollback_display_restore` if launching fails), `save_backups.rs` (each game's save
     backups: listed while its Overview shows, Back up now, Restore after `AskFirst`, a backup
     after each counted session) and `play_cards.rs` (Overview's While playing and Save backups
     cards).
@@ -274,16 +275,22 @@ samples in `crates/samples/`) instead of guessing.
   `Drawn::animating` and the loop draws again; an animated picture reports when its next frame is
   due (`Drawn::next_frame`); otherwise nothing draws at idle.
 - **Background work** goes through `Ctx::spawn_background` (the thread pool; the message comes
-  back through `WM_WAKE`), or `Ctx::spawn_stream` for work that sends several messages as it goes
-  (covers), or `Ctx::spawn_thread` for work that lasts as long as the window (the stores'
-  watcher). A message for later goes through `Ctx::after` (a one-shot window timer, so no pool
-  thread sleeps: "Starting…", My PC's countdown). Modal dialogs (the Open dialog), window commands
-  and timers are `Effect`s, run by the loop with no state borrowed. A message that changes nothing
-  shown calls `Ctx::quiet`, and the shell doesn't build the view again (play tracking's 5-second
-  ticks).
+  back through `WM_WAKE`), `Ctx::spawn_stream` for work that sends several messages as it goes
+  (covers), `Ctx::spawn_shell` for Windows Shell actions (`launch`, `open_folder`, `uninstall::run`)
+  on a short-lived dedicated STA thread so UAC prompts never block or re-enter `WndProc`, or
+  `Ctx::spawn_thread` for work that lasts as long as the window (the stores' watcher). A message
+  for later goes through `Ctx::after` (a one-shot window timer, so no pool thread sleeps:
+  "Starting…", My PC's countdown). Modal dialogs (the Open dialog), window commands, deferred
+  `WM_DPICHANGED` bounds (`SetBounds`), frame checks (`EnsureFrame`), and timers are `Effect`s, run
+  by the loop with no state borrowed. A message that changes nothing shown calls `Ctx::quiet`, and
+  the shell doesn't build the view again (play tracking's 5-second ticks).
 - **Re-entrancy**: the shell's state is borrowed with `try_borrow_mut`; a message sent while it
   is busy gets default handling. Never send our own window a message from inside `update` and
-  expect it handled; `WM_NCCALCSIZE` and `WM_GETMINMAXINFO` need no state.
+  expect it handled. Because `windows-window` diverts re-entrant messages directly to
+  `DefWindowProcW` while dispatching, `window::install_frame_hook` wraps `GWLP_WNDPROC` outside
+  `windows-window` so `WM_NCCALCSIZE` (both `wparam == 0` and `wparam != 0`), `WM_GETMINMAXINFO`
+  and `WM_ERASEBKGND` are always answered; `window::ensure_custom_frame` also checks `rcClient.top`
+  on activation, display changes and DWM composition changes.
 - **Bindings**: the `windows` crate at this commit uses namespace features (`Win32_*`) and strongly
   typed Win32 wrappers: `HWND` and other handles are typed wrappers (`is_invalid`),
   `WPARAM`/`LPARAM` are newtypes, `WM_*` constants are `u32` (the shell matches messages as `u32`),

@@ -164,9 +164,7 @@ impl GameManager {
             }
             SaveBackupMessage::OpenFolder(id) => {
                 if let Some(Ok(backups)) = self.save_backups.by_game.get(&id) {
-                    self.error = gm_core::open_folder(&backups.folder, None)
-                        .err()
-                        .map(|e| e.to_string());
+                    self.spawn_open_folder(backups.folder.clone(), None, context);
                 }
             }
             SaveBackupMessage::AfterSession(id, Ok(made)) => {

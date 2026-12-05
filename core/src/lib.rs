@@ -55,7 +55,7 @@ mod xml;
 
 pub use elevate::elevated_work;
 pub use error::{Error, Result, ScanError, ScanPart};
-pub use launcher::{launch, open_folder};
+pub use launcher::{launch, open_folder, validate_launch};
 pub use shortcut::{PLAY_ARG, create_desktop_shortcut, play_args};
 
 use serde::{Deserialize, Serialize};

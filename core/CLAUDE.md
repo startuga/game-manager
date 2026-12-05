@@ -33,9 +33,11 @@ holds the rules and facts that span them.
   - `unreal.rs` (an Unreal Engine game's root launcher names the program the game runs as, where
     mods go: its resource `RCDATA 201`).
 - **Around games**:
-  - `launcher.rs` (`launch`, `open_folder`; both on the UI thread, whose COM apartment the Shell
-    needs; `launch` restricts URI schemes to `ALLOWED_URI_SCHEMES`, `shell:` to
-    `shell:AppsFolder\`, and rejects control characters).
+  - `launcher.rs` (`launch`, `open_folder`, `validate_launch`; uses `ComGuard::sta` and
+    `ShellExecuteExW` with `SEE_MASK_NOASYNC` so callers run it on a dedicated worker thread
+    instead of blocking `WndProc`, maps UAC cancellation to `Error::LaunchCancelled`, restricts URI
+    schemes to `ALLOWED_URI_SCHEMES`, `shell:` to `shell:AppsFolder\`, and rejects control
+    characters).
   - `uninstall.rs` (how a game is uninstalled: `route` reads the registry, `run` hands over
     through `launch`; nothing is deleted here).
   - `icon.rs` (the user's own icon first (`set_own`, `%APPDATA%\Game Manager\icons`), else icons
@@ -142,7 +144,7 @@ holds the rules and facts that span them.
   - `version_info.rs` (a file's `ProductName`/`ProductVersion`, and its fixed file version).
   - `text.rs` (`file_name_for`: a file or folder name from a game's name) and `xml.rs` (flat-arena
     XML reader for EA and Xbox manifests).
-  - `com.rs` (`ComGuard`).
+  - `com.rs` (`ComGuard::new` for MTA and `ComGuard::sta` for STA).
 - `examples/scan.rs` – headless check: `-v` (with each game's uninstall route and Nexus Mods
   page), `--graphics`, `--icons <dir>`, `--nvidia`, `--pc`, `--covers` (each game's cover source,
   read only), `--saves` (each game's saves and config folders from PCGamingWiki), `--play` (last

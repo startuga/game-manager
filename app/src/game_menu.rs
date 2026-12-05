@@ -517,10 +517,14 @@ impl GameManager {
                     .take_if(|modal| matches!(modal, Modal::Uninstall(_)))
                     && result == DialogResult::Primary
                 {
-                    // Handed over through the Shell, on this thread as `launch` is.
-                    self.error = gm_core::uninstall::run(&uninstall.route)
-                        .err()
-                        .map(|e| e.to_string());
+                    let route = uninstall.route;
+                    if let Err(error) = context.spawn_shell(move || {
+                        Message::ShellDone(
+                            gm_core::uninstall::run(&route).map_err(|e| e.to_string()),
+                        )
+                    }) {
+                        self.error = Some(format!("Could not start shell worker: {error}"));
+                    }
                 }
             }
             MenuMessage::HiddenSaved(_, _, Ok(())) => {}

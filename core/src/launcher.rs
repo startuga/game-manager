@@ -1,17 +1,26 @@
-//! Starts games through the Windows shell (`ShellExecuteW`, restricting URIs to
-//! `ALLOWED_URI_SCHEMES`, `shell:` to `shell:AppsFolder\`, and rejecting control characters), and
-//! opens their folders in File Explorer.
+//! Starts games through the Windows shell (`ShellExecuteExW` with `SEE_MASK_NOASYNC`, restricting
+//! URIs to `ALLOWED_URI_SCHEMES`, `shell:` to `shell:AppsFolder\`, and rejecting control
+//! characters), and opens their folders in File Explorer.
+//!
+//! Both `launch` and `open_folder` initialize an STA COM apartment (`ComGuard::sta`) for the
+//! duration of the call and pass `SEE_MASK_NOASYNC`, so callers can run them on a dedicated worker
+//! thread instead of blocking or re-entering a window's `WndProc` (for instance during a UAC
+//! prompt). `validate_launch` checks URIs synchronously without I/O before spawning, and a UAC
+//! refusal (`ERROR_CANCELLED`) maps to `Error::LaunchCancelled`.
 
+use crate::com::ComGuard;
 use crate::{Error, Launch, Result, folder_key, on_disk_case};
 use std::path::Path;
+use windows::Win32::Foundation::ERROR_CANCELLED;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems, ShellExecuteW,
+    ILCreateFromPathW, ILFree, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SHOpenFolderAndSelectItems,
+    ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, WIN32_ERROR, w};
 
-/// URI schemes `launch` allows passing to `ShellExecuteW`: store launchers, Windows shell and
+/// URI schemes `launch` allows passing to `ShellExecuteExW`: store launchers, Windows shell and
 /// settings links, and web pages. Local `file:` URIs, script schemes and arbitrary protocol
 /// handlers are rejected.
 const ALLOWED_URI_SCHEMES: &[&str] = &[
@@ -56,15 +65,23 @@ fn is_allowed_uri(uri: &str) -> bool {
         .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
 }
 
-/// Launches a game. Store URIs (e.g. `steam://`) are handed to their registered client.
+/// Checks whether `launch` is permitted before handing it to the Windows shell (rejecting
+/// disallowed URI schemes and control characters without performing I/O).
+pub fn validate_launch(launch: &Launch) -> Result<()> {
+    if let Launch::Uri(uri) = launch
+        && !is_allowed_uri(uri)
+    {
+        return Err(Error::UnsupportedUri(uri.clone()));
+    }
+    Ok(())
+}
+
+/// Launches a game. Store URIs (e.g. `steam://`) are handed to their registered client. Safe to
+/// call from a dedicated worker thread (`ComGuard::sta` + `SEE_MASK_NOASYNC`).
 pub fn launch(launch: &Launch) -> Result<()> {
+    validate_launch(launch)?;
     let (target, args, working_dir) = match launch {
-        Launch::Uri(uri) => {
-            if !is_allowed_uri(uri) {
-                return Err(Error::UnsupportedUri(uri.clone()));
-            }
-            (HSTRING::from(uri.trim()), HSTRING::new(), HSTRING::new())
-        }
+        Launch::Uri(uri) => (HSTRING::from(uri.trim()), HSTRING::new(), HSTRING::new()),
         Launch::Exe {
             path,
             args,
@@ -79,41 +96,11 @@ pub fn launch(launch: &Launch) -> Result<()> {
             )
         }
     };
-    let optional = |s: &HSTRING| {
-        if s.is_empty() {
-            PCWSTR::null()
-        } else {
-            PCWSTR(s.as_ptr())
-        }
-    };
-
-    // SAFETY: all string arguments are valid, null-terminated wide strings that outlive the call.
-    let result = unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            &target,
-            optional(&args),
-            optional(&working_dir),
-            SW_SHOWNORMAL,
-        )
-    };
-
-    // ShellExecuteW reports success with a value greater than 32.
-    let code = result.0 as usize;
-    if code > 32 {
-        Ok(())
-    } else {
-        Err(Error::Shell {
-            action: "launch",
-            target: target.to_string_lossy(),
-            code,
-        })
-    }
+    shell_open("launch", &target, &args, &working_dir)
 }
 
 /// Opens a game's folder in File Explorer, with `program` selected when it is directly in that
-/// folder. Call it on the UI thread, like `launch`: the Shell needs COM, which is initialized there.
+/// folder. Safe to call from a dedicated worker thread (`ComGuard::sta` + `SEE_MASK_NOASYNC`).
 pub fn open_folder(dir: &Path, program: Option<&Path>) -> Result<()> {
     // Follows links: an Xbox game's `WindowsApps` package folder is a link to its real
     // `XboxGames\...\Content` folder, which File Explorer can show.
@@ -121,6 +108,7 @@ pub fn open_folder(dir: &Path, program: Option<&Path>) -> Result<()> {
     if !folder.is_dir() {
         return Err(Error::NotFound(dir.to_path_buf()));
     }
+    let _com = ComGuard::sta();
     if let Some(name) = item_to_select(dir, program).and_then(Path::file_name)
         && select_in_folder(&folder.join(name))
     {
@@ -128,27 +116,47 @@ pub fn open_folder(dir: &Path, program: Option<&Path>) -> Result<()> {
     }
 
     let path = HSTRING::from(folder.as_os_str());
-    // SAFETY: `path` is a valid, null-terminated wide string that outlives the call.
-    let result = unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            &path,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
+    shell_open("open", &path, &HSTRING::new(), &HSTRING::new())
+}
+
+fn shell_open(
+    action: &'static str,
+    target: &HSTRING,
+    args: &HSTRING,
+    working_dir: &HSTRING,
+) -> Result<()> {
+    let _com = ComGuard::sta();
+    let optional = |s: &HSTRING| {
+        if s.is_empty() {
+            PCWSTR::null()
+        } else {
+            PCWSTR(s.as_ptr())
+        }
     };
-    let code = result.0 as usize;
-    if code > 32 {
-        Ok(())
-    } else {
-        Err(Error::Shell {
-            action: "open",
-            target: folder.display().to_string(),
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC,
+        lpVerb: w!("open"),
+        lpFile: PCWSTR(target.as_ptr()),
+        lpParameters: optional(args),
+        lpDirectory: optional(working_dir),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: `info` is initialized, its size is set, and all string buffers outlive the call.
+    if let Err(error) = unsafe { ShellExecuteExW(&mut info) } {
+        if WIN32_ERROR::from_error(&error) == Some(ERROR_CANCELLED) {
+            return Err(Error::LaunchCancelled);
+        }
+        let code = WIN32_ERROR::from_error(&error)
+            .map_or(error.code().0 as u32 as usize, |err| err.0 as usize);
+        return Err(Error::Shell {
+            action,
+            target: target.to_string_lossy(),
             code,
-        })
+        });
     }
+    Ok(())
 }
 
 /// Opens the folder holding `file` with `file` selected; `false` when the Shell could not.
@@ -237,7 +245,23 @@ mod tests {
             "http://example.com/",
         ] {
             assert!(is_allowed_uri(allowed), "should allow {allowed}");
+            assert!(
+                validate_launch(&Launch::Uri(allowed.to_owned())).is_ok(),
+                "validate_launch should allow {allowed}"
+            );
         }
+        assert!(
+            validate_launch(&Launch::Exe {
+                path: PathBuf::from(r"C:\Games\Example\game.exe"),
+                args: String::new(),
+                working_dir: None,
+            })
+            .is_ok()
+        );
+        assert_eq!(
+            Error::LaunchCancelled.to_string(),
+            "Administrator rights were refused, so it was not started."
+        );
         for rejected in [
             "",
             "   ",

@@ -17,7 +17,6 @@
 
 use crate::shell::ctx::Ctx;
 use crate::{GameManager, Message};
-use gm_core::Launch;
 use gm_core::pc::{self, Display, DisplayMode, Snapshot};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -275,9 +274,7 @@ impl GameManager {
                 }
             }
             MyPcMessage::OpenSettings(uri) => {
-                self.error = gm_core::launch(&Launch::Uri(uri.to_owned()))
-                    .err()
-                    .map(|e| e.to_string());
+                self.spawn_launch_uri(uri.to_owned(), context);
             }
         }
     }

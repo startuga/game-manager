@@ -9,7 +9,7 @@
 //!   `ReshadeView`. Per-game probes (graphics APIs, saves/config folders, LAA, ReShade) run only
 //!   while `Page::Game` shows, and leaving `Page::Game` drops decoded hero/logo page art. Leaving
 //!   the game page, the ReShade tab, its view or the game leaves Shaders or Add-ons
-//!   (`leave_reshade_view`: Add-ons applies a change, Shaders drops its draft); `open_reshade_view`
+//!   (`leave_reshade_view` drops unsaved drafts on both Shaders and Add-ons); `open_reshade_view`
 //!   opens the view's panel again, after a Deploy has finished.
 //! - **Logic**: `mods_view.rs` (ReShade, DXVK, LAA), `reshade_panel.rs` (shaders and add-ons),
 //!   `upscalers_view.rs` and `dlss_override_view.rs` (upscaler DLLs, NVIDIA overrides), `my_pc.rs`
@@ -17,8 +17,10 @@
 //! - **A desktop shortcut's game** (`--play <game id>`, `gm_core::create_desktop_shortcut`): a
 //!   first start opens minimized and plays it once the games, the play history and the display
 //!   choices are loaded (`pending_play`, `play_when_ready`); a second start hands it to the
-//!   running window instead (`shell::instance`, `App::command`). A game no longer there is said
-//!   in the error bar, the window brought forward.
+//!   running window instead (`shell::instance`, `App::command`). A missing game or a launch failure
+//!   (`shortcut_launch`, `Message::LaunchFinished`) is shown in the error bar with the window
+//!   brought forward. Game launches, folder opens, URI opens and uninstallers all run off the UI
+//!   thread on dedicated STA Shell workers (`Ctx::spawn_shell` → `LaunchFinished` / `ShellDone`).
 //! - **Elevated copy**: started with `--file-ops`, `--reshade-ops`, `--nvidia-ops` or
 //!   `--gpu-scheduling`, it is the copy that changes a protected game folder, ReShade's Vulkan
 //!   layer, NVIDIA driver settings or GPU scheduling as administrator, and shows no window.
@@ -182,6 +184,14 @@ enum Message {
         id: String,
         option: Option<usize>,
     },
+    /// Outcome of a background `gm_core::launch` call on a dedicated STA thread.
+    LaunchFinished {
+        id: String,
+        warning: Option<String>,
+        result: Result<(), String>,
+    },
+    /// Outcome of a fire-and-forget Windows Shell action (open folder, URI, or uninstaller).
+    ShellDone(Result<(), String>),
     /// A few seconds after a launch: Play shows Play again.
     LaunchSettled(String),
     /// The sidebar's resize grip, dragged to this x (window DIPs).
@@ -414,6 +424,9 @@ struct GameManager {
     notice: Option<(String, String)>,
     /// A game to play once everything it needs is loaded (`PlayRequested`).
     pending_play: Option<String>,
+    /// Game currently launching on behalf of a desktop shortcut (`--play <id>`), so an async
+    /// launch error still brings the minimized window forward.
+    shortcut_launch: Option<String>,
     /// The file dialog for a custom game's program is open, or a chosen or dropped file is read.
     picking: bool,
     /// The open modal dialog (Rename, Uninstall, Add a game, Remove a game, or a mod dialog);
@@ -693,6 +706,7 @@ impl GameManager {
             error: None,
             notice: None,
             pending_play: play,
+            shortcut_launch: None,
             crash: None,
             picking: false,
             modal: None,
@@ -790,24 +804,36 @@ impl GameManager {
         ))
     }
 
-    /// Starts a game: its default action, or the alternative at `option` in `alt_launches`.
-    fn launch(&mut self, id: &str, option: Option<usize>) {
-        let Some(game) = self.games.iter().find(|game| game.id == id) else {
-            return;
-        };
-        let launch = match option {
-            None => Some(&game.launch),
-            Some(i) => game.alt_launches.get(i).map(|alt| &alt.launch),
-        };
-        if let Some(launch) = launch {
-            self.error = gm_core::launch(launch).err().map(|e| e.to_string());
+    /// Opens a URI (`https://`, `ms-settings:`, etc.) on a dedicated STA Shell thread.
+    pub(crate) fn spawn_launch_uri(&mut self, uri: String, context: &Ctx<Message>) {
+        if let Err(error) = context.spawn_shell(move || {
+            Message::ShellDone(gm_core::launch(&Launch::Uri(uri)).map_err(|e| e.to_string()))
+        }) {
+            self.error = Some(format!("Could not start shell worker: {error}"));
+        }
+    }
+
+    /// Opens a folder in File Explorer (optionally selecting `select`) on a dedicated STA thread.
+    pub(crate) fn spawn_open_folder(
+        &mut self,
+        dir: PathBuf,
+        select: Option<PathBuf>,
+        context: &Ctx<Message>,
+    ) {
+        if let Err(error) = context.spawn_shell(move || {
+            Message::ShellDone(
+                gm_core::open_folder(&dir, select.as_deref()).map_err(|e| e.to_string()),
+            )
+        }) {
+            self.error = Some(format!("Could not start shell worker: {error}"));
         }
     }
 
     /// Plays the game a desktop shortcut asked for (`pending_play`) once what Play needs is loaded:
     /// the games (the last scan's will do), the play history (whether it runs, display settings to
-    /// put back) and the display choices. A game no scan finds any more is said in the error bar,
-    /// and the window, opened minimized for the game, comes forward to show it.
+    /// put back) and the display choices. A missing game or a launch failure (including an async
+    /// `Message::LaunchFinished` error) is shown in the error bar, and the window, opened minimized
+    /// for the game, comes forward to show it.
     fn play_when_ready(&mut self, context: &Ctx<Message>) {
         let Some(id) = self.pending_play.clone() else {
             return;
@@ -826,6 +852,7 @@ impl GameManager {
         }
         self.pending_play = None;
         if known {
+            self.shortcut_launch = Some(id.clone());
             self.handle(Message::Launch { id, option: None }, context);
         } else {
             self.error = Some(
@@ -835,24 +862,55 @@ impl GameManager {
             );
         }
         if self.error.is_some() {
+            self.shortcut_launch = None;
             context.window(WindowCommand::Show);
         }
     }
 
-    /// Starts a game and shows "Starting…" until the watcher sees it run (a store's launcher can
-    /// take a while), or a few seconds for a game it can't see. Whether it started.
-    fn start_game(&mut self, id: &str, option: Option<usize>, context: &Ctx<Message>) -> bool {
-        self.launch(id, option);
-        if self.error.is_some() {
+    /// Starts a game on a dedicated STA Shell thread and shows "Starting…" until the launch
+    /// finishes and the watcher sees it run (or a few seconds for a game it can't see). Returns
+    /// `false` when the game/option is missing or fails synchronous URI validation.
+    pub(crate) fn start_game(
+        &mut self,
+        id: &str,
+        option: Option<usize>,
+        warning: Option<String>,
+        context: &Ctx<Message>,
+    ) -> bool {
+        let Some(game) = self.games.iter().find(|game| game.id == id) else {
+            self.shortcut_launch.take_if(|want| want == id);
+            return false;
+        };
+        let launch = match option {
+            None => Some(game.launch.clone()),
+            Some(i) => game.alt_launches.get(i).map(|alt| alt.launch.clone()),
+        };
+        let Some(launch) = launch else {
+            self.shortcut_launch.take_if(|want| want == id);
+            return false;
+        };
+        if let Err(error) = gm_core::validate_launch(&launch) {
+            self.error = Some(error.to_string());
+            if self.shortcut_launch.take_if(|want| want == id).is_some() {
+                context.window(WindowCommand::Show);
+            }
             return false;
         }
-        let wait = if self.play.watches(id) {
-            play::LAUNCH_WAIT
-        } else {
-            std::time::Duration::from_secs(4)
-        };
+        self.error = None;
         self.launching = Some(id.to_owned());
-        context.after(wait, Message::LaunchSettled(id.to_owned()));
+        let launch_id = id.to_owned();
+        if let Err(error) = context.spawn_shell(move || Message::LaunchFinished {
+            id: launch_id,
+            warning,
+            result: gm_core::launch(&launch).map_err(|e| e.to_string()),
+        }) {
+            self.launching = None;
+            self.error = Some(format!("Could not start game launch worker: {error}"));
+            if self.shortcut_launch.take_if(|want| want == id).is_some() {
+                context.window(WindowCommand::Show);
+            }
+            return false;
+        }
         true
     }
 
@@ -1029,25 +1087,30 @@ impl GameManager {
     }
 
     /// Opens a game's saves or config folder, or says why it can't.
-    fn open_game_folder(&mut self, id: &str, kind: FolderKind) {
+    fn open_game_folder(&mut self, id: &str, kind: FolderKind, context: &Ctx<Message>) {
         let name = self
             .games
             .iter()
             .find(|game| game.id == id)
             .map_or_else(|| id.to_owned(), |game| game.name.clone());
-        self.error = match self.game_folders.get(id) {
+        match self.game_folders.get(id) {
             Some(Ok(folders)) => match folders.get(kind) {
-                Folder::Found(path) => gm_core::open_folder(path, None)
-                    .err()
-                    .map(|e| e.to_string()),
-                other => Some(format!(
-                    "{name}: {}",
-                    folder_tooltip(kind, Some(&Ok(other.clone())))
-                )),
+                Folder::Found(path) => {
+                    self.error = None;
+                    self.spawn_open_folder(path.clone(), None, context);
+                }
+                other => {
+                    self.error = Some(format!(
+                        "{name}: {}",
+                        folder_tooltip(kind, Some(&Ok(other.clone())))
+                    ));
+                }
             },
-            Some(Err(error)) => Some(format!("{name}: PCGamingWiki couldn't be reached: {error}")),
-            None => None,
-        };
+            Some(Err(error)) => {
+                self.error = Some(format!("{name}: PCGamingWiki couldn't be reached: {error}"));
+            }
+            None => {}
+        }
     }
 }
 
@@ -1101,12 +1164,12 @@ impl GameManager {
                 }
                 if let Some((_, kind)) = self.open_after_lookup.take_if(|(wanted, _)| *wanted == id)
                 {
-                    self.open_game_folder(&id, kind);
+                    self.open_game_folder(&id, kind, context);
                 }
             }
             Message::OpenGameFolder(id, kind) => {
                 if self.game_folders.contains_key(&id) {
-                    self.open_game_folder(&id, kind);
+                    self.open_game_folder(&id, kind, context);
                 } else {
                     self.open_after_lookup = Some((id.clone(), kind));
                     self.request_game_folders(&id, context);
@@ -1227,23 +1290,64 @@ impl GameManager {
             Message::Select(Some(id)) => self.select(id, context),
             Message::Select(None) => {}
             Message::Launch { id, option } => {
-                // Running already, or its display settings going on: a second start isn't sent.
-                if self.play.is_running(&id) || self.play.is_applying(&id) {
+                // Running already, launching already (e.g. UAC prompt open), or its display
+                // settings going on: a second start isn't sent.
+                if self.play.is_running(&id)
+                    || self.play.is_applying(&id)
+                    || self.launching.as_deref() == Some(id.as_str())
+                {
+                    self.shortcut_launch.take_if(|want| *want == id);
                     return;
                 }
                 // Display settings while playing go on first, then the game starts.
                 match self.apply_display_first(&id, option, context) {
                     Ok(true) => {}
                     Ok(false) => {
-                        self.start_game(&id, option, context);
+                        self.start_game(&id, option, None, context);
                     }
                     Err(why) => {
-                        if self.start_game(&id, option, context) {
-                            self.error = Some(why);
+                        self.start_game(&id, option, Some(why), context);
+                    }
+                }
+            }
+            Message::LaunchFinished {
+                id,
+                warning,
+                result,
+            } => {
+                let from_shortcut = self.shortcut_launch.take_if(|want| *want == id).is_some();
+                match result {
+                    Ok(()) => {
+                        if warning.is_some() {
+                            self.error = warning;
+                        }
+                        if self.play.is_running(&id) {
+                            if self.launching.as_deref() == Some(id.as_str()) {
+                                self.launching = None;
+                            }
+                        } else {
+                            let wait = if self.play.watches(&id) {
+                                play::LAUNCH_WAIT
+                            } else {
+                                std::time::Duration::from_secs(4)
+                            };
+                            context.after(wait, Message::LaunchSettled(id));
+                        }
+                    }
+                    Err(error) => {
+                        self.error = Some(error);
+                        if self.launching.as_deref() == Some(id.as_str()) {
+                            self.launching = None;
+                        }
+                        self.rollback_display_restore(&id, context);
+                        if from_shortcut {
+                            context.window(WindowCommand::Show);
                         }
                     }
                 }
             }
+            Message::ShellDone(Ok(())) => context.quiet(),
+            Message::ShellDone(Err(error)) => self.error = Some(error),
             Message::LaunchSettled(id) => {
                 if self.launching.as_deref() == Some(id.as_str()) {
                     self.launching = None;
@@ -1258,17 +1362,14 @@ impl GameManager {
                     return;
                 };
                 if let Some(dir) = &game.install_dir {
-                    self.error = gm_core::open_folder(dir, game.program.as_deref())
-                        .err()
-                        .map(|e| e.to_string());
+                    self.spawn_open_folder(dir.clone(), game.program.clone(), context);
                 }
             }
             Message::OpenWiki(id) => {
                 let Some(game) = self.games.iter().find(|game| game.id == id) else {
                     return;
                 };
-                let page = Launch::Uri(gm_core::pcgamingwiki::page_url(game));
-                self.error = gm_core::launch(&page).err().map(|e| e.to_string());
+                self.spawn_launch_uri(gm_core::pcgamingwiki::page_url(game), context);
             }
             Message::OpenNexusMods(id) => {
                 let Some(game) = self.games.iter().find(|game| game.id == id) else {
@@ -1286,10 +1387,7 @@ impl GameManager {
             }
             Message::NexusModsFound(url) => {
                 self.finding_nexus_mods = false;
-                // Opened here: the Shell needs the UI thread's COM apartment.
-                self.error = gm_core::launch(&Launch::Uri(url))
-                    .err()
-                    .map(|e| e.to_string());
+                self.spawn_launch_uri(url, context);
             }
             Message::ModsLoaded(Ok(mods)) => {
                 self.mods = mods;
@@ -1356,18 +1454,23 @@ impl GameManager {
                 });
             }
             Message::OpenDxvkConfig => {
-                let Some(installed) = self
+                let Some(folder) = self
                     .selected_game()
                     .and_then(|game| self.mods.dxvk(&game.id))
                     .and_then(|state| state.installed.as_ref())
+                    .map(|installed| installed.folder.clone())
                 else {
                     return;
                 };
-                let conf = installed.folder.join("dxvk.conf");
-                let select = conf.is_file().then_some(conf.as_path());
-                self.error = gm_core::open_folder(&installed.folder, select)
-                    .err()
-                    .map(|e| e.to_string());
+                if let Err(error) = context.spawn_shell(move || {
+                    let conf = folder.join("dxvk.conf");
+                    let select = conf.is_file().then_some(conf.as_path());
+                    Message::ShellDone(
+                        gm_core::open_folder(&folder, select).map_err(|e| e.to_string()),
+                    )
+                }) {
+                    self.error = Some(format!("Could not start shell worker: {error}"));
+                }
             }
             Message::UninstallDxvk(id) => {
                 let Some(game) = self.games.iter().find(|game| game.id == id).cloned() else {
@@ -1439,9 +1542,7 @@ impl GameManager {
                 }
             }
             Message::OpenModPage(page) => {
-                self.error = gm_core::launch(&Launch::Uri(page))
-                    .err()
-                    .map(|e| e.to_string());
+                self.spawn_launch_uri(page, context);
             }
             Message::ShowDxvkInfo => self.modal = Some(Modal::Mod(ModDialog::Info)),
             Message::ShowLaaInfo => self.modal = Some(Modal::Mod(ModDialog::LaaInfo)),
@@ -1662,16 +1763,15 @@ impl GameManager {
                 });
             }
             Message::OpenReshadeFolder => {
-                let Some(installed) = self
+                let Some(folder) = self
                     .selected_game()
                     .and_then(|game| self.mods.reshade(&game.id))
                     .and_then(|state| state.installed.as_ref())
+                    .map(|installed| installed.folder.clone())
                 else {
                     return;
                 };
-                self.error = gm_core::open_folder(&installed.folder, None)
-                    .err()
-                    .map(|e| e.to_string());
+                self.spawn_open_folder(folder, None, context);
             }
             Message::ShowReshadeInfo => self.modal = Some(Modal::Mod(ModDialog::ReshadeInfo)),
             Message::ReshadeVariantChosen(index) => {

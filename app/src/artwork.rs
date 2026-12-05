@@ -832,9 +832,14 @@ impl GameManager {
                 }
             }
             ArtworkMessage::OpenKeyPage => {
-                self.error = gm_core::launch(&Launch::Uri(sgdb::KEY_PAGE.to_owned()))
-                    .err()
-                    .map(|e| format!("Could not open SteamGridDB: {e}"));
+                if let Err(error) = context.spawn_shell(|| {
+                    Message::ShellDone(
+                        gm_core::launch(&Launch::Uri(sgdb::KEY_PAGE.to_owned()))
+                            .map_err(|e| format!("Could not open SteamGridDB: {e}")),
+                    )
+                }) {
+                    self.error = Some(format!("Could not open SteamGridDB: {error}"));
+                }
             }
             ArtworkMessage::GameFound {
                 dialog_id,

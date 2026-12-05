@@ -364,9 +364,7 @@ impl GameManager {
                 });
             }
             UpscalerMessage::OpenFolder(folder) => {
-                self.error = gm_core::open_folder(&folder, None)
-                    .err()
-                    .map(|e| e.to_string());
+                self.spawn_open_folder(folder, None, context);
             }
             UpscalerMessage::ShowInfo => self.modal = Some(Modal::Mod(ModDialog::UpscalerInfo)),
             UpscalerMessage::Refresh => self.load_upscaler_library(true, context),
@@ -431,10 +429,15 @@ impl GameManager {
                 }
             }
             UpscalerMessage::OpenCacheFolder => {
-                self.error = upscalers::cache_folder()
-                    .and_then(|folder| gm_core::open_folder(&folder, None))
-                    .err()
-                    .map(|e| e.to_string());
+                if let Err(error) = context.spawn_shell(|| {
+                    Message::ShellDone(
+                        upscalers::cache_folder()
+                            .and_then(|folder| gm_core::open_folder(&folder, None))
+                            .map_err(|e| e.to_string()),
+                    )
+                }) {
+                    self.error = Some(format!("Could not start shell worker: {error}"));
+                }
             }
             message @ (UpscalerMessage::DriverLoaded(..)
             | UpscalerMessage::ShowOverridesInfo

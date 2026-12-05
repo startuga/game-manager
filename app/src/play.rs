@@ -19,7 +19,9 @@
 //!   Play with a choice applies it in the background first ("Starting…" meanwhile), then starts
 //!   the game; a choice that fails still starts it, and the error bar says why. What changed is
 //!   kept (`restores`, saved with the open sessions) and put back when the game's session ends,
-//!   or after `DISPLAY_WAIT` if the game never shows (another program runs, it failed to start).
+//!   immediately via `rollback_display_restore` when launching fails synchronously or
+//!   asynchronously (`Message::LaunchFinished`), or after `DISPLAY_WAIT` if the game started but
+//!   never appeared in the process list.
 //!   Only one game's changes at a time, and none during My PC's mode trial. A change an earlier
 //!   run left is put back after the first live process check confirms its game is no longer
 //!   running, so restarting Game Manager mid-session does not revert the display prematurely.
@@ -493,7 +495,8 @@ impl GameManager {
     }
 
     /// A game's display settings are on (or failed): keep what changed (including a partial HDR
-    /// restore whose rollback failed), start the game, and put them back if it didn't start.
+    /// restore whose rollback failed), queue the game launch, and put them back immediately if
+    /// starting fails synchronously (async launch failures roll back in `Message::LaunchFinished`).
     fn display_applied(
         &mut self,
         id: &str,
@@ -527,11 +530,18 @@ impl GameManager {
                 self.game_name(id)
             )
         });
-        if self.start_game(id, option, context) {
-            if failed.is_some() {
-                self.error = failed;
-            }
-        } else if let Some(restore) = self.play.restores.remove(id) {
+        if !self.start_game(id, option, failed, context) {
+            self.rollback_display_restore(id, context);
+        }
+    }
+
+    /// Puts back a game's pending display restore when launching the game fails (synchronously or
+    /// asynchronously, e.g. UAC cancelled or missing `.exe`), unless the game is already running.
+    pub(crate) fn rollback_display_restore(&mut self, id: &str, context: &Ctx<Message>) {
+        if self.play.is_running(id) {
+            return;
+        }
+        if let Some(restore) = self.play.restores.remove(id) {
             self.put_back(id, restore, context);
             self.save_play(context);
         }
@@ -934,5 +944,70 @@ mod tests {
         // HDR back instead of dropping the partial restore record.
         assert!(!app.play.applying.contains("steam:10"));
         assert!(app.play.restoring.contains("steam:10"));
+    }
+
+    #[test]
+    fn async_launch_failure_rolls_back_display_restore_and_deduplicates_while_launching() {
+        use crate::shell::App;
+        use crate::test_game;
+        use gm_core::Store;
+        use std::path::PathBuf;
+
+        let ctx = Ctx::headless();
+        let mut app = GameManager::for_test();
+        let mut game = test_game("custom:admin", "Admin Game", Store::Custom);
+        game.launch = gm_core::Launch::Exe {
+            path: PathBuf::from(r"C:\Games\AdminGame\game.exe"),
+            args: String::new(),
+            working_dir: None,
+        };
+        app.games = vec![game];
+        app.play.applying.insert("custom:admin".into());
+
+        let _ = ctx.take_spawn_counts();
+        app.update(
+            PlayMessage::DisplayApplied {
+                id: "custom:admin".into(),
+                option: None,
+                restore: Some(restore_entry("DISP1")),
+                error: None,
+            }
+            .into(),
+            &ctx,
+        );
+        // `DisplayApplied` spawned the STA shell launch (plus play-history save) and marked the
+        // game as launching.
+        assert_eq!(app.launching.as_deref(), Some("custom:admin"));
+        assert!(app.play.restores.contains_key("custom:admin"));
+        assert!(!app.play.restoring.contains("custom:admin"));
+
+        // Clicking Play again while UAC/launch is in flight must not spawn a second launch.
+        let _ = ctx.take_spawn_counts();
+        app.update(
+            Message::Launch {
+                id: "custom:admin".into(),
+                option: None,
+            },
+            &ctx,
+        );
+        assert_eq!(ctx.take_spawn_counts().0, 0);
+
+        // User says No on UAC -> LaunchFinished(Err) clears `launching`, reports error, and puts
+        // the display settings back immediately.
+        app.update(
+            Message::LaunchFinished {
+                id: "custom:admin".into(),
+                warning: None,
+                result: Err(gm_core::Error::LaunchCancelled.to_string()),
+            },
+            &ctx,
+        );
+        assert!(app.launching.is_none());
+        assert_eq!(
+            app.error.as_deref(),
+            Some("Administrator rights were refused, so it was not started.")
+        );
+        assert!(!app.play.restores.contains_key("custom:admin"));
+        assert!(app.play.restoring.contains("custom:admin"));
     }
 }

@@ -523,10 +523,15 @@ impl GameManager {
                 }
             }
             Message::OpenAddonFolder => {
-                self.error = reshade_addons::custom_dir()
-                    .and_then(|folder| gm_core::open_folder(&folder, None))
-                    .err()
-                    .map(|e| e.to_string());
+                if let Err(error) = context.spawn_shell(|| {
+                    Message::ShellDone(
+                        reshade_addons::custom_dir()
+                            .and_then(|folder| gm_core::open_folder(&folder, None))
+                            .map_err(|e| e.to_string()),
+                    )
+                }) {
+                    self.error = Some(format!("Could not start shell worker: {error}"));
+                }
             }
             Message::CloseAddons => self.apply_addons(context),
             _ => {}
@@ -802,10 +807,15 @@ impl GameManager {
                 }
             }
             Message::OpenCustomFolder => {
-                self.error = shader_packs::custom_dir()
-                    .and_then(|folder| gm_core::open_folder(&folder, None))
-                    .err()
-                    .map(|e| e.to_string());
+                if let Err(error) = context.spawn_shell(|| {
+                    Message::ShellDone(
+                        shader_packs::custom_dir()
+                            .and_then(|folder| gm_core::open_folder(&folder, None))
+                            .map_err(|e| e.to_string()),
+                    )
+                }) {
+                    self.error = Some(format!("Could not start shell worker: {error}"));
+                }
             }
             Message::DeployShaders => self.deploy_shaders(context),
             // Discard unsaved edits (or retry a failed library load) on both Shaders and Add-ons.

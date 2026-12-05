@@ -65,6 +65,8 @@ pub enum Error {
     UnreadableText { what: String },
     /// The user said No when Windows asked for administrator rights.
     ElevationRefused,
+    /// The user said No when Windows asked for administrator rights to start a program.
+    LaunchCancelled,
     /// The copy of Game Manager running as administrator failed; `code` is its exit code, the
     /// HRESULT of what failed.
     Elevated { code: u32 },
@@ -144,7 +146,8 @@ pub enum Error {
     MissingEnvVar(&'static str),
     /// A file or folder that has to exist does not.
     NotFound(PathBuf),
-    /// The Windows shell could not start or open `target`; `code` is what `ShellExecuteW` returned.
+    /// The Windows shell could not start or open `target`; `code` is the Win32 error code from
+    /// `ShellExecuteExW`.
     Shell {
         action: &'static str,
         target: String,
@@ -219,6 +222,9 @@ impl fmt::Display for Error {
             }
             Self::ElevationRefused => {
                 f.write_str("Administrator rights were refused, so nothing was changed.")
+            }
+            Self::LaunchCancelled => {
+                f.write_str("Administrator rights were refused, so it was not started.")
             }
             Self::Elevated { code } => write!(
                 f,

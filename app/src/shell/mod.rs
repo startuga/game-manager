@@ -8,9 +8,11 @@
 //!   animates (`render::Drawn::animating`), never while minimized.
 //! - **Messages** reach `Shell` through windows-window's handler. The state is borrowed with
 //!   `try_borrow_mut`: a message sent to the window while it is busy gets Windows' default
-//!   handling. Messages that must always be answered (`WM_NCCALCSIZE`, `WM_GETMINMAXINFO`) need
-//!   no state. After each message the caret and the IME follow the text box with the keyboard
-//!   (`text_input::follow_focus`).
+//!   handling. Because `windows-window` itself forwards re-entrant messages to `DefWindowProcW`
+//!   while dispatching, `window::install_frame_hook` wraps `GWLP_WNDPROC` outside `windows-window`
+//!   so stateless frame messages (`WM_NCCALCSIZE`, `WM_GETMINMAXINFO`, `WM_ERASEBKGND`) are always
+//!   answered even during nested modal loops. After each message the caret and the IME follow the
+//!   text box with the keyboard (`text_input::follow_focus`).
 //! - **Live resizing** happens inside Windows' modal size loop, so `WM_SIZE` lays out and draws
 //!   at once.
 //! - **The title bar** is part of the view. Elements keyed `CAPTION_DRAG`, `CAPTION_MIN`,
@@ -36,8 +38,9 @@
 //!   without re-entrant events via `Uia::seed`) and disconnects on `WM_DESTROY` or early loop exit
 //!   alongside `Ctx::clear_window`.
 //! - **Display scaling**: `Ctx::scale` holds the window's (set before the first message, and at
-//!   `WM_DPICHANGED`, which also calls `App::scale_changed`), for pictures the app makes at the
-//!   window's pixel size (covers).
+//!   `WM_DPICHANGED`, which defers moving/resizing via `Effect::SetBounds` outside `wndproc` so
+//!   `WM_SIZE` reaches `Shell` cleanly, and calls `App::scale_changed`), for pictures the app makes
+//!   at the window's pixel size (icons).
 //! - **The look**: `Options::look` is given to the window before it shows, and later through
 //!   `WindowCommand::Look`; the renderer leaves its frames clear while Windows' backdrop shows
 //!   (`window::set_look` says when). Windows' own colours and light or dark mode changing
@@ -46,7 +49,8 @@
 //! - **Efficiency mode** follows `WM_ACTIVATEAPP` (`efficiency.rs`), and so does the gamepad
 //!   (`gamepad.rs`): read from `GAMEPAD_TIMER` only while the window is in front, its directions
 //!   and A, B, Y going through `key` as the keyboard's do, its other buttons to `App::gamepad`.
-//!   Returning from inactive to active also calls `App::activated`.
+//!   Returning from inactive to active also queues `Effect::EnsureFrame` (`window::ensure_custom_frame`,
+//!   as do `WM_DISPLAYCHANGE` and `WM_DWMCOMPOSITIONCHANGED`) and calls `App::activated`.
 //! - **Animated pictures** (`ui::animation`) play while the window is in front and Windows shows
 //!   animations (`window::animations_shown`, followed through `WM_SETTINGCHANGE`). The window is
 //!   drawn when a frame is due (`wait_for_frame`): a timer (`ANIMATION_TIMER`) wakes the loop
@@ -91,12 +95,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTCAPTION, HTCLIENT, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, IDC_IBEAM, IDC_SIZEWE, KillTimer,
     LoadCursorW, SIZE_MINIMIZED, SPI_SETCLIENTAREAANIMATION, SW_SHOWMINNOACTIVE, SW_SHOWNORMAL,
     SetCursor, SetTimer, ShowWindow, WM_ACTIVATEAPP, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
-    WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
-    WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_GETOBJECT,
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
+    WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
+    WM_DWMCOLORIZATIONCOLORCHANGED, WM_DWMCOMPOSITIONCHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_GETOBJECT, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE,
+    WM_NCMOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE,
+    WM_SIZE, WM_TIMER,
 };
 use windows_canvas::is_device_lost;
 use windows_window::{Window, run_with};
@@ -213,8 +218,8 @@ pub fn run<A: App>(
     make: impl FnOnce(&Ctx<A::Message>) -> A,
     options: Options,
 ) -> windows_core::Result<()> {
-    // The UI thread's apartment: single-threaded, as the Shell and the Open dialog need. It is
-    // never left: the process ends with the window.
+    // The UI thread's apartment: single-threaded, as the Open dialog (`IFileOpenDialog`), UI
+    // Automation and drag-and-drop need. It is never left: the process ends with the window.
     // SAFETY: plain COM initialization of this thread.
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
     let (sender, receiver) = mpsc::channel();
@@ -256,6 +261,7 @@ pub fn run<A: App>(
     ctx.set_window(handle);
     // Before any message reaches `update`: the app sizes its pictures with it.
     ctx.set_scale(window::dpi(handle) as f32 * options.look.ui_scale() / 96.0);
+    window::install_frame_hook(handle, min, options.look.ui_scale_percent);
     window::setup(handle);
     let transparent = window::set_look(handle, options.look);
     // SAFETY: our window accepts files dropped from Explorer.
@@ -287,6 +293,7 @@ pub fn run<A: App>(
                         .as_ref()
                         .map_or((None, false), |shell| (Some(shell.look), shell.transparent));
                     ui_scale_percent.set(look.ui_scale_percent);
+                    window::set_frame_ui_scale(look.ui_scale_percent);
                     let transparent = window::apply_look(handle, previous, look, was_transparent);
                     let grew_scale = {
                         let mut guard = state.borrow_mut();
@@ -303,6 +310,13 @@ pub fn run<A: App>(
                     }
                 }
                 Effect::Window(command) => window::command(handle, command),
+                Effect::SetBounds {
+                    left,
+                    top,
+                    width,
+                    height,
+                } => window::set_bounds(handle, left, top, width, height),
+                Effect::EnsureFrame => window::ensure_custom_frame(handle),
                 Effect::After(delay, message) => {
                     if let Some(shell) = state.borrow_mut().as_mut() {
                         shell.after(delay, message);
@@ -329,7 +343,8 @@ pub fn run<A: App>(
     result
 }
 
-/// Every window message: the few that need no state, then the shell's.
+/// Every window message reaching `windows-window`: the stateless frame arms act as a pre-hook /
+/// fallback path behind `window::install_frame_hook`, then the shell's own messages.
 fn route<A: App>(
     state: &State<A>,
     handle: isize,
@@ -340,11 +355,15 @@ fn route<A: App>(
     ui_scale_percent: &Cell<u16>,
 ) -> Option<isize> {
     match message {
-        WM_NCCALCSIZE => return window::nc_calc_size(handle, wparam, lparam),
+        WM_NCCALCSIZE => {
+            // SAFETY: `wparam`/`lparam` are the live `WM_NCCALCSIZE` payload from Windows.
+            return unsafe { window::nc_calc_size(handle, wparam, lparam) };
+        }
         WM_GETMINMAXINFO => {
             let ui_scale = f32::from(ui_scale_percent.get().clamp(50, 200)) / 100.0;
             let scale = window::dpi(handle) as f32 * ui_scale / 96.0;
-            window::min_size(lparam, min, scale);
+            // SAFETY: `lparam` is the live `MINMAXINFO` pointer of this `WM_GETMINMAXINFO`.
+            unsafe { window::min_size(lparam, min, scale) };
             return Some(0);
         }
         WM_ERASEBKGND => return Some(1),
@@ -773,7 +792,10 @@ impl<A: App> Shell<A> {
             }
             WM_DPICHANGED => {
                 self.dpi = (wparam & 0xFFFF) as u32;
-                window::dpi_changed(self.hwnd, lparam);
+                // SAFETY: `lparam` is this `WM_DPICHANGED`'s suggested `RECT` pointer.
+                if let Some((left, top, width, height)) = unsafe { window::dpi_rect(lparam) } {
+                    self.ctx.set_bounds(left, top, width, height);
+                }
                 self.stale = true;
                 // Pictures made for the old pixel size are made again.
                 self.ctx.set_scale(self.scale());
@@ -788,9 +810,14 @@ impl<A: App> Shell<A> {
                 self.follow_play();
                 self.follow_gamepad();
                 if self.in_front && !was_in_front {
+                    self.ctx.ensure_frame();
                     let message = self.app.activated();
                     self.dispatch_some(message);
                 }
+                None
+            }
+            WM_DISPLAYCHANGE | WM_DWMCOMPOSITIONCHANGED => {
+                self.ctx.ensure_frame();
                 None
             }
             WM_SETTINGCHANGE if wparam == SPI_SETCLIENTAREAANIMATION.0 as usize => {
